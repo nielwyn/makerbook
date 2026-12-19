@@ -34,3 +34,9 @@ Step file template (terse; agents are the only readers):
 ## Acceptance   (commands + observable behaviour)
 ## Out of scope
 ```
+
+Open follow-ups (need a decision before the 48 h soak; not yet assigned to a step):
+- F1 (10a): after engine restart, reconciled live orders have no strategy owner → their events aren't emitted. Fix options: (a) contract change — add `repeated string owned_client_order_ids` to StartStrategyRequest (API sends DB open orders of that strategy); (b) derive owner by encoding a strategy prefix in ClientOrderId::new_random (domain change). Recommend (a).
+- F2 (10a): Exchange trait has no bulk cancel; halt uses concurrent per-order DELETE. Optional contract add: cancel_open_orders(symbol).
+- F3 (08a): before_ms cursor is strict; rows sharing the boundary ms can be skipped across pages. Fix = compound cursor (C7 change).
+- F4 (10a): user-stream task + live executors not shut down on engine drop; --help lacks testnet env vars.
