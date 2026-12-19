@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,10 +30,52 @@ import (
 )
 
 func main() {
+	// --healthcheck: probe this API's own /api/health and exit 0/1. Used by the container
+	// HEALTHCHECK (distroless has no curl/wget).
+	if len(os.Args) == 2 && os.Args[1] == "--healthcheck" {
+		os.Exit(healthcheck(os.Getenv, &http.Client{Timeout: 3 * time.Second}))
+	}
 	if err := run(); err != nil {
 		slog.Error("makerbook-api failed", "err", err)
 		os.Exit(1)
 	}
+}
+
+// healthURL derives the local health URL from MAKERBOOK_API_LISTEN (C8 default 127.0.0.1:8080).
+// An unspecified host (0.0.0.0, ::, empty) is probed on 127.0.0.1.
+func healthURL(getenv func(string) string) (string, error) {
+	listen := strings.TrimSpace(getenv("MAKERBOOK_API_LISTEN"))
+	if listen == "" {
+		listen = "127.0.0.1:8080"
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", fmt.Errorf("healthcheck: MAKERBOOK_API_LISTEN %q: %w", listen, err)
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/api/health", nil
+}
+
+// healthcheck GETs /api/health and returns the process exit code: 0 on HTTP 2xx, else 1.
+func healthcheck(getenv func(string) string, client *http.Client) int {
+	url, err := healthURL(getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	resp, err := client.Get(url)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "healthcheck:", err)
+		return 1
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		fmt.Fprintln(os.Stderr, "healthcheck: status", resp.StatusCode)
+		return 1
+	}
+	return 0
 }
 
 func newLogger(cfg config.Config) *slog.Logger {

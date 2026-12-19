@@ -20,3 +20,10 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 10b | 10b-go-web-credentials.md | AES-GCM credential storage, push to engine, settings page | 08b, 09 | [x] |
 | 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08b | [x] |
 | 12 | 12-deploy.md | docker-compose, env, Makefile | 07, 08b, 09 (+10a, 10b, 11) | [ ] |
+
+## Run
+1. `make env` creates `.env` with generated secrets (gitignored; the bootstrap login is in it).
+2. `make up` builds and starts postgres, engine, api, web, prometheus and grafana in paper mode on 127.0.0.1.
+3. Open http://localhost:3000 and sign in with MAKERBOOK_BOOTSTRAP_EMAIL / _PASSWORD from `.env`.
+4. Grafana is at http://localhost:3001 (admin / GRAFANA_ADMIN_PASSWORD) and Prometheus at http://localhost:9090.
+5. `make down` stops the stack. Run `make help` to see every target.

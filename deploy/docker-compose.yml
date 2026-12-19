@@ -1,0 +1,153 @@
+# makerbook local stack (step 12), paper mode only. Run from the repo root:
+#   docker compose -f deploy/docker-compose.yml -p makerbook --env-file .env up -d --build   (= make up)
+# Secrets come from .env (make env). They are not marked required here so that ps/logs/exec work
+# without --env-file; the api and postgres refuse to start when they are empty.
+# Every published port binds 127.0.0.1. postgres, engine and the metrics ports are not published.
+#
+# Live mode is NOT enabled here and never should be by this file. A human who wants testnet live
+# trading would create their own local, uncommitted override file, e.g. deploy/docker-compose.live.yml:
+#   services:
+#     engine:
+#       command: ["makerbook-engine", "--live"]
+#       environment:
+#         MAKERBOOK_LIVE_ENABLED: "true"
+# and add `-f deploy/docker-compose.live.yml` to the compose command. Testnet only, trade-only keys.
+name: makerbook
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: makerbook
+      POSTGRES_DB: makerbook
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U makerbook -d makerbook"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  engine:
+    build:
+      context: ../engine
+      additional_contexts:
+        proto: ../proto
+    image: makerbook-engine:local
+    restart: unless-stopped
+    command: ["makerbook-engine"]
+    environment:
+      MAKERBOOK_ENGINE_LISTEN: 0.0.0.0:50051
+      MAKERBOOK_LIVE_ENABLED: "false"
+      MAKERBOOK_METRICS_LISTEN: 0.0.0.0:9100
+      MAKERBOOK_DATA_DIR: /data
+      MAKERBOOK_FEE_MAKER_BPS: ${MAKERBOOK_FEE_MAKER_BPS:-10}
+      MAKERBOOK_FEE_TAKER_BPS: ${MAKERBOOK_FEE_TAKER_BPS:-10}
+      MAKERBOOK_LOG: ${MAKERBOOK_LOG:-info}
+      MAKERBOOK_LOG_FORMAT: ${MAKERBOOK_LOG_FORMAT:-json}
+    volumes:
+      - ../data:/data
+    # On SIGTERM the engine waits for the API to close its streams; compose stops the api first
+    # (it depends on engine), and this grace period covers the rest.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "50051"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  api:
+    build:
+      context: ../api
+    image: makerbook-api:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      engine:
+        condition: service_started
+    environment:
+      MAKERBOOK_DATABASE_URL: postgres://makerbook:${POSTGRES_PASSWORD:-}@postgres:5432/makerbook?sslmode=disable
+      MAKERBOOK_ENGINE_ADDR: engine:50051
+      MAKERBOOK_API_LISTEN: 0.0.0.0:8080
+      MAKERBOOK_METRICS_LISTEN: 0.0.0.0:9101
+      MAKERBOOK_CORS_ORIGIN: http://localhost:3000
+      MAKERBOOK_MODE: paper
+      MAKERBOOK_JWT_SECRET: ${MAKERBOOK_JWT_SECRET:-}
+      MAKERBOOK_KEY_ENCRYPTION_KEY: ${MAKERBOOK_KEY_ENCRYPTION_KEY:-}
+      MAKERBOOK_BOOTSTRAP_EMAIL: ${MAKERBOOK_BOOTSTRAP_EMAIL:-}
+      MAKERBOOK_BOOTSTRAP_PASSWORD: ${MAKERBOOK_BOOTSTRAP_PASSWORD:-}
+      MAKERBOOK_LOG: ${MAKERBOOK_LOG:-info}
+      MAKERBOOK_LOG_FORMAT: ${MAKERBOOK_LOG_FORMAT:-json}
+    ports:
+      - "127.0.0.1:${MAKERBOOK_API_HOST_PORT:-8080}:8080" # debug access; the UI goes through web
+    healthcheck:
+      test: ["CMD", "/makerbook-api", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    build:
+      context: ../web
+      additional_contexts:
+        deploy: .
+    image: makerbook-web:local
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9090/-/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3001:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  pgdata:
+  grafana-data:
