@@ -44,6 +44,18 @@ function storage(): Storage | null {
 
 let unauthorizedHandler: () => void = () => {};
 
+const tokenListeners = new Set<() => void>();
+
+/** Calls fn whenever the stored token is set or cleared (login, logout, 401, expiry). Returns an unsubscribe. */
+export function onTokenChange(fn: () => void): () => void {
+	tokenListeners.add(fn);
+	return () => tokenListeners.delete(fn);
+}
+
+function notifyTokenChange(): void {
+	for (const fn of tokenListeners) fn();
+}
+
 /** Called after any 401 (token already cleared). The root layout points this at goto('/login'). */
 export function setUnauthorizedHandler(fn: () => void): void {
 	unauthorizedHandler = fn;
@@ -65,8 +77,10 @@ export function token(): string | null {
 
 function clearToken(): void {
 	const s = storage();
+	const had = s?.getItem(TOKEN_KEY) != null;
 	s?.removeItem(TOKEN_KEY);
 	s?.removeItem(EXPIRES_KEY);
+	if (had) notifyTokenChange();
 }
 
 /** Drops the stored token. */
@@ -159,6 +173,7 @@ export async function login(email: string, password: string): Promise<void> {
 	const s = storage();
 	s?.setItem(TOKEN_KEY, out.token);
 	s?.setItem(EXPIRES_KEY, String(out.expires_ms));
+	notifyTokenChange();
 }
 
 const items = <T>(p: Promise<{ items: T[] }>): Promise<T[]> => p.then((r) => r.items);

@@ -8,7 +8,8 @@ import {
 	login,
 	logout,
 	setUnauthorizedHandler,
-	token
+	token,
+	onTokenChange
 } from './api';
 
 class MemStorage {
@@ -174,6 +175,22 @@ describe('requests', () => {
 		await expect(api.positions()).rejects.toMatchObject({ status: 401, code: 'unauthorized' });
 		expect(token()).toBeNull();
 		expect(onUnauth).toHaveBeenCalledOnce();
+	});
+	it('notifies token listeners on login, logout and 401', async () => {
+		const seen: (string | null)[] = [];
+		const off = onTokenChange(() => seen.push(token()));
+		respond(200, { token: 'jwt-2', expires_ms: 9999999999999 });
+		await login('a@b.c', 'pw');
+		logout();
+		logout(); // already cleared: no second notification
+		respond(200, { token: 'jwt-3', expires_ms: 9999999999999 });
+		await login('a@b.c', 'pw');
+		respond(401, { error: { code: 'unauthorized', message: 'unauthorized' } });
+		await expect(api.positions()).rejects.toMatchObject({ status: 401 });
+		off();
+		respond(200, { token: 'jwt-4', expires_ms: 9999999999999 });
+		await login('a@b.c', 'pw');
+		expect(seen).toEqual(['jwt-2', null, 'jwt-3', null]);
 	});
 });
 

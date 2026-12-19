@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { api, ApiError, token } from '$lib/api';
+	import { api, ApiError } from '$lib/api';
+	import { auth } from '$lib/state/auth.svelte';
 	import { engine, refreshEngineStatus, setEngineStatus } from '$lib/state/engine.svelte';
 	import type { HaltResult } from '$lib/types';
 	import ConfirmModal from './ConfirmModal.svelte';
@@ -15,7 +16,7 @@
 	const status = $derived(engine.status);
 	const connected = $derived(status?.connected ?? false);
 	const halted = $derived(status?.halted ?? false);
-	const loggedIn = $derived(token() !== null && status !== null);
+	const loggedIn = $derived(auth.loggedIn && status !== null);
 	const disabledReason = $derived(
 		!loggedIn ? 'Log in to use the kill switch' : !connected ? 'Engine disconnected' : ''
 	);
