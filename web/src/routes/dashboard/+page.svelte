@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { api } from '$lib/api';
+	import { isCandleGap, mergeCandles } from '$lib/candles';
 	import CandleChart from '$lib/components/CandleChart.svelte';
 	import FillsTable from '$lib/components/FillsTable.svelte';
 	import PositionsTable from '$lib/components/PositionsTable.svelte';
@@ -19,6 +20,8 @@
 	const SYMBOLS = ['BTCUSDT', 'ETHUSDT'];
 	const MAX_CANDLES = 500;
 	const FILLS_LIMIT = 20;
+	/** A first load with no candles is retried once after this long (the engine backfill may still be arriving). */
+	const EMPTY_RETRY_MS = 3_000;
 
 	let symbol = $state('BTCUSDT');
 	let interval = $state<Interval>('1m');
@@ -52,23 +55,41 @@
 		}
 	}
 
-	async function loadCandles(sym: string, iv: Interval) {
+	/** Loads the visible range; live bars newer than the stored history are kept. Returns the number of stored candles fetched. */
+	async function loadCandles(sym: string, iv: Interval): Promise<number> {
 		const end_ms = Date.now();
 		const start_ms = end_ms - MAX_CANDLES * INTERVAL_MS[iv];
 		try {
 			const items = await api.candles({ symbol: sym, interval: iv, start_ms, end_ms });
 			if (sym === symbol && iv === interval) {
-				candles = items.slice(-MAX_CANDLES);
+				candles = mergeCandles(items, candles, MAX_CANDLES);
 				chartError = null;
 			}
+			return items.length;
 		} catch (e) {
 			chartError = msg(e);
+			return 0;
+		}
+	}
+
+	let gapRefetch = false;
+	async function refetchGap(sym: string, iv: Interval) {
+		if (gapRefetch) return;
+		gapRefetch = true;
+		try {
+			await loadCandles(sym, iv);
+		} finally {
+			gapRefetch = false;
 		}
 	}
 
 	function upsertCandle(c: Candle) {
 		if (c.symbol !== symbol || c.interval !== interval) return;
 		const last = candles[candles.length - 1];
+		// Live bar more than one interval past the chart's last bar: bars are missing, refetch.
+		if (last && isCandleGap(last.open_time_ms, c.open_time_ms, INTERVAL_MS[interval])) {
+			void refetchGap(symbol, interval);
+		}
 		if (last && last.open_time_ms === c.open_time_ms) {
 			candles[candles.length - 1] = c;
 		} else if (!last || c.open_time_ms > last.open_time_ms) {
@@ -111,8 +132,17 @@
 		const iv = interval;
 		candles = [];
 		top = null;
-		void loadCandles(sym, iv);
-		return subscribeMarket(sym, iv);
+		let retry: ReturnType<typeof setTimeout> | undefined;
+		let active = true;
+		void loadCandles(sym, iv).then((n) => {
+			if (n === 0 && active) retry = setTimeout(() => void loadCandles(sym, iv), EMPTY_RETRY_MS);
+		});
+		const unsubscribe = subscribeMarket(sym, iv);
+		return () => {
+			active = false;
+			clearTimeout(retry);
+			unsubscribe();
+		};
 	});
 </script>
 

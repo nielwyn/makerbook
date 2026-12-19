@@ -7,19 +7,21 @@
 //! takes effect on the next request.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use makerbook_domain::Exchange;
 use makerbook_domain::{
-    Candle, ClientOrderId, Decimal, EventPayload, Fill, Interval, MarketData, Mode, Order,
-    Position, RiskLimits, Side, Signal, StrategyId, StrategyKind, StrategyState, Symbol,
-    SymbolRules, TopOfBook, TsMs,
+    BookSnapshot, Candle, ClientOrderId, Decimal, EventPayload, ExchangeError, Fill, Interval,
+    MarketData, MarketEvent, MarketStream, Mode, Order, Position, RiskLimits, Side, Signal,
+    StrategyId, StrategyKind, StrategyState, StreamKind, Symbol, SymbolRules, TopOfBook, TsMs,
 };
 use makerbook_exec::{Clock, ExecError, ExecEvent, Executor, LiveExecutor, PaperExecutor};
-use makerbook_market::{Backoff, MarketFeed, MarketFeedHandle, UserDataSource, UserStreamEvent};
+use makerbook_market::{
+    Backoff, MarketFeed, MarketFeedHandle, UserDataSource, UserStreamEvent, WsObserver,
+};
 use makerbook_risk::{KillSwitch, RejectCode, RiskInput, RiskManager};
 use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
 use tokio::sync::broadcast::error::RecvError;
@@ -39,6 +41,8 @@ const HALT_TIMEOUT: Duration = Duration::from_millis(900);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Live executors look back this far for own fills when no position timestamp is given.
 const LIVE_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1000;
+/// Most klines one backfill request asks for (Binance limit).
+const MAX_KLINES_PER_REQUEST: u16 = 1000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -137,6 +141,26 @@ pub struct Engine {
     halt_lock: tokio::sync::Mutex<()>,
     pub(crate) credentials: Credentials,
     metrics: EngineMetrics,
+    /// Set once on shutdown: every open StreamMarket / StreamEvents ends with UNAVAILABLE.
+    closing: watch::Sender<bool>,
+    open_market_streams: Arc<AtomicUsize>,
+    open_event_streams: Arc<AtomicUsize>,
+}
+
+/// Counts one open server stream while alive.
+pub(crate) struct StreamGuard(Arc<AtomicUsize>);
+
+impl StreamGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Engine {
@@ -187,6 +211,9 @@ impl Engine {
             halt_lock: tokio::sync::Mutex::new(()),
             credentials: Credentials::new(),
             metrics,
+            closing: watch::channel(false).0,
+            open_market_streams: Arc::default(),
+            open_event_streams: Arc::default(),
         })
     }
 
@@ -349,7 +376,12 @@ impl Engine {
                 e
             }
         };
-        let md: Arc<dyn MarketData> = venue;
+        // The testnet feed reports lag and reconnects like the public one (F8).
+        let md: Arc<dyn MarketData> = Arc::new(ObservedMarketData::new(
+            venue,
+            Arc::new(self.metrics.clone()),
+            Arc::clone(&self.clock),
+        ));
         let feed = MarketFeed::start(md, symbol.clone(), interval)
             .await
             .map_err(|e| Status::unavailable(format!("testnet market feed for {symbol}: {e}")))?;
@@ -751,10 +783,87 @@ impl Engine {
         for e in execs {
             e.shutdown().await;
         }
+        // Last, so the final strategy_status events still reach StreamEvents clients.
+        self.close_streams();
         tracing::info!(
             stopped = controls.len(),
             "engine shut down; live orders left open"
         );
+    }
+
+    /// Ends every open StreamMarket / StreamEvents with UNAVAILABLE "engine shutting down" and
+    /// refuses new ones, so tonic's graceful shutdown can finish. Idempotent.
+    pub fn close_streams(&self) {
+        if !self.closing.send_replace(true) {
+            tracing::info!(
+                market_streams = self.open_market_streams.load(Ordering::SeqCst),
+                event_streams = self.open_event_streams.load(Ordering::SeqCst),
+                "closing server streams"
+            );
+        }
+    }
+
+    /// Resolves once [`Engine::close_streams`] was called (immediately if it already was).
+    pub(crate) fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.closing.subscribe();
+        async move {
+            let _ = rx.wait_for(|c| *c).await;
+        }
+    }
+
+    /// Whether [`Engine::close_streams`] was called.
+    pub(crate) fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    /// (open StreamMarket, open StreamEvents) server streams.
+    pub fn open_streams(&self) -> (usize, usize) {
+        (
+            self.open_market_streams.load(Ordering::SeqCst),
+            self.open_event_streams.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Registers one open StreamMarket.
+    pub(crate) fn market_stream_guard(&self) -> StreamGuard {
+        StreamGuard::new(&self.open_market_streams)
+    }
+
+    /// Registers one open StreamEvents.
+    pub(crate) fn event_stream_guard(&self) -> StreamGuard {
+        StreamGuard::new(&self.open_event_streams)
+    }
+
+    /// The last `config.backfill_candles` closed candles of (symbol, interval), oldest first,
+    /// from the public market data (the klines fetch warmup uses). A fetch error is logged and
+    /// yields no candles: StreamMarket then continues live-only.
+    pub(crate) async fn backfill(&self, symbol: &Symbol, interval: Interval) -> Vec<Candle> {
+        let n = self.config.backfill_candles;
+        if n == 0 {
+            return Vec::new();
+        }
+        let now = self.clock.now_ms();
+        // n closed bars plus the forming one (dropped by the adapter / filtered below).
+        let span = interval.duration_ms().saturating_mul(i64::from(n) + 1);
+        let limit = n.saturating_add(1).min(MAX_KLINES_PER_REQUEST);
+        match self
+            .md
+            .klines(symbol, interval, now.saturating_sub(span), now, limit)
+            .await
+        {
+            Ok(v) => {
+                let mut closed: Vec<Candle> = v.into_iter().filter(|c| c.closed).collect();
+                closed.sort_by_key(|c| c.open_time_ms);
+                closed.dedup_by_key(|c| c.open_time_ms);
+                let skip = closed.len().saturating_sub(usize::from(n));
+                closed.drain(..skip);
+                closed
+            }
+            Err(e) => {
+                tracing::warn!(%symbol, interval = interval.as_str(), error = %e, "candle backfill failed; streaming live only");
+                Vec::new()
+            }
+        }
     }
 
     /// Clears the kill switch and emits `resumed`. Strategies stay stopped.
@@ -826,6 +935,91 @@ impl Drop for Engine {
         for e in lock(&self.live_execs).values() {
             e.stop_background();
         }
+    }
+}
+
+/// Market data whose streams report to a [`WsObserver`]: lag = engine clock − event time of
+/// each trade / depth update, and a reconnect for the first item after a `Disconnected`.
+/// Wraps the testnet venue, whose WebSocket has no observer of its own (F8). The label is
+/// `testnet/<symbol lowercase>` (bounded: the configured symbols).
+pub(crate) struct ObservedMarketData {
+    inner: Arc<dyn MarketData>,
+    observer: Arc<dyn WsObserver>,
+    clock: Arc<dyn Clock>,
+}
+
+impl ObservedMarketData {
+    pub(crate) fn new(
+        inner: Arc<dyn MarketData>,
+        observer: Arc<dyn WsObserver>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            inner,
+            observer,
+            clock,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl MarketData for ObservedMarketData {
+    fn exchange(&self) -> &'static str {
+        self.inner.exchange()
+    }
+
+    async fn subscribe(
+        &self,
+        symbol: &Symbol,
+        streams: &[StreamKind],
+    ) -> Result<MarketStream, ExchangeError> {
+        let stream = self.inner.subscribe(symbol, streams).await?;
+        let observer = Arc::clone(&self.observer);
+        let clock = Arc::clone(&self.clock);
+        let label = format!("testnet/{}", symbol.to_string().to_ascii_lowercase());
+        let mut disconnected = false;
+        Ok(Box::pin(stream.inspect(move |item| match item {
+            Ok(ev) => {
+                if std::mem::take(&mut disconnected) {
+                    observer.on_reconnect(&label);
+                }
+                let event_ms = match ev {
+                    MarketEvent::Trade(t) => Some(t.ts_ms),
+                    MarketEvent::Depth(d) => Some(d.ts_ms),
+                    MarketEvent::Candle(_) => None,
+                };
+                if let Some(e) = event_ms {
+                    observer.on_lag_ms(clock.now_ms() - e);
+                }
+            }
+            Err(ExchangeError::Disconnected) => disconnected = true,
+            Err(_) => {}
+        })))
+    }
+
+    async fn depth_snapshot(
+        &self,
+        symbol: &Symbol,
+        limit: u16,
+    ) -> Result<BookSnapshot, ExchangeError> {
+        self.inner.depth_snapshot(symbol, limit).await
+    }
+
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start_ms: TsMs,
+        end_ms: TsMs,
+        limit: u16,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.inner
+            .klines(symbol, interval, start_ms, end_ms, limit)
+            .await
+    }
+
+    async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
+        self.inner.symbol_rules(symbol).await
     }
 }
 
@@ -1241,6 +1435,10 @@ mod tests {
     #[derive(Default)]
     struct FakeMd {
         subs: Mutex<Vec<Tx>>,
+        /// History served by `klines`; `None` = the fetch fails.
+        history: Mutex<Option<Vec<Candle>>>,
+        /// (start_ms, end_ms, limit) of each klines call.
+        kline_calls: Mutex<Vec<(TsMs, TsMs, u16)>>,
     }
 
     impl FakeMd {
@@ -1263,6 +1461,44 @@ mod tests {
                 let _ = tx.send(Ok(MarketEvent::Candle(c.clone())));
             }
         }
+
+        fn push(&self, item: Result<MarketEvent, ExchangeError>) {
+            for tx in lock(&self.subs).iter() {
+                let _ = tx.send(item.clone());
+            }
+        }
+    }
+
+    fn closed_candle(open_time_ms: TsMs, closed: bool) -> Candle {
+        Candle {
+            symbol: Symbol::parse("BTCUSDT").unwrap(),
+            interval: Interval::M1,
+            open_time_ms,
+            close_time_ms: open_time_ms + MIN - 1,
+            open: dec!(1),
+            high: dec!(1),
+            low: dec!(1),
+            close: dec!(1),
+            volume: dec!(1),
+            quote_volume: dec!(1),
+            trades: 1,
+            closed,
+        }
+    }
+
+    fn engine_with(md: Arc<FakeMd>, backfill_candles: u16, now: TsMs) -> Arc<Engine> {
+        let config = EngineConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            live_enabled: false,
+            fees: FeeSchedule {
+                maker_bps: dec!(10),
+                taker_bps: dec!(10),
+            },
+            data_dir: "./data".into(),
+            event_buffer: 1000,
+            backfill_candles,
+        };
+        Engine::new(config, md, Arc::new(ManualClock::new(now)))
     }
 
     #[async_trait::async_trait]
@@ -1295,11 +1531,20 @@ mod tests {
             &self,
             _symbol: &Symbol,
             _interval: Interval,
-            _start_ms: TsMs,
-            _end_ms: TsMs,
-            _limit: u16,
+            start_ms: TsMs,
+            end_ms: TsMs,
+            limit: u16,
         ) -> Result<Vec<Candle>, ExchangeError> {
-            Ok(vec![])
+            lock(&self.kline_calls).push((start_ms, end_ms, limit));
+            match lock(&self.history).as_ref() {
+                Some(h) => Ok(h
+                    .iter()
+                    .filter(|c| c.open_time_ms >= start_ms && c.open_time_ms < end_ms)
+                    .take(usize::from(limit))
+                    .cloned()
+                    .collect()),
+                None => Err(ExchangeError::Network("down".into())),
+            }
         }
         async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
             Ok(SymbolRules::new(
@@ -1324,6 +1569,7 @@ mod tests {
             },
             data_dir: "./data".into(),
             event_buffer: 1000,
+            backfill_candles: 0,
         };
         let md = Arc::new(FakeMd::default());
         let metrics = EngineMetrics::new();
@@ -1386,6 +1632,104 @@ mod tests {
         assert_eq!(metrics.strategies_running.get(), 0);
         engine.resume("test").await;
         assert_eq!(metrics.halted.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_returns_last_n_closed_oldest_first() {
+        let md = Arc::new(FakeMd::default());
+        // 10 closed bars (0..10) and the forming bar 10; "now" is inside bar 10.
+        let mut h: Vec<Candle> = (0..10).map(|i| closed_candle(T0 + i * MIN, true)).collect();
+        h.push(closed_candle(T0 + 10 * MIN, false));
+        *lock(&md.history) = Some(h);
+        let now = T0 + 10 * MIN + 30_000;
+        let engine = engine_with(md.clone(), 4, now);
+        let got = engine
+            .backfill(&Symbol::parse("BTCUSDT").unwrap(), Interval::M1)
+            .await;
+        let times: Vec<TsMs> = got.iter().map(|c| c.open_time_ms).collect();
+        assert_eq!(
+            times,
+            vec![T0 + 6 * MIN, T0 + 7 * MIN, T0 + 8 * MIN, T0 + 9 * MIN]
+        );
+        assert!(got.iter().all(|c| c.closed));
+        assert_eq!(lock(&md.kline_calls).as_slice(), &[(now - 5 * MIN, now, 5)]);
+    }
+
+    #[tokio::test]
+    async fn backfill_limits_request_and_handles_off_and_errors() {
+        let md = Arc::new(FakeMd::default());
+        *lock(&md.history) = Some(vec![]);
+        let btc = Symbol::parse("BTCUSDT").unwrap();
+        // max: one request of 1000 klines.
+        let e = engine_with(md.clone(), 1000, T0);
+        assert!(e.backfill(&btc, Interval::M1).await.is_empty());
+        assert_eq!(lock(&md.kline_calls)[0].2, 1000);
+        // 0 = off: no request at all.
+        let e = engine_with(md.clone(), 0, T0);
+        assert!(e.backfill(&btc, Interval::M1).await.is_empty());
+        assert_eq!(lock(&md.kline_calls).len(), 1);
+        // A failing fetch yields nothing (StreamMarket continues live-only).
+        *lock(&md.history) = None;
+        let e = engine_with(md.clone(), 5, T0);
+        assert!(e.backfill(&btc, Interval::M1).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn observed_market_data_reports_lag_and_reconnects() {
+        let md = Arc::new(FakeMd::default());
+        let metrics = EngineMetrics::new();
+        let observed = ObservedMarketData::new(
+            md.clone(),
+            Arc::new(metrics.clone()),
+            Arc::new(ManualClock::new(T0 + 250)),
+        );
+        let btc = Symbol::parse("BTCUSDT").unwrap();
+        let mut s = observed
+            .subscribe(&btc, &[StreamKind::Trades])
+            .await
+            .unwrap();
+        let trade = makerbook_domain::Trade {
+            symbol: btc.clone(),
+            trade_id: 1,
+            price: dec!(100),
+            qty: dec!(1),
+            ts_ms: T0,
+            buyer_is_maker: false,
+        };
+        md.push(Ok(MarketEvent::Trade(trade.clone())));
+        md.push(Err(ExchangeError::Disconnected));
+        md.push(Ok(MarketEvent::Trade(trade)));
+        md.candle(0, dec!(1));
+        for _ in 0..4 {
+            let _ = s.next().await.unwrap();
+        }
+        assert_eq!(metrics.ws_lag.get_sample_count(), 2);
+        assert!((metrics.ws_lag.get_sample_sum() - 0.5).abs() < 1e-9);
+        assert_eq!(
+            metrics
+                .ws_reconnects
+                .with_label_values(&["testnet/btcusdt"])
+                .get(),
+            1
+        );
+        assert_eq!(observed.exchange(), "binance");
+    }
+
+    #[tokio::test]
+    async fn close_streams_is_idempotent_and_resolves_closed() {
+        let engine = engine_with(Arc::new(FakeMd::default()), 0, T0);
+        assert!(!engine.is_closing());
+        let waiter = tokio::spawn(engine.closed());
+        let g = engine.market_stream_guard();
+        let g2 = engine.event_stream_guard();
+        assert_eq!(engine.open_streams(), (1, 1));
+        engine.close_streams();
+        engine.close_streams();
+        assert!(engine.is_closing());
+        waiter.await.unwrap();
+        engine.closed().await;
+        drop((g, g2));
+        assert_eq!(engine.open_streams(), (0, 0));
     }
 
     #[test]

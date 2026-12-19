@@ -1,0 +1,215 @@
+# Grafana file-provisioned alert rules (Grafana 13). Rules only: no contact points or notification
+# policies are provisioned here; choosing where notifications go is left to the operator.
+# Datasource uid from provisioning/datasources/prometheus.yml. Thresholds are seconds or counts.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: makerbook-health
+    folder: makerbook
+    interval: 1m
+    rules:
+      - uid: makerbook-halted
+        title: "Engine halted"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'max(makerbook_halted)'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.5]
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The kill switch is engaged (makerbook_halted == 1) for 1 m.'
+          description: 'Trading is stopped until POST /api/resume.'
+      - uid: makerbook-engine-disconnected
+        title: "Engine disconnected"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'max(makerbook_api_engine_connected)'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: lt
+                    params: [0.5]
+        noDataState: Alerting
+        execErrState: Error
+        for: 1m
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The API has not been connected to the engine (makerbook_api_engine_connected == 0) for 1 m.'
+          description: 'No data also alerts: the API itself is not being scraped.'
+      - uid: makerbook-bad-events
+        title: "Bad engine events"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'sum(increase(makerbook_api_bad_events_total[10m]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The API rejected invalid engine events in the last 10 m.'
+          description: 'See the API log for "bad event" entries.'
+      - uid: makerbook-tick-to-order-p99
+        title: "Tick → order p99 > 0.5 s"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'histogram_quantile(0.99, sum by (le) (rate(makerbook_tick_to_order_seconds_bucket[5m])))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.5]
+        noDataState: OK
+        execErrState: Error
+        for: 10m
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Tick → order latency p99 has been above 0.5 s for 10 m.'
+          description: 'No orders = no data = OK.'
+      - uid: makerbook-ws-lag-p99
+        title: "Market WS lag p99 > 2 s"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'histogram_quantile(0.99, sum by (le) (rate(makerbook_ws_lag_seconds_bucket[5m])))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [2]
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Market WebSocket lag p99 has been above 2 s for 5 m.'
+          description: 'Check the host clock (NTP) and network; lag = local receive time − exchange event time.'
