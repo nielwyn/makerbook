@@ -35,7 +35,12 @@ Step file template (terse; agents are the only readers):
 ## Out of scope
 ```
 
-Open follow-ups (need a decision before the 48 h soak; not yet assigned to a step):
+Dispatcher gotchas: the remote uses SHA-256 objects · jq is not installed (use python3) · prepend ~/go/bin to PATH · parallel agents need separate ports and DB containers · host port 5432 is held by an unrelated chronohook-db container and 8080 may be held by the user's llama-server (never stop either) · the frontend is TypeScript only.
+
+Follow-up status (2026-12-19, user approved the F1 and F3 contract changes): F1, F3, F4 and F9 → step 13. F2 declined (per-order cancel meets the 1 s budget). F10 done by the dispatcher (images pinned, Grafana refuses an empty password, README says localhost). F5–F8 open.
+Remaining user action: testnet keys → run the `#[ignore]` testnet tests, then the 48 h soak (procedure in the step 10b report: live DCA, 6-hourly DB vs exchange diff, ≥3 restarts each, kill switch < 1 s).
+
+Open follow-ups:
 - F1 (10a): after engine restart, reconciled live orders have no strategy owner → their events aren't emitted. Fix options: (a) contract change — add `repeated string owned_client_order_ids` to StartStrategyRequest (API sends DB open orders of that strategy); (b) derive owner by encoding a strategy prefix in ClientOrderId::new_random (domain change). Recommend (a).
 - F2 (10a): Exchange trait has no bulk cancel; halt uses concurrent per-order DELETE. Optional contract add: cancel_open_orders(symbol).
 - F3 (08a): before_ms cursor is strict; rows sharing the boundary ms can be skipped across pages. Fix = compound cursor (C7 change).

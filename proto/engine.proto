@@ -270,6 +270,10 @@ message StartStrategyRequest {
   RiskLimits risk_limits = 7;
   string initial_quote_balance = 8;
   optional Position initial_position = 9; // restored state from the DB; absent = flat
+  // client_order_ids of this strategy's orders that the DB holds as open (pending_new|new|partially_filled).
+  // MODE_LIVE: on reconcile, exchange orders with these ids are owned by this strategy and their
+  // updates/fills are emitted with its strategy_id. Ignored in MODE_PAPER. Unknown ids are ignored.
+  repeated string owned_client_order_ids = 10;
 }
 
 message StartStrategyResponse {

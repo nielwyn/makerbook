@@ -3,7 +3,7 @@ General
 - Base /api. JSON. snake_case fields; decimals = strings; times = `*_ms` ints; enums = C1 strings.
 - Auth: `Authorization: Bearer <JWT>` HS256 (MAKERBOOK_JWT_SECRET), claims sub=user id, exp=12h. All routes except POST /api/auth/login, GET /api/health.
 - Error: HTTP status + `{"error":{"code","message"}}`. codes: bad_request 400, unauthorized 401, forbidden 403, not_found 404, conflict 409, engine_unavailable 503, internal 500.
-- Paginated lists: `?limit` (default 100, max 500) `&before_ms` cursor on list's time field, newest first → `{"items":[...],"next_before_ms":int|null}`. Unpaginated → `{"items":[...]}`.
+- Paginated lists: `?limit` (default 100, max 500) `&cursor` (opaque string from the previous page), newest first, ordered by (list's time field DESC, primary key DESC) → `{"items":[...],"next_cursor":string|null}`. next_cursor is non-null only when the page is full. The cursor encodes (time_ms, primary key) of the last item; the next page holds rows strictly after it in that order, so rows sharing a millisecond are never skipped or repeated. Invalid cursor → 400 invalid_argument. Clients must treat it as opaque. Unpaginated → `{"items":[...]}`.
 
 DTOs: Order, Fill, Position, Candle, TopOfBook, Trade, Signal, RiskLimits, BacktestMetrics, EquityPoint = serde JSON of C2 types exactly. Plus:
 ```
@@ -26,12 +26,12 @@ Routes (method path: body → response; notes)
 - DELETE /api/strategies/{id}: → 204; 409 unless stopped
 - POST /api/strategies/{id}/start: → Strategy; 409 halted/running; 503 engine down
 - POST /api/strategies/{id}/stop: {cancel_open_orders} → Strategy
-- GET /api/orders ?strategy_id&status&limit&before_ms: paginated Order (created_ms)
-- GET /api/fills ?strategy_id&limit&before_ms: paginated Fill (ts_ms)
+- GET /api/orders ?strategy_id&status&limit&cursor: paginated Order (created_ms, client_order_id)
+- GET /api/fills ?strategy_id&limit&cursor: paginated Fill (ts_ms, fills.id row id)
 - GET /api/positions: → {items:[Position]}
 - GET /api/candles ?symbol&interval&start_ms&end_ms: → {items:[Candle]} oldest first, max 1000
 - POST /api/backtests: BacktestIn → BacktestRun 202 (queued)
-- GET /api/backtests ?limit&before_ms: paginated BacktestRun
+- GET /api/backtests ?limit&cursor: paginated BacktestRun (created_ms, id)
 - GET /api/backtests/{id}: → BacktestRun
 - GET /api/backtests/{id}/equity: → {items:[EquityPoint]} oldest first
 - GET /api/backtests/{id}/fills: → {items:[Fill]} oldest first
