@@ -1,0 +1,190 @@
+package grpcclient
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/nielwyn/makerbook/api/internal/enginepb"
+	"github.com/nielwyn/makerbook/api/internal/store"
+	"github.com/nielwyn/makerbook/api/internal/ws"
+)
+
+// marketRefreshEvery is how often running strategies are re-read from the DB.
+const marketRefreshEvery = 10 * time.Second
+
+type market struct{ symbol, interval string }
+
+// MarketManager keeps one engine StreamMarket per (symbol, interval) that has references from WS
+// subscribers or running strategies, publishing frames to the hub and storing closed candles.
+type MarketManager struct {
+	e       Engine
+	s       *store.Store
+	hub     *ws.Hub
+	log     *slog.Logger
+	refresh time.Duration
+
+	mu      sync.Mutex
+	wsRefs  map[market]int
+	dbRefs  map[market]bool
+	streams map[market]context.CancelFunc
+	wake    chan struct{}
+}
+
+// NewMarketManager returns an idle manager; call Run.
+func NewMarketManager(e Engine, s *store.Store, hub *ws.Hub) *MarketManager {
+	return &MarketManager{
+		e: e, s: s, hub: hub, log: slog.Default(), refresh: marketRefreshEvery,
+		wsRefs: map[market]int{}, dbRefs: map[market]bool{}, streams: map[market]context.CancelFunc{},
+		wake: make(chan struct{}, 1),
+	}
+}
+
+// Ref adds delta WS references to (symbol, interval). Invalid markets are ignored.
+func (m *MarketManager) Ref(symbol, interval string, delta int) {
+	if _, err := IntervalFromString(interval); err != nil || !ws.ValidMarket(symbol, interval) {
+		return
+	}
+	k := market{symbol, interval}
+	m.mu.Lock()
+	m.wsRefs[k] += delta
+	if m.wsRefs[k] <= 0 {
+		delete(m.wsRefs, k)
+	}
+	m.mu.Unlock()
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run syncs streams with references until ctx ends, then stops every stream.
+func (m *MarketManager) Run(ctx context.Context) {
+	tick := time.NewTicker(m.refresh)
+	defer tick.Stop()
+	m.loadDBRefs(ctx)
+	for {
+		m.sync(ctx)
+		select {
+		case <-ctx.Done():
+			m.mu.Lock()
+			for k, cancel := range m.streams {
+				cancel()
+				delete(m.streams, k)
+			}
+			m.mu.Unlock()
+			return
+		case <-tick.C:
+			m.loadDBRefs(ctx)
+		case <-m.wake:
+		}
+	}
+}
+
+func (m *MarketManager) loadDBRefs(ctx context.Context) {
+	rows, err := m.s.ListActiveMarkets(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.log.Warn("market manager: list active markets", "err", err)
+		}
+		return
+	}
+	refs := make(map[market]bool, len(rows))
+	for _, r := range rows {
+		refs[market{r.Symbol, r.Interval}] = true
+	}
+	m.mu.Lock()
+	m.dbRefs = refs
+	m.mu.Unlock()
+}
+
+// sync starts streams that gained references and cancels those that lost all.
+func (m *MarketManager) sync(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, cancel := range m.streams {
+		if m.wsRefs[k] <= 0 && !m.dbRefs[k] {
+			cancel()
+			delete(m.streams, k)
+		}
+	}
+	want := map[market]bool{}
+	for k := range m.wsRefs {
+		want[k] = true
+	}
+	for k := range m.dbRefs {
+		want[k] = true
+	}
+	for k := range want {
+		if _, ok := m.streams[k]; ok {
+			continue
+		}
+		iv, err := IntervalFromString(k.interval)
+		if err != nil {
+			continue
+		}
+		sctx, cancel := context.WithCancel(ctx)
+		m.streams[k] = cancel
+		go m.stream(sctx, k, iv)
+	}
+}
+
+// stream keeps one StreamMarket open (with backoff) until ctx is canceled.
+func (m *MarketManager) stream(ctx context.Context, k market, iv enginepb.Interval) {
+	var b backoff
+	for ctx.Err() == nil {
+		err := m.streamOnce(ctx, k, iv, &b)
+		if ctx.Err() != nil {
+			return
+		}
+		m.log.Warn("market stream error", "symbol", k.symbol, "interval", k.interval, "err", err)
+		if !b.wait(ctx) {
+			return
+		}
+	}
+}
+
+func (m *MarketManager) streamOnce(ctx context.Context, k market, iv enginepb.Interval, b *backoff) error {
+	st, err := m.e.StreamMarket(ctx, k.symbol, iv)
+	if err != nil {
+		return err
+	}
+	for {
+		u, err := st.Recv()
+		if err != nil {
+			return err
+		}
+		b.reset()
+		m.handle(ctx, k, u)
+	}
+}
+
+func (m *MarketManager) handle(ctx context.Context, k market, u *enginepb.MarketUpdate) {
+	switch v := u.GetUpdate().(type) {
+	case *enginepb.MarketUpdate_TopOfBook:
+		if d, err := store.TopOfBookFromProto(v.TopOfBook); err == nil {
+			m.hub.PublishMarket(k.symbol, k.interval, "top_of_book", d)
+		} else {
+			m.log.Warn("bad top_of_book frame", "symbol", k.symbol, "err", err)
+		}
+	case *enginepb.MarketUpdate_Trade:
+		if d, err := store.TradeFromProto(v.Trade); err == nil {
+			m.hub.PublishMarket(k.symbol, k.interval, "trade", d)
+		} else {
+			m.log.Warn("bad trade frame", "symbol", k.symbol, "err", err)
+		}
+	case *enginepb.MarketUpdate_Candle:
+		d, err := store.CandleFromProto(v.Candle)
+		if err != nil {
+			m.log.Warn("bad candle frame", "symbol", k.symbol, "err", err)
+			return
+		}
+		m.hub.PublishMarket(k.symbol, k.interval, "candle", d)
+		if d.Closed {
+			if err := m.s.UpsertCandle(ctx, d); err != nil && ctx.Err() == nil {
+				m.log.Error("store candle", "symbol", d.Symbol, "interval", d.Interval, "open_time_ms", d.OpenTimeMs, "err", err)
+			}
+		}
+	}
+}

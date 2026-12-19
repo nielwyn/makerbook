@@ -34,3 +34,8 @@ WHERE id = $1 AND state <> $2;
 -- name: StopActiveStrategiesExcept :execrows
 UPDATE strategies SET state = 'stopped', state_message = sqlc.arg(state_message), updated_at = now()
 WHERE state IN ('starting', 'running', 'stopping') AND NOT (id = ANY (sqlc.arg(keep)::uuid[]));
+
+-- name: ListActiveMarkets :many
+SELECT DISTINCT symbol, interval FROM strategies
+WHERE state IN ('starting', 'running', 'stopping')
+ORDER BY symbol, interval;

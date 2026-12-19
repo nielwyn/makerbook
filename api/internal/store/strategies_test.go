@@ -90,3 +90,22 @@ func TestStrategyCRUD(t *testing.T) {
 		t.Fatalf("set state missing: %v", err)
 	}
 }
+
+func TestListActiveMarkets(t *testing.T) {
+	s, pool := testDB(t)
+	ctx := context.Background()
+	user := seedUser(t, pool, "markets@example.com")
+	a := seedStrategy(t, s, user, "a")
+	seedStrategy(t, s, user, "b") // stopped: not listed
+	got, err := s.ListActiveMarkets(ctx)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty: %v %v", got, err)
+	}
+	if _, err := s.SetStrategyState(ctx, a.ID, "running", nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.ListActiveMarkets(ctx)
+	if err != nil || len(got) != 1 || got[0] != (Market{Symbol: "BTCUSDT", Interval: "1h"}) {
+		t.Fatalf("running: %v %v", got, err)
+	}
+}
