@@ -15,6 +15,7 @@ pub mod config;
 pub mod convert;
 pub mod credentials;
 pub mod events;
+pub mod metrics;
 pub mod runtime;
 pub mod server;
 
@@ -29,6 +30,7 @@ pub use credentials::{
 pub use events::EventBus;
 pub use makerbook_domain::{FeeSchedule, MarketData};
 pub use makerbook_exec::{Clock, SystemClock};
+pub use metrics::{serve_metrics, EngineMetrics};
 pub use runtime::Engine;
 pub use server::EngineGrpc;
 

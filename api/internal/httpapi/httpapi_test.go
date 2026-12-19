@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
 	"github.com/nielwyn/makerbook/api/internal/jobs"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/testengine"
 	"github.com/nielwyn/makerbook/api/internal/ws"
@@ -60,6 +62,7 @@ type env struct {
 	user   uuid.UUID
 	token  string
 	logs   *syncBuf
+	reg    *prometheus.Registry
 }
 
 func newEnv(t *testing.T) *env {
@@ -88,12 +91,14 @@ func newEnvWith(t *testing.T, s *store.Store, f *testengine.Fake, e grpcclient.E
 	cfg := config.Config{
 		JWTSecret: []byte("0123456789abcdef0123456789abcdef"), CORSOrigin: "http://localhost:5173", DefaultMode: "paper",
 	}
+	reg := prometheus.NewRegistry()
 	h := NewRouter(Deps{
 		Store: s, Engine: e, Hub: hub, Status: tr, Markets: grpcclient.NewMarketManager(e, s, hub), Jobs: runner, Cfg: cfg, Log: log,
+		Metrics: metrics.New(reg),
 	})
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	en := &env{t: t, srv: srv, s: s, f: f, status: tr, logs: logs}
+	en := &env{t: t, srv: srv, s: s, f: f, status: tr, logs: logs, reg: reg}
 	en.user = testengine.SeedUser(t, s, email, password)
 	var out loginOut
 	en.do("POST", "/api/auth/login", "", `{"email":"`+email+`","password":"`+password+`"}`, http.StatusOK, &out)
@@ -653,5 +658,31 @@ func TestRecoverMiddleware(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
 	if rec.Code != http.StatusInternalServerError || errCode(t, rec.Body.String()) != "internal" || !strings.Contains(logs.String(), "boom") {
 		t.Fatalf("recover %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestMetricsUseRoutePatterns(t *testing.T) {
+	e := newEnv(t)
+	st := e.createStrategy("metrics")
+	e.api("GET", "/api/strategies/"+st.ID.String(), "", http.StatusOK, nil)
+	e.api("GET", "/api/strategies/"+uuid.NewString(), "", http.StatusNotFound, nil)
+	e.do("GET", "/api/strategies", "", "", http.StatusUnauthorized, nil)
+	e.do("GET", "/nope/"+st.ID.String(), "", "", http.StatusNotFound, nil)
+	rec := httptest.NewRecorder()
+	metrics.Handler(e.reg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	out := rec.Body.String()
+	for _, want := range []string{
+		`makerbook_api_http_requests_total{method="GET",route="GET /api/strategies/{id}",status="200"} 1`,
+		`makerbook_api_http_requests_total{method="GET",route="GET /api/strategies/{id}",status="404"} 1`,
+		`makerbook_api_http_requests_total{method="GET",route="GET /api/strategies",status="401"} 1`,
+		`makerbook_api_http_requests_total{method="POST",route="POST /api/auth/login",status="200"} 1`,
+		`makerbook_api_http_requests_total{method="GET",route="/",status="404"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, st.ID.String()) || strings.Contains(out, "/nope") {
+		t.Error("raw path leaked into metric labels")
 	}
 }

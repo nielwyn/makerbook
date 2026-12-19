@@ -1,0 +1,15 @@
+# Prometheus scrape config for makerbook. Targets are docker compose service names (step 12):
+# the engine and the API each serve GET /metrics on MAKERBOOK_METRICS_LISTEN.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: makerbook-engine
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["engine:9100"]
+  - job_name: makerbook-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:9101"]

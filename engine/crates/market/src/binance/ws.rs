@@ -1,5 +1,6 @@
 //! WebSocket connection loop and URL builders for Binance public market data.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -13,6 +14,50 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::parse::parse_stream_message;
 use crate::Backoff;
+
+/// Observes the public market-data WebSocket (metrics hook). The engine binary injects an
+/// implementation backed by Prometheus; this crate never depends on a metrics library.
+/// Both methods default to no-ops.
+pub trait WsObserver: Send + Sync {
+    /// Local receive time minus the Binance event time `E` of one message, in ms
+    /// (negative if the local clock is behind).
+    fn on_lag_ms(&self, ms: i64) {
+        let _ = ms;
+    }
+    /// The connection for `stream` (the combined stream names, e.g.
+    /// `btcusdt@trade/btcusdt@depth@100ms/btcusdt@kline_1h`) was re-established.
+    fn on_reconnect(&self, stream: &str) {
+        let _ = stream;
+    }
+}
+
+/// The default [`WsObserver`]: ignores everything.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopWsObserver;
+
+impl WsObserver for NoopWsObserver {}
+
+/// Just the event time of a stream message, combined (`{"stream":..,"data":{"E":..}}`) or raw.
+#[derive(serde::Deserialize)]
+struct EventTime {
+    #[serde(rename = "E")]
+    event_time: Option<i64>,
+    data: Option<Box<EventTime>>,
+}
+
+/// Binance event time `E` of a text frame, if it has one.
+fn event_time_ms(text: &str) -> Option<i64> {
+    let v: EventTime = serde_json::from_str(text).ok()?;
+    match v.data {
+        Some(d) => d.event_time,
+        None => v.event_time,
+    }
+}
+
+/// The `streams=` part of a combined-stream URL (bounded label for metrics).
+fn stream_label(url: &str) -> &str {
+    url.split_once("streams=").map_or(url, |(_, s)| s)
+}
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -94,11 +139,12 @@ async fn connect(url: &str, timeout: Duration) -> Result<Ws, ExchangeError> {
 pub(crate) async fn subscribe(
     url: String,
     timeout: Duration,
+    observer: Arc<dyn WsObserver>,
 ) -> Result<MarketStream, ExchangeError> {
     let ws = connect(&url, timeout).await?;
     tracing::info!(url = %url, "market ws connected");
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-    tokio::spawn(run(ws, url, timeout, tx));
+    tokio::spawn(run(ws, url, timeout, tx, observer));
     Ok(Box::pin(ReceiverStream::new(rx)))
 }
 
@@ -111,7 +157,7 @@ enum End {
     Disconnected,
 }
 
-async fn read_until_closed(ws: &mut Ws, tx: &Tx) -> End {
+async fn read_until_closed(ws: &mut Ws, tx: &Tx, observer: &dyn WsObserver) -> End {
     loop {
         let next = tokio::select! {
             _ = tx.closed() => return End::Gone,
@@ -131,11 +177,16 @@ async fn read_until_closed(ws: &mut Ws, tx: &Tx) -> End {
         };
         // Pings are answered by tungstenite while we keep reading.
         let item = match msg {
-            Message::Text(t) => match parse_stream_message(t.as_str()) {
-                Ok(Some(ev)) => Ok(ev),
-                Ok(None) => continue,
-                Err(e) => Err(e),
-            },
+            Message::Text(t) => {
+                if let Some(e) = event_time_ms(t.as_str()) {
+                    observer.on_lag_ms(super::now_ms() - e);
+                }
+                match parse_stream_message(t.as_str()) {
+                    Ok(Some(ev)) => Ok(ev),
+                    Ok(None) => continue,
+                    Err(e) => Err(e),
+                }
+            }
             Message::Close(frame) => {
                 tracing::info!(?frame, "market ws closed by server");
                 return End::Disconnected;
@@ -148,12 +199,12 @@ async fn read_until_closed(ws: &mut Ws, tx: &Tx) -> End {
     }
 }
 
-async fn run(first: Ws, url: String, timeout: Duration, tx: Tx) {
+async fn run(first: Ws, url: String, timeout: Duration, tx: Tx, observer: Arc<dyn WsObserver>) {
     let mut backoff = Backoff::new(BACKOFF_INITIAL_MS, BACKOFF_MAX_MS);
     let mut ws = first;
     loop {
         let connected_at = Instant::now();
-        if let End::Gone = read_until_closed(&mut ws, &tx).await {
+        if let End::Gone = read_until_closed(&mut ws, &tx, observer.as_ref()).await {
             return;
         }
         if connected_at.elapsed() >= STABLE_AFTER {
@@ -172,6 +223,7 @@ async fn run(first: Ws, url: String, timeout: Duration, tx: Tx) {
             match connect(&url, timeout).await {
                 Ok(ws) => {
                     tracing::info!(url = %url, "market ws reconnected");
+                    observer.on_reconnect(stream_label(&url));
                     break ws;
                 }
                 Err(e) => tracing::warn!(error = %e, "market ws reconnect failed"),
@@ -208,6 +260,43 @@ mod tests {
             stream_url("wss://x", &btc(), &[]),
             Err(ExchangeError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn extracts_event_time_and_stream_label() {
+        assert_eq!(
+            event_time_ms(
+                r#"{"stream":"btcusdt@trade","data":{"e":"trade","E":1700000000123,"T":1}}"#
+            ),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(
+            event_time_ms(r#"{"e":"depthUpdate","E":42,"U":1,"u":2}"#),
+            Some(42)
+        );
+        assert_eq!(event_time_ms(r#"{"result":null,"id":1}"#), None);
+        assert_eq!(event_time_ms("not json"), None);
+        assert_eq!(
+            stream_label("wss://x/stream?streams=btcusdt@trade/btcusdt@kline_1h"),
+            "btcusdt@trade/btcusdt@kline_1h"
+        );
+    }
+
+    #[test]
+    fn noop_observer_and_defaults() {
+        struct Counting(std::sync::atomic::AtomicI64);
+        impl WsObserver for Counting {
+            fn on_lag_ms(&self, ms: i64) {
+                self.0.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let c = Counting(std::sync::atomic::AtomicI64::new(0));
+        c.on_lag_ms(5);
+        c.on_reconnect("btcusdt@trade"); // default no-op
+        assert_eq!(c.0.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let n: Arc<dyn WsObserver> = Arc::new(NoopWsObserver);
+        n.on_lag_ms(1);
+        n.on_reconnect("x");
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! The [`Strategy`] trait and the built-in strategies ([`Dca`], [`EmaCrossRsi`]).
+//! The [`Strategy`] trait and the built-in strategies ([`Dca`], [`EmaCrossRsi`], and with
+//! cargo feature `ml` the ONNX-model strategy `MlStrategy`).
 //!
 //! Strategies are synchronous and deterministic: no I/O, no clock, no randomness. Time
 //! comes only from the candles they are fed.
@@ -9,11 +10,14 @@ pub mod build;
 pub mod dca;
 pub mod ema_cross_rsi;
 pub mod error;
+pub mod ml;
 
 pub use build::build_strategy;
 pub use dca::Dca;
 pub use ema_cross_rsi::EmaCrossRsi;
 pub use error::StrategyError;
+#[cfg(feature = "ml")]
+pub use ml::{MlParams, MlStrategy};
 
 use makerbook_domain::{
     Candle, Decimal, Fill, Interval, Position, Signal, StrategyId, StrategyKind, Symbol, TopOfBook,

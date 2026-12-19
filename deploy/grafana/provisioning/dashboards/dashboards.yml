@@ -1,0 +1,12 @@
+# Grafana dashboard provisioning: loads every JSON file in /var/lib/grafana/dashboards
+# (mount deploy/grafana/dashboards there).
+apiVersion: 1
+providers:
+  - name: makerbook
+    folder: makerbook
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

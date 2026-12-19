@@ -14,10 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/nielwyn/makerbook/api/internal/config"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
 	"github.com/nielwyn/makerbook/api/internal/httpapi"
 	"github.com/nielwyn/makerbook/api/internal/jobs"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/ws"
 )
@@ -83,7 +86,27 @@ func run() error {
 	markets := grpcclient.NewMarketManager(engine, s, hub)
 	runner := jobs.NewRunner(engine, s, hub)
 
+	// Prometheus metrics on their own listener (MAKERBOOK_METRICS_LISTEN, unset = off).
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+	m.SetEngineConnected(func() bool { return tracker.Get().Connected })
+	m.SetWSClients(hub.Clients)
+	m.SetBadEvents(grpcclient.BadEvents)
+	grpcclient.SetMetrics(m)
+	runner.SetMetrics(m)
+	metricsAddr := strings.TrimSpace(os.Getenv("MAKERBOOK_METRICS_LISTEN"))
+
 	var wg sync.WaitGroup
+	if metricsAddr != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			log.Info("metrics listening", "addr", metricsAddr)
+			if err := metrics.Serve(ctx, metricsAddr, reg); err != nil {
+				log.Error("metrics listener failed", "addr", metricsAddr, "err", err)
+			}
+		}()
+	}
 	for _, fn := range []func(){
 		func() { grpcclient.RunEventConsumer(ctx, engine, s, hub, tracker) },
 		func() { markets.Run(ctx) },
@@ -99,6 +122,7 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: httpapi.NewRouter(httpapi.Deps{
 			Store: s, Engine: engine, Hub: hub, Status: tracker, Markets: markets, Jobs: runner, Cfg: cfg, Log: log,
+			Metrics: m,
 		}),
 	}
 	errc := make(chan error, 1)

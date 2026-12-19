@@ -1,0 +1,6 @@
+# Offline training only (ml/train.py); not used by the engine or CI.
+numpy==2.3.5
+pandas==2.3.3
+scikit-learn==1.7.2
+skl2onnx==1.19.1
+onnx==1.19.1

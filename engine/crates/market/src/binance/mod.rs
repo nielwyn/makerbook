@@ -7,6 +7,9 @@ pub mod trade;
 pub mod user_stream;
 mod ws;
 
+pub use ws::{NoopWsObserver, WsObserver};
+
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use makerbook_domain::{
@@ -69,10 +72,19 @@ impl BinanceConfig {
 }
 
 /// Binance [`MarketData`] over public WebSocket streams and REST endpoints.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BinanceMarketData {
     cfg: BinanceConfig,
     http: reqwest::Client,
+    observer: Arc<dyn WsObserver>,
+}
+
+impl std::fmt::Debug for BinanceMarketData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinanceMarketData")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
 }
 
 fn now_ms() -> TsMs {
@@ -90,7 +102,18 @@ impl BinanceMarketData {
             .timeout(Duration::from_millis(cfg.request_timeout_ms))
             .build()
             .map_err(|e| MarketError::Config(format!("http client: {e}")))?;
-        Ok(Self { cfg, http })
+        Ok(Self {
+            cfg,
+            http,
+            observer: Arc::new(NoopWsObserver),
+        })
+    }
+
+    /// Reports WebSocket lag and reconnects of every later `subscribe` to `observer`
+    /// (default: [`NoopWsObserver`]).
+    pub fn with_ws_observer(mut self, observer: Arc<dyn WsObserver>) -> Self {
+        self.observer = observer;
+        self
     }
 
     async fn get(&self, url: &str) -> Result<String, ExchangeError> {
@@ -129,7 +152,12 @@ impl MarketData for BinanceMarketData {
         streams: &[StreamKind],
     ) -> Result<MarketStream, ExchangeError> {
         let url = ws::stream_url(&self.cfg.ws_url, symbol, streams)?;
-        ws::subscribe(url, Duration::from_millis(self.cfg.request_timeout_ms)).await
+        ws::subscribe(
+            url,
+            Duration::from_millis(self.cfg.request_timeout_ms),
+            Arc::clone(&self.observer),
+        )
+        .await
     }
 
     async fn depth_snapshot(

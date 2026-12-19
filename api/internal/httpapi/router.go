@@ -9,6 +9,7 @@ import (
 	"github.com/nielwyn/makerbook/api/internal/config"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
 	"github.com/nielwyn/makerbook/api/internal/jobs"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/ws"
 )
@@ -23,6 +24,8 @@ type Deps struct {
 	Jobs    *jobs.Runner
 	Cfg     config.Config
 	Log     *slog.Logger
+	// Metrics records per-route request counts and durations; nil = off.
+	Metrics *metrics.Metrics
 }
 
 type api struct{ Deps }
@@ -35,15 +38,18 @@ func NewRouter(d Deps) http.Handler {
 	a := &api{d}
 	mux := http.NewServeMux()
 	authed := auth.Middleware(d.Cfg.JWTSecret)
-	protect := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, authed(h)) }
+	// Every route is labelled with its own pattern (never the raw path); metrics wrap auth so
+	// 401s are counted too.
+	handle := func(pattern string, h http.Handler) { mux.Handle(pattern, d.Metrics.HTTPMiddleware(pattern, h)) }
+	protect := func(pattern string, h http.HandlerFunc) { handle(pattern, authed(h)) }
 
-	mux.HandleFunc("POST /api/auth/login", a.login)
-	mux.HandleFunc("GET /api/health", a.health)
+	handle("POST /api/auth/login", http.HandlerFunc(a.login))
+	handle("GET /api/health", http.HandlerFunc(a.health))
 	var onSub func(symbol, interval string, delta int)
 	if d.Markets != nil {
 		onSub = d.Markets.Ref
 	}
-	mux.Handle("GET /api/ws", d.Hub.Handler(d.Cfg.JWTSecret, d.Cfg.CORSOrigin, func() any { return d.Status.Get() }, onSub))
+	handle("GET /api/ws", d.Hub.Handler(d.Cfg.JWTSecret, d.Cfg.CORSOrigin, func() any { return d.Status.Get() }, onSub))
 
 	protect("GET /api/status", a.status)
 	protect("GET /api/strategies", a.listStrategies)
@@ -65,7 +71,7 @@ func NewRouter(d Deps) http.Handler {
 	protect("POST /api/backtests/{id}/cancel", a.cancelBacktest)
 	protect("POST /api/halt", a.halt)
 	protect("POST /api/resume", a.resume)
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { notFound(w, "route") })
+	handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { notFound(w, "route") }))
 
 	var h http.Handler = mux
 	h = corsMW(d.Cfg.CORSOrigin)(h)

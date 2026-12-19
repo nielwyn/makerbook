@@ -17,6 +17,7 @@ import (
 	"github.com/nielwyn/makerbook/api/internal/dto"
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/ws"
 )
@@ -44,7 +45,12 @@ type Runner struct {
 
 	mu      sync.Mutex // serializes claim+register against Cancel
 	running map[uuid.UUID]*active
+	metrics *metrics.Metrics // nil = not recorded
 }
+
+// SetMetrics makes the runner count runs entering running/done/failed/canceled in m.
+// Call before Run.
+func (r *Runner) SetMetrics(m *metrics.Metrics) { r.metrics = m }
 
 // NewRunner returns an idle runner; call Run.
 func NewRunner(e grpcclient.Engine, s *store.Store, hub *ws.Hub) *Runner {
@@ -84,6 +90,7 @@ func (r *Runner) claim(ctx context.Context) (store.BacktestRun, *active, bool) {
 	rctx, cancel := context.WithCancel(ctx)
 	a := &active{ctx: rctx, cancel: cancel, done: make(chan struct{})}
 	r.running[run.ID] = a
+	r.metrics.Backtest("running")
 	return run, a, true
 }
 
@@ -99,6 +106,7 @@ func (r *Runner) Cancel(ctx context.Context, runID uuid.UUID) (bool, error) {
 	cur, err := r.s.CancelQueued(ctx, run.UserID, runID)
 	if err == nil {
 		r.mu.Unlock()
+		r.metrics.Backtest(cur.Status)
 		r.hub.Broadcast("backtest_finished", dto.BacktestFinished{RunID: runID.String(), Status: cur.Status})
 		return true, nil
 	}
@@ -154,6 +162,7 @@ func (r *Runner) execute(parent context.Context, run store.BacktestRun, a *activ
 		log.Error("finish backtest", "status", st, "err", err)
 		return
 	}
+	r.metrics.Backtest(st)
 	r.hub.Broadcast("backtest_finished", dto.BacktestFinished{RunID: run.ID.String(), Status: st})
 }
 

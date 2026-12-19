@@ -93,6 +93,9 @@ func (h *Hub) add(c *conn, first []byte) {
 	h.conns[c] = struct{}{}
 }
 
+// Clients returns the number of connected browser WebSockets (makerbook_api_ws_clients).
+func (h *Hub) Clients() int { return h.count() }
+
 func (h *Hub) remove(c *conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

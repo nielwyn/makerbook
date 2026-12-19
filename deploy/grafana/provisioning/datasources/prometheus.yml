@@ -1,0 +1,10 @@
+# Grafana datasource provisioning: the compose Prometheus service.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: makerbook-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

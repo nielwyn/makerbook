@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shopspring/decimal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -19,6 +21,7 @@ import (
 	"github.com/nielwyn/makerbook/api/internal/auth"
 	"github.com/nielwyn/makerbook/api/internal/dto"
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/testengine"
 	"github.com/nielwyn/makerbook/api/internal/ws"
@@ -350,6 +353,9 @@ func TestEventConsumerPersistsAndBroadcastsInOrder(t *testing.T) {
 	user, strat := seedRunning(t, s)
 	tr := NewStatusTracker()
 	w := newWSClient(t, func() any { return tr.Get() }, nil)
+	reg := prometheus.NewRegistry()
+	SetMetrics(metrics.New(reg))
+	t.Cleanup(func() { SetMetrics(nil) })
 	sid := strat.ID.String()
 	for _, ev := range []*enginepb.EngineEvent{
 		orderEv("c1", enginepb.OrderStatus_ORDER_STATUS_NEW, 10),
@@ -385,6 +391,11 @@ func TestEventConsumerPersistsAndBroadcastsInOrder(t *testing.T) {
 	if rp, seq, _ := s.ResumePoint(context.Background()); rp != f.RunID() || seq != 4 {
 		t.Fatalf("resume point %s %d", rp, seq)
 	}
+	// Duplicates from the replay are not counted again; the drop counts one reconnect.
+	scrapeUntil(t, reg,
+		`makerbook_api_events_persisted_total{kind="order_update"} 2`,
+		`makerbook_api_events_persisted_total{kind="resumed"} 1`,
+		`makerbook_api_event_stream_reconnects_total 1`)
 }
 
 func TestEventConsumerResumesAfterLastSeq(t *testing.T) {
@@ -521,4 +532,28 @@ func TestMarketManagerDBRefs(t *testing.T) {
 	cancel()
 	<-done
 	waitFor(t, "streams stopped on shutdown", func() bool { return f.MarketStreams("BTCUSDT", enginepb.Interval_INTERVAL_1M) == 0 })
+}
+
+// scrapeUntil polls reg's /metrics text until it contains every want (5 s deadline).
+func scrapeUntil(t *testing.T, reg *prometheus.Registry, want ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rec := httptest.NewRecorder()
+		metrics.Handler(reg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		out, missing := rec.Body.String(), ""
+		for _, w := range want {
+			if !strings.Contains(out, w) {
+				missing = w
+				break
+			}
+		}
+		if missing == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("metrics missing %q in\n%s", missing, out)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
