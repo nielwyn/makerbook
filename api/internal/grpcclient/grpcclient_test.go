@@ -473,6 +473,7 @@ func TestMarketManagerRefcountAndCandles(t *testing.T) {
 	rc := &refCounter{}
 	w := newWSClient(t, func() any { return nil }, rc.on)
 	m := NewMarketManager(c, s, w.hub)
+	m.now = func() time.Time { return time.UnixMilli(100_000) } // inside the forming 60_000 bar
 	rc.mu.Lock()
 	rc.m = m
 	rc.mu.Unlock()
@@ -552,6 +553,7 @@ func TestMarketManagerStoresBackfillButPublishesOnlyNewer(t *testing.T) {
 		}
 	})
 	m := NewMarketManager(nil, s, w.hub)
+	m.now = func() time.Time { return time.UnixMilli(200_000) }
 	ctx := context.Background()
 	if err := w.conn.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe_market","data":{"symbol":"BTCUSDT","interval":"1m"}}`)); err != nil {
 		t.Fatal(err)
@@ -603,6 +605,29 @@ func TestMarketManagerStoresBackfillButPublishesOnlyNewer(t *testing.T) {
 	}
 	if want := []int64{60_000, 120_000, 180_000}; !slices.Equal(stored, want) {
 		t.Fatalf("stored %v want %v", stored, want)
+	}
+}
+
+func TestHistoricalCandles(t *testing.T) {
+	now := time.UnixMilli(9*60_000 + 30_000) // halfway through the 9th bar
+	bar := func(open int64, closed bool) store.Candle {
+		return store.Candle{OpenTimeMs: open, CloseTimeMs: open + 59_999, Closed: closed}
+	}
+	cases := []struct {
+		name string
+		c    store.Candle
+		want bool
+	}{
+		{"forming bar", bar(9*60_000, false), false},
+		{"bar that just closed", bar(8*60_000, true), false},
+		{"closed two bars ago", bar(7*60_000, true), true},
+		{"backfill from an hour ago", bar(0, true), true},
+		{"old but not closed (never history)", bar(0, false), false},
+	}
+	for _, tc := range cases {
+		if got := historical(tc.c, now); got != tc.want {
+			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

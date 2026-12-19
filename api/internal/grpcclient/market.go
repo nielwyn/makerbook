@@ -37,6 +37,8 @@ type MarketManager struct {
 	// lastPub is the open_time_ms of the newest candle published per market; kept across
 	// stream restarts (bounded by the valid markets).
 	lastPub map[market]int64
+	// now is the wall clock (replaced in tests); used only to tell history from live candles.
+	now func() time.Time
 }
 
 // NewMarketManager returns an idle manager; call Run.
@@ -44,7 +46,7 @@ func NewMarketManager(e Engine, s *store.Store, hub *ws.Hub) *MarketManager {
 	return &MarketManager{
 		e: e, s: s, hub: hub, log: slog.Default(), refresh: marketRefreshEvery,
 		wsRefs: map[market]int{}, dbRefs: map[market]bool{}, streams: map[market]context.CancelFunc{},
-		wake: make(chan struct{}, 1), lastPub: map[market]int64{},
+		wake: make(chan struct{}, 1), lastPub: map[market]int64{}, now: time.Now,
 	}
 }
 
@@ -187,7 +189,7 @@ func (m *MarketManager) handle(ctx context.Context, k market, u *enginepb.Market
 			m.log.Warn("bad candle frame", "symbol", k.symbol, "err", err)
 			return
 		}
-		if m.claimCandle(k, d.OpenTimeMs) {
+		if !historical(d, m.now()) && m.claimCandle(k, d.OpenTimeMs) {
 			m.hub.PublishMarket(k.symbol, k.interval, "candle", d)
 		}
 		if d.Closed {
@@ -196,6 +198,13 @@ func (m *MarketManager) handle(ctx context.Context, k market, u *enginepb.Market
 			}
 		}
 	}
+}
+
+// historical reports whether c is a closed candle that ended more than one full interval before
+// now: engine backfill or a replay. History is stored but never broadcast, so a fresh API does not
+// flood browsers (256-frame send buffer) with hundreds of old bars on its first stream.
+func historical(c store.Candle, now time.Time) bool {
+	return c.Closed && c.CloseTimeMs+(c.CloseTimeMs-c.OpenTimeMs+1) < now.UnixMilli()
 }
 
 // claimCandle reports whether a candle opening at openTimeMs may be published for k (not older
