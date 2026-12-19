@@ -3,6 +3,8 @@ import type {
 	BacktestIn,
 	BacktestRun,
 	Candle,
+	Credential,
+	CredentialIn,
 	EngineStatus,
 	EquityPoint,
 	Fill,
@@ -195,6 +197,11 @@ export const api = {
 			items(request<{ items: EquityPoint[] }>('GET', `/backtests/${enc(id)}/equity`)),
 		fills: (id: string) => items(request<{ items: Fill[] }>('GET', `/backtests/${enc(id)}/fills`)),
 		cancel: (id: string) => request<BacktestRun>('POST', `/backtests/${enc(id)}/cancel`)
+	},
+	credentials: {
+		list: () => items(request<{ items: Credential[] }>('GET', '/credentials')),
+		create: (c: CredentialIn) => request<Credential>('POST', '/credentials', { body: c }),
+		remove: (id: string) => request<void>('DELETE', `/credentials/${enc(id)}`)
 	},
 	halt: (reason: string) => request<HaltResult>('POST', '/halt', { body: { reason } }),
 	resume: (reason: string) => request<EngineStatus>('POST', '/resume', { body: { reason } })

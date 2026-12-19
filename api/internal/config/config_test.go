@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,20 +9,27 @@ import (
 
 const testJWT = "0123456789abcdef0123456789abcdef"
 
+// testKEK is an obviously fake 32-byte key encryption key (all 0x11 bytes).
+var testKEK = base64.StdEncoding.EncodeToString([]byte(strings.Repeat("\x11", 32)))
+
 func env(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
 }
 
 func TestLoadDefaults(t *testing.T) {
 	c, err := Load(env(map[string]string{
-		"MAKERBOOK_DATABASE_URL": "postgres://x",
-		"MAKERBOOK_JWT_SECRET":   testJWT,
+		"MAKERBOOK_DATABASE_URL":       "postgres://x",
+		"MAKERBOOK_JWT_SECRET":         testJWT,
+		"MAKERBOOK_KEY_ENCRYPTION_KEY": testKEK,
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Config{APIListen: "127.0.0.1:8080", EngineAddr: "127.0.0.1:50051", DatabaseURL: "postgres://x",
 		CORSOrigin: "http://localhost:5173", LogLevel: "info", LogFormat: "json", DefaultMode: "paper"}
+	if c.KeyEncryptionKey != testKEK {
+		t.Fatal("key encryption key not loaded")
+	}
 	if string(c.JWTSecret) != testJWT || c.DatabaseURL != want.DatabaseURL || c.BootstrapEmail != "" || c.BootstrapPassword != "" {
 		t.Fatalf("got %v", c)
 	}
@@ -32,7 +40,7 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverridesAndErrors(t *testing.T) {
 	base := func() map[string]string {
-		return map[string]string{"MAKERBOOK_DATABASE_URL": "postgres://x", "MAKERBOOK_JWT_SECRET": testJWT}
+		return map[string]string{"MAKERBOOK_DATABASE_URL": "postgres://x", "MAKERBOOK_JWT_SECRET": testJWT, "MAKERBOOK_KEY_ENCRYPTION_KEY": testKEK}
 	}
 	tests := []struct {
 		name    string
@@ -48,6 +56,14 @@ func TestLoadOverridesAndErrors(t *testing.T) {
 		{"missing db", func(m map[string]string) { delete(m, "MAKERBOOK_DATABASE_URL") }, "DATABASE_URL"},
 		{"missing jwt", func(m map[string]string) { delete(m, "MAKERBOOK_JWT_SECRET") }, "JWT_SECRET is required"},
 		{"short jwt", func(m map[string]string) { m["MAKERBOOK_JWT_SECRET"] = "short" }, "at least 32"},
+		{"missing kek", func(m map[string]string) { delete(m, "MAKERBOOK_KEY_ENCRYPTION_KEY") }, "KEY_ENCRYPTION_KEY is required"},
+		{"kek not base64", func(m map[string]string) { m["MAKERBOOK_KEY_ENCRYPTION_KEY"] = "%%%" }, "must be standard base64"},
+		{"kek 16 bytes", func(m map[string]string) {
+			m["MAKERBOOK_KEY_ENCRYPTION_KEY"] = base64.StdEncoding.EncodeToString(make([]byte, 16))
+		}, "decode to 32 bytes, got 16"},
+		{"kek 33 bytes", func(m map[string]string) {
+			m["MAKERBOOK_KEY_ENCRYPTION_KEY"] = base64.StdEncoding.EncodeToString(make([]byte, 33))
+		}, "decode to 32 bytes, got 33"},
 		{"bad mode", func(m map[string]string) { m["MAKERBOOK_MODE"] = "backtest" }, "MAKERBOOK_MODE"},
 		{"bad log format", func(m map[string]string) { m["MAKERBOOK_LOG_FORMAT"] = "xml" }, "LOG_FORMAT"},
 	}
@@ -73,9 +89,9 @@ func TestLoadOverridesAndErrors(t *testing.T) {
 }
 
 func TestStringRedacts(t *testing.T) {
-	c := Config{DatabaseURL: "postgres://u:pw@h", JWTSecret: []byte(testJWT), BootstrapPassword: "hunter2"}
+	c := Config{DatabaseURL: "postgres://u:pw@h", JWTSecret: []byte(testJWT), BootstrapPassword: "hunter2", KeyEncryptionKey: testKEK}
 	for _, s := range []string{fmt.Sprint(c), fmt.Sprintf("%#v", c), fmt.Sprintf("%+v", c)} {
-		if strings.Contains(s, testJWT) || strings.Contains(s, "hunter2") || strings.Contains(s, "pw@h") {
+		if strings.Contains(s, testJWT) || strings.Contains(s, "hunter2") || strings.Contains(s, "pw@h") || strings.Contains(s, testKEK) {
 			t.Fatalf("secret leaked: %s", s)
 		}
 	}

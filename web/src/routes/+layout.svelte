@@ -14,7 +14,8 @@
 		{ href: '/dashboard' as const, label: 'Dashboard' },
 		{ href: '/strategies' as const, label: 'Strategies' },
 		{ href: '/orders' as const, label: 'Orders' },
-		{ href: '/backtests' as const, label: 'Backtests' }
+		{ href: '/backtests' as const, label: 'Backtests' },
+		{ href: '/settings' as const, label: 'Settings' }
 	];
 
 	const path = $derived(page.url.pathname);

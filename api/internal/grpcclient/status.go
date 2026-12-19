@@ -17,8 +17,18 @@ const (
 
 // StatusTracker holds the latest EngineStatus. Safe for concurrent use.
 type StatusTracker struct {
-	mu sync.Mutex
-	st dto.EngineStatus
+	mu        sync.Mutex
+	st        dto.EngineStatus
+	onConnect []func()
+}
+
+// OnConnect registers fn to run (in its own goroutine) every time the engine becomes connected:
+// a transition from disconnected to connected, or a new engine_run_id while connected (an engine
+// restart that the poller saw without a disconnect in between). Used to push credentials.
+func (t *StatusTracker) OnConnect(fn func()) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.onConnect = append(t.onConnect, fn)
 }
 
 // NewStatusTracker starts disconnected.
@@ -31,15 +41,31 @@ func (t *StatusTracker) Get() dto.EngineStatus {
 	return t.st
 }
 
-// Set stores st and reports whether it changed.
+// Set stores st and reports whether it changed. A (re)connect fires the OnConnect hooks.
 func (t *StatusTracker) Set(st dto.EngineStatus) bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.st.Equal(st) {
+		t.mu.Unlock()
 		return false
 	}
+	connected := st.Connected && (!t.st.Connected || !sameRun(t.st.EngineRunID, st.EngineRunID))
 	t.st = st
+	var hooks []func()
+	if connected {
+		hooks = append(hooks, t.onConnect...)
+	}
+	t.mu.Unlock()
+	for _, fn := range hooks {
+		go fn()
+	}
 	return true
+}
+
+func sameRun(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // SetDisconnected marks the engine unreachable, keeping the last known run info. Reports change.
