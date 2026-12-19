@@ -6,6 +6,7 @@ Package makerbook-engine (binary makerbook-engine): implements every RPC in prot
 ## Depends on
 - Steps 02–06 merged: `cd engine && cargo test --workspace`
 - proto/engine.proto (C5); contracts/C1-vocab.md, C2-domain.md, C3-traits.md, C4-events-db.md (all rules), C8-env.md
+- Notes from steps 05/06: PaperExecutor rejects only from PendingNew (first event is New or Rejected); backtest also exposes run_backtest_with_strategy (tests); backtest fill ts = candle open (taker) / close (maker); data in MAKERBOOK_DATA_DIR (repo ./data has BTCUSDT 2024-01).
 - Crate APIs: makerbook_market::{BinanceConfig, BinanceMarketData, MarketFeed, MarketFeedHandle}; makerbook_strategy::{build_strategy, Strategy, StrategyContext}; makerbook_backtest::{BacktestRequest, BacktestUpdate, run_backtest, load_1m, default_rules}; makerbook_risk::{RiskManager, RiskInput, KillSwitch}; makerbook_exec::{Executor, ExecEvent, PaperExecutor, SystemClock, Clock}.
 
 ## Context
