@@ -24,3 +24,5 @@ data/
 .idea/
 .vscode/
 .DS_Store
+testing/results/*
+!testing/results/summary.md
