@@ -7,6 +7,7 @@ members = [
     "crates/strategy",
     "crates/risk",
     "crates/exec",
+    "crates/backtest",
 ]
 
 [workspace.package]
@@ -25,6 +26,9 @@ async-trait = "0.1"
 futures-core = "0.3"
 makerbook-domain = { path = "crates/domain" }
 makerbook-risk = { path = "crates/risk" }
+makerbook-market = { path = "crates/market" }
+makerbook-strategy = { path = "crates/strategy" }
+makerbook-exec = { path = "crates/exec" }
 futures-util = "0.3"
 tokio = { version = "1", default-features = false }
 tokio-stream = "0.1"
@@ -34,3 +38,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 proptest = "1"
 criterion = "0.8"
+anyhow = "1"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+csv = "1"
+sha2 = "0.11"

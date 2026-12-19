@@ -1,0 +1,37 @@
+[package]
+name = "makerbook-backtest"
+version = "0.1.0"
+description = "Deterministic candle-based backtester and Binance kline importer for makerbook"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "makerbook_backtest"
+
+[[bin]]
+name = "makerbook-import"
+path = "src/bin/import.rs"
+
+[dependencies]
+makerbook-domain = { workspace = true }
+makerbook-market = { workspace = true }
+makerbook-strategy = { workspace = true }
+makerbook-risk = { workspace = true }
+makerbook-exec = { workspace = true }
+rust_decimal = { workspace = true, features = ["maths"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zip = { workspace = true }
+csv = { workspace = true }
+# Used only by the makerbook-import binary.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+rust_decimal_macros = { workspace = true }
