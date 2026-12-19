@@ -174,3 +174,60 @@ describe('requests', () => {
 		expect(onUnauth).toHaveBeenCalledOnce();
 	});
 });
+
+describe('credentials', () => {
+	beforeEach(() => {
+		store.setItem(TOKEN_KEY, 'jwt-1');
+		store.setItem(EXPIRES_KEY, far());
+	});
+
+	const cred = {
+		id: 'c1',
+		exchange: 'binance' as const,
+		label: 'main',
+		testnet: true as const,
+		created_ms: 1
+	};
+
+	it('list unwraps items', async () => {
+		respond(200, { items: [cred] });
+		await expect(api.credentials.list()).resolves.toEqual([cred]);
+		expect(calls[0]?.url).toBe('/api/credentials');
+		expect(calls[0]?.init.method).toBe('GET');
+		expect(new Headers(calls[0]?.init.headers).get('Authorization')).toBe('Bearer jwt-1');
+	});
+
+	it('create posts CredentialIn and returns Credential', async () => {
+		respond(201, cred);
+		const body = {
+			exchange: 'binance' as const,
+			label: 'main',
+			api_key: 'FAKE'.repeat(5),
+			api_secret: 'FAKE'.repeat(6)
+		};
+		await expect(api.credentials.create(body)).resolves.toEqual(cred);
+		expect(calls[0]?.url).toBe('/api/credentials');
+		expect(calls[0]?.init.method).toBe('POST');
+		expect(new Headers(calls[0]?.init.headers).get('Content-Type')).toBe('application/json');
+		expect(JSON.parse(String(calls[0]?.init.body))).toEqual(body);
+	});
+
+	it('create surfaces 409 conflict', async () => {
+		respond(409, { error: { code: 'conflict', message: 'label exists' } });
+		await expect(
+			api.credentials.create({
+				exchange: 'binance',
+				label: 'main',
+				api_key: 'FAKE'.repeat(5),
+				api_secret: 'FAKE'.repeat(5)
+			})
+		).rejects.toMatchObject({ status: 409, code: 'conflict' });
+	});
+
+	it('remove sends DELETE with an encoded id and handles 204', async () => {
+		respond(204);
+		await expect(api.credentials.remove('a/b')).resolves.toBeUndefined();
+		expect(calls[0]?.url).toBe('/api/credentials/a%2Fb');
+		expect(calls[0]?.init.method).toBe('DELETE');
+	});
+});

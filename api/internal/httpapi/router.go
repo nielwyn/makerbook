@@ -1,4 +1,4 @@
-// Package httpapi serves the C7 HTTP API (every route except /api/credentials, step 10).
+// Package httpapi serves the C7 HTTP API.
 package httpapi
 
 import (
@@ -7,6 +7,7 @@ import (
 
 	"github.com/nielwyn/makerbook/api/internal/auth"
 	"github.com/nielwyn/makerbook/api/internal/config"
+	"github.com/nielwyn/makerbook/api/internal/crypto"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
 	"github.com/nielwyn/makerbook/api/internal/jobs"
 	"github.com/nielwyn/makerbook/api/internal/metrics"
@@ -26,6 +27,10 @@ type Deps struct {
 	Log     *slog.Logger
 	// Metrics records per-route request counts and durations; nil = off.
 	Metrics *metrics.Metrics
+	// Box seals exchange credentials; nil makes POST /api/credentials fail with 500.
+	Box *crypto.Box
+	// Pusher pushes credentials to the engine after a create; nil = built from Engine, Store, Box.
+	Pusher *grpcclient.CredentialPusher
 }
 
 type api struct{ Deps }
@@ -34,6 +39,9 @@ type api struct{ Deps }
 func NewRouter(d Deps) http.Handler {
 	if d.Log == nil {
 		d.Log = slog.Default()
+	}
+	if d.Pusher == nil && d.Box != nil {
+		d.Pusher = grpcclient.NewCredentialPusher(d.Engine, d.Store, d.Box, d.Log)
 	}
 	a := &api{d}
 	mux := http.NewServeMux()
@@ -71,6 +79,9 @@ func NewRouter(d Deps) http.Handler {
 	protect("POST /api/backtests/{id}/cancel", a.cancelBacktest)
 	protect("POST /api/halt", a.halt)
 	protect("POST /api/resume", a.resume)
+	protect("GET /api/credentials", a.listCredentials)
+	protect("POST /api/credentials", a.createCredential)
+	protect("DELETE /api/credentials/{id}", a.deleteCredential)
 	handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { notFound(w, "route") }))
 
 	var h http.Handler = mux

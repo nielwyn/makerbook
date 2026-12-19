@@ -267,6 +267,21 @@ export interface Page<T> {
 	items: T[];
 	next_before_ms: number | null;
 }
+/** C7 Credential: a stored testnet key pair. Key material is never returned. */
+export interface Credential {
+	id: string;
+	exchange: 'binance';
+	label: string;
+	testnet: true;
+	created_ms: number;
+}
+/** C7 CredentialIn: sent once, never stored client-side (testnet is always true server-side). */
+export interface CredentialIn {
+	exchange: 'binance';
+	label: string;
+	api_key: string;
+	api_secret: string;
+}
 export interface HaltResult {
 	canceled_orders: number;
 	stopped_strategies: number;

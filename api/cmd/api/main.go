@@ -14,9 +14,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/nielwyn/makerbook/api/internal/config"
+	"github.com/nielwyn/makerbook/api/internal/crypto"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
 	"github.com/nielwyn/makerbook/api/internal/httpapi"
 	"github.com/nielwyn/makerbook/api/internal/jobs"
@@ -51,6 +53,10 @@ func run() error {
 	}
 	log := newLogger(cfg)
 	slog.SetDefault(log)
+	box, err := crypto.NewBox(cfg.KeyEncryptionKey)
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -85,6 +91,9 @@ func run() error {
 	tracker := grpcclient.NewStatusTracker()
 	markets := grpcclient.NewMarketManager(engine, s, hub)
 	runner := jobs.NewRunner(engine, s, hub)
+	// Testnet credentials: pushed at startup, after every create and on every engine (re)connect.
+	pusher := grpcclient.NewCredentialPusher(engine, s, box, log)
+	tracker.OnConnect(pusher.Hook(ctx))
 
 	// Prometheus metrics on their own listener (MAKERBOOK_METRICS_LISTEN, unset = off).
 	reg := prometheus.NewRegistry()
@@ -108,6 +117,7 @@ func run() error {
 		}()
 	}
 	for _, fn := range []func(){
+		func() { _ = pusher.Push(ctx, uuid.Nil) },
 		func() { grpcclient.RunEventConsumer(ctx, engine, s, hub, tracker) },
 		func() { markets.Run(ctx) },
 		func() { grpcclient.RunStatusPoller(ctx, engine, tracker, hub) },
@@ -122,7 +132,7 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: httpapi.NewRouter(httpapi.Deps{
 			Store: s, Engine: engine, Hub: hub, Status: tracker, Markets: markets, Jobs: runner, Cfg: cfg, Log: log,
-			Metrics: m,
+			Metrics: m, Box: box, Pusher: pusher,
 		}),
 	}
 	errc := make(chan error, 1)
