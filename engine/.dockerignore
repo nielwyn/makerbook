@@ -1,0 +1,7 @@
+target/
+**/target/
+data/
+.env*
+*.pem
+*.key
+.git
