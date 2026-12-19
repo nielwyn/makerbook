@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/market", "crates/indicators", "crates/strategy"]
+members = [
+    "crates/domain",
+    "crates/market",
+    "crates/indicators",
+    "crates/strategy",
+    "crates/risk",
+    "crates/exec",
+]
 
 [workspace.package]
 edition = "2021"
@@ -17,6 +24,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 async-trait = "0.1"
 futures-core = "0.3"
 makerbook-domain = { path = "crates/domain" }
+makerbook-risk = { path = "crates/risk" }
 futures-util = "0.3"
 tokio = { version = "1", default-features = false }
 tokio-stream = "0.1"
