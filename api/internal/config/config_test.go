@@ -1,0 +1,82 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+const testJWT = "0123456789abcdef0123456789abcdef"
+
+func env(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestLoadDefaults(t *testing.T) {
+	c, err := Load(env(map[string]string{
+		"MAKERBOOK_DATABASE_URL": "postgres://x",
+		"MAKERBOOK_JWT_SECRET":   testJWT,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{APIListen: "127.0.0.1:8080", EngineAddr: "127.0.0.1:50051", DatabaseURL: "postgres://x",
+		CORSOrigin: "http://localhost:5173", LogLevel: "info", LogFormat: "json", DefaultMode: "paper"}
+	if string(c.JWTSecret) != testJWT || c.DatabaseURL != want.DatabaseURL || c.BootstrapEmail != "" || c.BootstrapPassword != "" {
+		t.Fatalf("got %v", c)
+	}
+	if fmt.Sprint(c) != fmt.Sprint(want) {
+		t.Fatalf("got %v want %v", c, want)
+	}
+}
+
+func TestLoadOverridesAndErrors(t *testing.T) {
+	base := func() map[string]string {
+		return map[string]string{"MAKERBOOK_DATABASE_URL": "postgres://x", "MAKERBOOK_JWT_SECRET": testJWT}
+	}
+	tests := []struct {
+		name    string
+		mut     func(m map[string]string)
+		wantErr string
+	}{
+		{"ok overrides", func(m map[string]string) {
+			m["MAKERBOOK_MODE"] = "live"
+			m["MAKERBOOK_API_LISTEN"] = ":9000"
+			m["MAKERBOOK_BOOTSTRAP_EMAIL"] = "a@b.c"
+			m["MAKERBOOK_BOOTSTRAP_PASSWORD"] = "pw"
+		}, ""},
+		{"missing db", func(m map[string]string) { delete(m, "MAKERBOOK_DATABASE_URL") }, "DATABASE_URL"},
+		{"missing jwt", func(m map[string]string) { delete(m, "MAKERBOOK_JWT_SECRET") }, "JWT_SECRET is required"},
+		{"short jwt", func(m map[string]string) { m["MAKERBOOK_JWT_SECRET"] = "short" }, "at least 32"},
+		{"bad mode", func(m map[string]string) { m["MAKERBOOK_MODE"] = "backtest" }, "MAKERBOOK_MODE"},
+		{"bad log format", func(m map[string]string) { m["MAKERBOOK_LOG_FORMAT"] = "xml" }, "LOG_FORMAT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := base()
+			tt.mut(m)
+			c, err := Load(env(m))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.DefaultMode != "live" || c.APIListen != ":9000" || c.BootstrapEmail != "a@b.c" || c.BootstrapPassword != "pw" {
+					t.Fatalf("overrides not applied: %v", c)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestStringRedacts(t *testing.T) {
+	c := Config{DatabaseURL: "postgres://u:pw@h", JWTSecret: []byte(testJWT), BootstrapPassword: "hunter2"}
+	for _, s := range []string{fmt.Sprint(c), fmt.Sprintf("%#v", c), fmt.Sprintf("%+v", c)} {
+		if strings.Contains(s, testJWT) || strings.Contains(s, "hunter2") || strings.Contains(s, "pw@h") {
+			t.Fatalf("secret leaked: %s", s)
+		}
+	}
+}
