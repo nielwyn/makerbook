@@ -8,6 +8,7 @@ members = [
     "crates/risk",
     "crates/exec",
     "crates/backtest",
+    "bin/engine",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ makerbook-risk = { path = "crates/risk" }
 makerbook-market = { path = "crates/market" }
 makerbook-strategy = { path = "crates/strategy" }
 makerbook-exec = { path = "crates/exec" }
+makerbook-backtest = { path = "crates/backtest" }
 futures-util = "0.3"
 tokio = { version = "1", default-features = false }
 tokio-stream = "0.1"
@@ -43,3 +45,7 @@ tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 csv = "1"
 sha2 = "0.11"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+prost = "0.14"

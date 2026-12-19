@@ -1,0 +1,846 @@
+//! End-to-end gRPC tests: in-process server on 127.0.0.1:0, tonic client, scripted market data.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use makerbook_domain::{
+    BookLevel, BookSnapshot, Candle, DepthUpdate, ExchangeError, FeeSchedule, Interval, MarketData,
+    MarketEvent, MarketStream, StreamKind, Symbol, SymbolRules, Trade, TsMs,
+};
+use makerbook_engine::pb::engine_event::Event;
+use makerbook_engine::pb::engine_service_client::EngineServiceClient;
+use makerbook_engine::{pb, Engine, EngineConfig};
+use makerbook_exec::ManualClock;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::StreamExt;
+use tonic::transport::Channel;
+use tonic::{Code, Streaming};
+
+const T0: TsMs = 1_704_067_200_000; // 2024-01-01T00:00:00Z
+const MIN: i64 = 60_000;
+const WAIT: Duration = Duration::from_secs(10);
+
+fn btc() -> Symbol {
+    Symbol::parse("BTCUSDT").unwrap()
+}
+
+type Tx = mpsc::UnboundedSender<Result<MarketEvent, ExchangeError>>;
+
+/// Scripted market data: the test pushes depth diffs, trades and 1m candles.
+#[derive(Default)]
+struct FakeMarketData {
+    subs: Mutex<Vec<Tx>>,
+    next_update_id: AtomicU64,
+    last_tob: Mutex<Option<(Decimal, Decimal)>>,
+    klines: Mutex<Vec<Candle>>,
+}
+
+impl FakeMarketData {
+    fn send(&self, ev: MarketEvent) {
+        for tx in self.subs.lock().unwrap().iter() {
+            let _ = tx.send(Ok(ev.clone()));
+        }
+    }
+
+    fn set_tob(&self, bid: Decimal, ask: Decimal) {
+        let id = self.next_update_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut bids = vec![BookLevel {
+            price: bid,
+            qty: dec!(1),
+        }];
+        let mut asks = vec![BookLevel {
+            price: ask,
+            qty: dec!(1),
+        }];
+        if let Some((b, a)) = self.last_tob.lock().unwrap().replace((bid, ask)) {
+            if b != bid {
+                bids.push(BookLevel {
+                    price: b,
+                    qty: dec!(0),
+                });
+            }
+            if a != ask {
+                asks.push(BookLevel {
+                    price: a,
+                    qty: dec!(0),
+                });
+            }
+        }
+        self.send(MarketEvent::Depth(DepthUpdate {
+            symbol: btc(),
+            first_update_id: id,
+            final_update_id: id,
+            bids,
+            asks,
+            ts_ms: T0,
+        }));
+    }
+
+    fn candle(&self, i: i64, close: Decimal) {
+        self.send(MarketEvent::Candle(candle_1m(i, close)));
+    }
+
+    fn trade(&self, id: u64, price: Decimal) {
+        self.send(MarketEvent::Trade(Trade {
+            symbol: btc(),
+            trade_id: id,
+            price,
+            qty: dec!(0.5),
+            ts_ms: T0,
+            buyer_is_maker: true,
+        }));
+    }
+}
+
+fn candle_1m(i: i64, close: Decimal) -> Candle {
+    Candle {
+        symbol: btc(),
+        interval: Interval::M1,
+        open_time_ms: T0 + i * MIN,
+        close_time_ms: T0 + i * MIN + MIN - 1,
+        open: close,
+        high: close,
+        low: close,
+        close,
+        volume: dec!(1),
+        quote_volume: close,
+        trades: 1,
+        closed: true,
+    }
+}
+
+#[async_trait::async_trait]
+impl MarketData for FakeMarketData {
+    fn exchange(&self) -> &'static str {
+        "binance"
+    }
+
+    async fn subscribe(
+        &self,
+        _symbol: &Symbol,
+        _streams: &[StreamKind],
+    ) -> Result<MarketStream, ExchangeError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.subs.lock().unwrap().push(tx);
+        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+    }
+
+    async fn depth_snapshot(
+        &self,
+        symbol: &Symbol,
+        _limit: u16,
+    ) -> Result<BookSnapshot, ExchangeError> {
+        Ok(BookSnapshot {
+            symbol: symbol.clone(),
+            last_update_id: 0,
+            bids: vec![],
+            asks: vec![],
+        })
+    }
+
+    async fn klines(
+        &self,
+        _symbol: &Symbol,
+        interval: Interval,
+        start_ms: TsMs,
+        end_ms: TsMs,
+        limit: u16,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        Ok(self
+            .klines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                c.interval == interval && c.open_time_ms >= start_ms && c.open_time_ms < end_ms
+            })
+            .take(usize::from(limit))
+            .cloned()
+            .collect())
+    }
+
+    async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
+        Ok(SymbolRules::new(
+            symbol.clone(),
+            dec!(0.01),
+            dec!(0.00001),
+            dec!(0.00001),
+            dec!(5),
+        )
+        .unwrap())
+    }
+}
+
+struct Harness {
+    md: Arc<FakeMarketData>,
+    engine: Arc<Engine>,
+    client: EngineServiceClient<Channel>,
+    _stop: oneshot::Sender<()>,
+    _dir: tempfile::TempDir,
+}
+
+async fn harness(live_enabled: bool) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = EngineConfig {
+        listen: addr,
+        live_enabled,
+        fees: FeeSchedule {
+            maker_bps: dec!(10),
+            taker_bps: dec!(10),
+        },
+        data_dir: dir.path().to_path_buf(),
+        event_buffer: 10_000,
+    };
+    let md = Arc::new(FakeMarketData::default());
+    let engine = Engine::new(config, md.clone(), Arc::new(ManualClock::new(T0)));
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(makerbook_engine::serve_with_listener(
+        Arc::clone(&engine),
+        listener,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+    let client = EngineServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    Harness {
+        md,
+        engine,
+        client,
+        _stop: stop,
+        _dir: dir,
+    }
+}
+
+fn risk_limits() -> pb::RiskLimits {
+    pb::RiskLimits {
+        max_order_quote: "200".into(),
+        max_position_quote: "100000".into(),
+        max_daily_loss_quote: "500".into(),
+        max_drawdown_pct: "50".into(),
+        max_open_orders: 3,
+    }
+}
+
+const DCA_PARAMS: &str =
+    r#"{"quote_amount":"100","every_n_candles":1,"max_buys":null,"limit_offset_bps":"10"}"#;
+
+fn sid(n: u32) -> String {
+    format!("0190a1b2-c3d4-7e5f-8a9b-{n:012x}")
+}
+
+fn start_req(id: &str, mode: pb::Mode) -> pb::StartStrategyRequest {
+    pb::StartStrategyRequest {
+        strategy_id: id.into(),
+        kind: pb::StrategyKind::Dca.into(),
+        symbol: "BTCUSDT".into(),
+        interval: pb::Interval::Interval1m.into(),
+        mode: mode.into(),
+        params_json: DCA_PARAMS.into(),
+        risk_limits: Some(risk_limits()),
+        initial_quote_balance: "1000".into(),
+        initial_position: None,
+    }
+}
+
+fn kind(e: &pb::EngineEvent) -> &'static str {
+    match &e.event {
+        Some(Event::OrderUpdate(_)) => "order_update",
+        Some(Event::Fill(_)) => "fill",
+        Some(Event::Position(_)) => "position",
+        Some(Event::StrategyStatus(_)) => "strategy_status",
+        Some(Event::Signal(_)) => "signal",
+        Some(Event::RiskRejected(_)) => "risk_rejected",
+        Some(Event::Halted(_)) => "halted",
+        Some(Event::Resumed(_)) => "resumed",
+        None => "none",
+    }
+}
+
+fn order_status(e: &pb::EngineEvent) -> Option<pb::OrderStatus> {
+    match &e.event {
+        Some(Event::OrderUpdate(o)) => pb::OrderStatus::try_from(o.status).ok(),
+        _ => None,
+    }
+}
+
+fn strategy_state(e: &pb::EngineEvent) -> Option<pb::StrategyState> {
+    match &e.event {
+        Some(Event::StrategyStatus(s)) => pb::StrategyState::try_from(s.state).ok(),
+        _ => None,
+    }
+}
+
+async fn events(
+    client: &mut EngineServiceClient<Channel>,
+    run: &str,
+    after: u64,
+) -> Streaming<pb::EngineEvent> {
+    client
+        .stream_events(pb::StreamEventsRequest {
+            engine_run_id: run.into(),
+            after_seq: after,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+/// Reads events until `done` returns true for one; returns all read.
+async fn read_until(
+    s: &mut Streaming<pb::EngineEvent>,
+    mut done: impl FnMut(&pb::EngineEvent) -> bool,
+) -> Vec<pb::EngineEvent> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let e = tokio::time::timeout_at(deadline, s.next())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out; got {:?}",
+                    out.iter().map(kind).collect::<Vec<_>>()
+                )
+            })
+            .expect("stream ended")
+            .expect("stream error");
+        let stop = done(&e);
+        out.push(e);
+        if stop {
+            return out;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dca_paper_flow_events_status_and_resume() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let id = sid(1);
+    let resp = h
+        .client
+        .start_strategy(start_req(&id, pb::Mode::Paper))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.state, pb::StrategyState::Running as i32);
+
+    // Twice → ALREADY_EXISTS.
+    let err = h
+        .client
+        .start_strategy(start_req(&id, pb::Mode::Paper))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists);
+
+    h.md.set_tob(dec!(50000), dec!(50001));
+    h.md.candle(0, dec!(50000));
+    let mut got = read_until(&mut ev, |e| order_status(e) == Some(pb::OrderStatus::New)).await;
+    // Limit = 50000 * (1 - 10/10000) = 49950; a trade through it fills the maker order.
+    h.md.trade(1, dec!(49900));
+    got.extend(read_until(&mut ev, |e| kind(e) == "position").await);
+
+    let kinds: Vec<&str> = got.iter().map(kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "strategy_status",
+            "strategy_status",
+            "signal",
+            "order_update",
+            "fill",
+            "order_update",
+            "position"
+        ]
+    );
+    assert_eq!(strategy_state(&got[0]), Some(pb::StrategyState::Starting));
+    assert_eq!(strategy_state(&got[1]), Some(pb::StrategyState::Running));
+    assert_eq!(order_status(&got[5]), Some(pb::OrderStatus::Filled));
+    let seqs: Vec<u64> = got.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=7).collect::<Vec<_>>());
+    let run_id = got[0].engine_run_id.clone();
+    assert!(got.iter().all(|e| e.engine_run_id == run_id));
+    match &got[4].event {
+        Some(Event::Fill(f)) => {
+            assert_eq!(f.price.parse::<Decimal>().unwrap(), dec!(49950));
+            assert_eq!(f.qty.parse::<Decimal>().unwrap(), dec!(0.002));
+            assert_eq!(f.liquidity, pb::Liquidity::Maker as i32);
+        }
+        other => panic!("expected fill, got {other:?}"),
+    }
+    match &got[6].event {
+        Some(Event::Position(p)) => assert_eq!(p.qty.parse::<Decimal>().unwrap(), dec!(0.002)),
+        other => panic!("expected position, got {other:?}"),
+    }
+
+    // GetStatus lists the running strategy and its position.
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(st.engine_run_id, run_id);
+    assert_eq!(st.last_seq, 7);
+    assert!(!st.halted && !st.live_enabled);
+    assert_eq!(st.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(st.started_ms, T0);
+    assert_eq!(st.strategies.len(), 1);
+    let s = &st.strategies[0];
+    assert_eq!(s.strategy_id, id);
+    assert_eq!(s.state, pb::StrategyState::Running as i32);
+    assert_eq!(s.kind, pb::StrategyKind::Dca as i32);
+    assert_eq!(s.mode, pb::Mode::Paper as i32);
+    let pos = s.position.as_ref().unwrap();
+    assert_eq!(pos.qty.parse::<Decimal>().unwrap(), dec!(0.002));
+    assert!(s.open_orders.is_empty());
+
+    // Resume from seq 3 replays 4..=7.
+    let mut resumed = events(&mut h.client, &run_id, 3).await;
+    let replay = read_until(&mut resumed, |e| e.seq == 7).await;
+    assert_eq!(
+        replay.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![4, 5, 6, 7]
+    );
+    // Unknown run → FAILED_PRECONDITION.
+    let err = h
+        .client
+        .stream_events(pb::StreamEventsRequest {
+            engine_run_id: "other".into(),
+            after_seq: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+
+    // StopStrategy → stopping, stopped.
+    let stop = h
+        .client
+        .stop_strategy(pb::StopStrategyRequest {
+            strategy_id: id.clone(),
+            cancel_open_orders: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stop.state, pb::StrategyState::Stopped as i32);
+    let tail = read_until(&mut ev, |e| {
+        strategy_state(e) == Some(pb::StrategyState::Stopped)
+    })
+    .await;
+    assert_eq!(strategy_state(&tail[0]), Some(pb::StrategyState::Stopping));
+    // Unknown strategy → NOT_FOUND.
+    let err = h
+        .client
+        .stop_strategy(pb::StopStrategyRequest {
+            strategy_id: sid(999),
+            cancel_open_orders: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_strategy_validation_and_live_gate() {
+    let mut h = harness(false).await;
+    let err = h
+        .client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let err = h
+        .client
+        .start_strategy(start_req(&sid(1), pb::Mode::Backtest))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let mut bad = start_req(&sid(1), pb::Mode::Paper);
+    bad.kind = 0;
+    assert_eq!(
+        h.client.start_strategy(bad).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let mut bad = start_req(&sid(1), pb::Mode::Paper);
+    bad.params_json = "{\"nope\":1}".into();
+    assert_eq!(
+        h.client.start_strategy(bad).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let mut bad = start_req(&sid(1), pb::Mode::Paper);
+    bad.initial_quote_balance = "1,000".into();
+    assert_eq!(
+        h.client.start_strategy(bad).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let mut bad = start_req(&sid(1), pb::Mode::Paper);
+    bad.risk_limits.as_mut().unwrap().max_drawdown_pct = "0".into();
+    assert_eq!(
+        h.client.start_strategy(bad).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+
+    // Gate on: live is still not implemented in this step.
+    let mut h = harness(true).await;
+    let err = h
+        .client
+        .start_strategy(start_req(&sid(2), pb::Mode::Live))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unimplemented);
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(st.live_enabled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halt_with_50_open_orders_under_one_second_then_resume() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    for n in 0..50 {
+        h.client
+            .start_strategy(start_req(&sid(n), pb::Mode::Paper))
+            .await
+            .unwrap();
+    }
+    h.md.set_tob(dec!(50000), dec!(50001));
+    h.md.candle(0, dec!(50000));
+    let mut new_orders = 0;
+    read_until(&mut ev, |e| {
+        if order_status(e) == Some(pb::OrderStatus::New) {
+            new_orders += 1;
+        }
+        new_orders == 50
+    })
+    .await;
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let open: usize = st.strategies.iter().map(|s| s.open_orders.len()).sum();
+    assert_eq!(open, 50);
+
+    let t = Instant::now();
+    let resp = h
+        .client
+        .halt(pb::HaltRequest {
+            reason: "test".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let elapsed = t.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "halt took {elapsed:?}");
+    assert_eq!(resp.canceled_orders, 50);
+    assert_eq!(resp.stopped_strategies, 50);
+
+    let (mut canceled, mut stopped) = (0, 0);
+    let tail = read_until(&mut ev, |e| {
+        if order_status(e) == Some(pb::OrderStatus::Canceled) {
+            canceled += 1;
+        }
+        if strategy_state(e) == Some(pb::StrategyState::Stopped) {
+            stopped += 1;
+        }
+        kind(e) == "halted"
+    })
+    .await;
+    assert_eq!((canceled, stopped), (50, 50));
+    match &tail.last().unwrap().event {
+        Some(Event::Halted(x)) => {
+            assert_eq!(x.canceled_orders, 50);
+            assert_eq!(x.reason, "test");
+        }
+        other => panic!("expected halted, got {other:?}"),
+    }
+    assert!(h.engine.is_halted());
+
+    // Halted: StartStrategy refused; second Halt is a no-op.
+    let err = h
+        .client
+        .start_strategy(start_req(&sid(100), pb::Mode::Paper))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let again = h
+        .client
+        .halt(pb::HaltRequest { reason: "x".into() })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((again.canceled_orders, again.stopped_strategies), (0, 0));
+
+    h.client
+        .resume(pb::ResumeRequest {
+            reason: "ok".into(),
+        })
+        .await
+        .unwrap();
+    let r = read_until(&mut ev, |e| kind(e) == "resumed").await;
+    assert_eq!(r.len(), 1, "no events between halted and resumed");
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!st.halted);
+    assert!(st
+        .strategies
+        .iter()
+        .all(|s| s.state == pb::StrategyState::Stopped as i32));
+}
+
+// ---------------------------------------------------------------- backtest
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Minimal single-entry stored (uncompressed) zip.
+fn write_zip(path: &std::path::Path, name: &str, data: &[u8]) {
+    let crc = crc32(data);
+    let size = u32::try_from(data.len()).unwrap();
+    let name_len = u16::try_from(name.len()).unwrap();
+    let mut out = Vec::new();
+    let le16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+    let le32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+    // Local file header.
+    le32(&mut out, 0x0403_4b50);
+    for x in [20u16, 0, 0, 0, 0x21] {
+        le16(&mut out, x);
+    }
+    le32(&mut out, crc);
+    le32(&mut out, size);
+    le32(&mut out, size);
+    le16(&mut out, name_len);
+    le16(&mut out, 0);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    // Central directory.
+    let cd_offset = u32::try_from(out.len()).unwrap();
+    le32(&mut out, 0x0201_4b50);
+    for x in [20u16, 20, 0, 0, 0, 0x21] {
+        le16(&mut out, x);
+    }
+    le32(&mut out, crc);
+    le32(&mut out, size);
+    le32(&mut out, size);
+    for x in [name_len, 0, 0, 0, 0] {
+        le16(&mut out, x);
+    }
+    le32(&mut out, 0);
+    le32(&mut out, 0);
+    out.extend_from_slice(name.as_bytes());
+    let cd_size = u32::try_from(out.len()).unwrap() - cd_offset;
+    // End of central directory.
+    le32(&mut out, 0x0605_4b50);
+    for x in [0u16, 0, 1, 1] {
+        le16(&mut out, x);
+    }
+    le32(&mut out, cd_size);
+    le32(&mut out, cd_offset);
+    le16(&mut out, 0);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, out).unwrap();
+}
+
+fn write_month(dir: &std::path::Path, minutes: i64) {
+    let mut csv = String::new();
+    for i in 0..minutes {
+        // Saw-tooth price between 42000 and 42990.
+        let px = Decimal::from(42_000 + (i % 100) * 10);
+        let open = T0 + i * MIN;
+        csv.push_str(&format!(
+            "{open},{px},{px},{px},{px},1.5,{},{},10,0.7,{},0\n",
+            open + MIN - 1,
+            px * dec!(1.5),
+            px * dec!(0.7)
+        ));
+    }
+    let path = makerbook_backtest::month_path(dir, &btc(), 2024, 1);
+    write_zip(&path, "BTCUSDT-1m-2024-01.csv", csv.as_bytes());
+}
+
+fn backtest_req(start_ms: TsMs, end_ms: TsMs) -> pb::RunBacktestRequest {
+    pb::RunBacktestRequest {
+        run_id: sid(7),
+        kind: pb::StrategyKind::Dca.into(),
+        symbol: "BTCUSDT".into(),
+        interval: pb::Interval::Interval1h.into(),
+        params_json:
+            r#"{"quote_amount":"25","every_n_candles":1,"max_buys":null,"limit_offset_bps":"0"}"#
+                .into(),
+        risk_limits: Some(risk_limits()),
+        start_ms,
+        end_ms,
+        initial_quote: "1000".into(),
+        fee_maker_bps: String::new(),
+        fee_taker_bps: String::new(),
+        slippage_bps: "1".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_backtest_streams_progress_then_result() {
+    let mut h = harness(false).await;
+    write_month(h._dir.path(), 2 * 24 * 60);
+    let mut s = h
+        .client
+        .run_backtest(backtest_req(T0, T0 + 24 * 60 * MIN))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut updates = Vec::new();
+    while let Some(u) = tokio::time::timeout(WAIT, s.next()).await.unwrap() {
+        updates.push(u.unwrap().update.unwrap());
+    }
+    use pb::backtest_update::Update;
+    assert!(matches!(updates.first(), Some(Update::Progress(_))));
+    let progress = updates
+        .iter()
+        .filter_map(|u| match u {
+            Update::Progress(p) => Some(p),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let last = progress.last().unwrap();
+    assert_eq!((last.processed_candles, last.total_candles), (1440, 1440));
+    assert!(updates.iter().any(|u| matches!(u, Update::Equity(_))));
+    let results = updates
+        .iter()
+        .filter(|u| matches!(u, Update::Result(_)))
+        .count();
+    assert_eq!(results, 1);
+    match updates.last().unwrap() {
+        Update::Result(m) => {
+            assert_eq!(m.initial_equity.parse::<Decimal>().unwrap(), dec!(1000));
+            assert!(m.final_equity.parse::<Decimal>().is_ok());
+        }
+        other => panic!("expected result last, got {other:?}"),
+    }
+
+    // A month that is not on disk → FAILED_PRECONDITION naming the path.
+    let feb = T0 + 31 * 24 * 60 * MIN;
+    let err = h
+        .client
+        .run_backtest(backtest_req(feb, feb + 60 * MIN))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        err.message().contains("BTCUSDT-1m-2024-02.zip"),
+        "{}",
+        err.message()
+    );
+
+    let mut bad = backtest_req(T0, T0 + MIN);
+    bad.kind = 0;
+    assert_eq!(
+        h.client.run_backtest(bad).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_exchange_credentials_testnet_only_and_redacted() {
+    let mut h = harness(false).await;
+    let req = pb::SetExchangeCredentialsRequest {
+        exchange: "binance".into(),
+        testnet: false,
+        api_key: "fake-test-key-1".into(),
+        api_secret: "fake-test-secret-1".into(),
+    };
+    let dbg = format!("{req:?}");
+    assert!(
+        !dbg.contains("fake-test-key-1") && !dbg.contains("fake-test-secret-1"),
+        "{dbg}"
+    );
+    let err = h
+        .client
+        .set_exchange_credentials(req.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(!err.message().contains("fake-test-key-1"));
+    let mut ok = req;
+    ok.testnet = true;
+    h.client.set_exchange_credentials(ok).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_market_forwards_tob_trades_candles() {
+    let mut h = harness(false).await;
+    let mut s = h
+        .client
+        .stream_market(pb::StreamMarketRequest {
+            symbol: "BTCUSDT".into(),
+            interval: pb::Interval::Interval1m.into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    h.md.set_tob(dec!(100), dec!(101));
+    h.md.trade(1, dec!(100.5));
+    h.md.candle(0, dec!(100.5));
+    use pb::market_update::Update;
+    let (mut tob, mut trade, mut candle) = (false, false, false);
+    while !(tob && trade && candle) {
+        let u = tokio::time::timeout(WAIT, s.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match u.update.unwrap() {
+            Update::TopOfBook(t) => {
+                assert_eq!((t.bid_price.as_str(), t.ask_price.as_str()), ("100", "101"));
+                tob = true;
+            }
+            Update::Trade(t) => {
+                assert_eq!(t.price, "100.5");
+                trade = true;
+            }
+            Update::Candle(c) => {
+                assert!(c.closed);
+                candle = true;
+            }
+        }
+    }
+    let mut bad = pb::StreamMarketRequest {
+        symbol: "BTCUSDT".into(),
+        interval: 0,
+    };
+    assert_eq!(
+        h.client
+            .stream_market(bad.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    bad.interval = pb::Interval::Interval1m.into();
+    bad.symbol = "x".into();
+    assert!(h.client.stream_market(bad).await.is_err());
+}
