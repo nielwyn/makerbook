@@ -16,10 +16,10 @@
 	let strategy = $state<Strategy | null>(null);
 	let position = $state<Position | null>(null);
 	let orders = $state<Order[]>([]);
-	let ordersNext = $state<number | null>(null);
+	let ordersNext = $state<string | null>(null);
 	let ordersLoading = $state(false);
 	let fills = $state<Fill[]>([]);
-	let fillsNext = $state<number | null>(null);
+	let fillsNext = $state<string | null>(null);
 	let fillsLoading = $state(false);
 	let error = $state<string | null>(null);
 
@@ -39,9 +39,9 @@
 			strategy = s;
 			position = ps.find((p) => p.strategy_id === sid) ?? null;
 			orders = o.items;
-			ordersNext = o.next_before_ms;
+			ordersNext = o.next_cursor;
 			fills = f.items;
-			fillsNext = f.next_before_ms;
+			fillsNext = f.next_cursor;
 			error = null;
 		} catch (e) {
 			error = msg(e);
@@ -52,10 +52,10 @@
 		if (ordersNext === null) return;
 		ordersLoading = true;
 		try {
-			const o = await api.orders({ strategy_id: id, limit: PAGE, before_ms: ordersNext });
+			const o = await api.orders({ strategy_id: id, limit: PAGE, cursor: ordersNext });
 			const seen = new Set(orders.map((x) => x.client_order_id));
 			orders = [...orders, ...o.items.filter((x) => !seen.has(x.client_order_id))];
-			ordersNext = o.next_before_ms;
+			ordersNext = o.next_cursor;
 		} catch (e) {
 			error = msg(e);
 		} finally {
@@ -67,11 +67,11 @@
 		if (fillsNext === null) return;
 		fillsLoading = true;
 		try {
-			const f = await api.fills({ strategy_id: id, limit: PAGE, before_ms: fillsNext });
+			const f = await api.fills({ strategy_id: id, limit: PAGE, cursor: fillsNext });
 			const key = (x: Fill) => x.client_order_id + '/' + x.fill_id;
 			const seen = new Set(fills.map(key));
 			fills = [...fills, ...f.items.filter((x) => !seen.has(key(x)))];
-			fillsNext = f.next_before_ms;
+			fillsNext = f.next_cursor;
 		} catch (e) {
 			error = msg(e);
 		} finally {

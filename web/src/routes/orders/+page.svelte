@@ -11,7 +11,7 @@
 	let strategyId = $state('');
 	let status = $state<OrderStatus | ''>('');
 	let orders = $state<Order[]>([]);
-	let next = $state<number | null>(null);
+	let next = $state<string | null>(null);
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let gen = 0;
@@ -20,12 +20,12 @@
 		return e instanceof ApiError || e instanceof Error ? e.message : 'request failed';
 	}
 
-	function query(before_ms?: number) {
+	function query(cursor?: string) {
 		return {
 			strategy_id: strategyId || undefined,
 			status: status || undefined,
 			limit: PAGE,
-			before_ms
+			cursor
 		};
 	}
 
@@ -36,7 +36,7 @@
 			const p = await api.orders(query());
 			if (g !== gen) return;
 			orders = p.items;
-			next = p.next_before_ms;
+			next = p.next_cursor;
 			error = null;
 		} catch (e) {
 			if (g === gen) error = msg(e);
@@ -54,7 +54,7 @@
 			if (g !== gen) return;
 			const seen = new Set(orders.map((x) => x.client_order_id));
 			orders = [...orders, ...p.items.filter((x) => !seen.has(x.client_order_id))];
-			next = p.next_before_ms;
+			next = p.next_cursor;
 		} catch (e) {
 			error = msg(e);
 		} finally {

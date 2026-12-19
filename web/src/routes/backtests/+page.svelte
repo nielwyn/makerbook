@@ -10,7 +10,7 @@
 	const PAGE = 50;
 
 	let runs = $state<BacktestRun[]>([]);
-	let next = $state<number | null>(null);
+	let next = $state<string | null>(null);
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let creating = $state(false);
@@ -32,7 +32,7 @@
 		try {
 			const p = await api.backtests.list({ limit: PAGE });
 			runs = p.items;
-			next = p.next_before_ms;
+			next = p.next_cursor;
 			error = null;
 		} catch (e) {
 			error = msg(e);
@@ -45,10 +45,10 @@
 		if (next === null) return;
 		loading = true;
 		try {
-			const p = await api.backtests.list({ limit: PAGE, before_ms: next });
+			const p = await api.backtests.list({ limit: PAGE, cursor: next });
 			const seen = new Set(runs.map((r) => r.id));
 			runs = [...runs, ...p.items.filter((r) => !seen.has(r.id))];
-			next = p.next_before_ms;
+			next = p.next_cursor;
 		} catch (e) {
 			error = msg(e);
 		} finally {

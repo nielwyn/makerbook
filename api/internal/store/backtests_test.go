@@ -131,11 +131,11 @@ func TestBacktestLifecycle(t *testing.T) {
 	}
 
 	// list newest first with cursor
-	list, next, err := s.ListBacktests(ctx, user, 2, nil)
+	list, next, err := s.ListBacktests(ctx, user, 2, "")
 	if err != nil || len(list) != 2 || next == nil || list[0].CreatedMs < list[1].CreatedMs {
 		t.Fatalf("list %v %v %v", list, next, err)
 	}
-	all, next, _ := s.ListBacktests(ctx, user, 0, nil)
+	all, next, _ := s.ListBacktests(ctx, user, 0, "")
 	if len(all) != 3 || next != nil {
 		t.Fatalf("all %d", len(all))
 	}

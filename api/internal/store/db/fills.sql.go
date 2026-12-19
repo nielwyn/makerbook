@@ -85,15 +85,17 @@ SELECT f.id, f.client_order_id, f.fill_id, f.strategy_id, f.symbol, f.side, f.pr
 JOIN strategies s ON s.id = f.strategy_id
 WHERE s.user_id = $1
   AND ($2::uuid IS NULL OR f.strategy_id = $2::uuid)
-  AND ($3::timestamptz IS NULL OR f.ts < $3::timestamptz)
+  AND ($3::timestamptz IS NULL
+       OR (f.ts, f.id) < ($3::timestamptz, $4::bigint))
 ORDER BY f.ts DESC, f.id DESC
-LIMIT $4
+LIMIT $5
 `
 
 type ListFillsParams struct {
 	UserID     uuid.UUID
 	StrategyID uuid.NullUUID
-	Before     pgtype.Timestamptz
+	CursorTs   pgtype.Timestamptz
+	CursorPk   pgtype.Int8
 	Lim        int32
 }
 
@@ -101,7 +103,8 @@ func (q *Queries) ListFills(ctx context.Context, arg ListFillsParams) ([]Fill, e
 	rows, err := q.db.Query(ctx, listFills,
 		arg.UserID,
 		arg.StrategyID,
-		arg.Before,
+		arg.CursorTs,
+		arg.CursorPk,
 		arg.Lim,
 	)
 	if err != nil {

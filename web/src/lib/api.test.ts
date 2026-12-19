@@ -102,13 +102,15 @@ describe('requests', () => {
 	});
 
 	it('builds queries, skipping undefined', async () => {
-		respond(200, { items: [], next_before_ms: null });
-		await api.orders({ strategy_id: 's1', status: 'filled', limit: 50, before_ms: undefined });
+		respond(200, { items: [], next_cursor: null });
+		await api.orders({ strategy_id: 's1', status: 'filled', limit: 50, cursor: undefined });
 		expect(calls[0]?.url).toBe('/api/orders?strategy_id=s1&status=filled&limit=50');
 		await api.fills({});
 		expect(calls[1]?.url).toBe('/api/fills');
-		await api.backtests.list({ before_ms: 123 });
-		expect(calls[2]?.url).toBe('/api/backtests?before_ms=123');
+		await api.backtests.list({ cursor: 'MTIzOmFiYw' });
+		expect(calls[2]?.url).toBe('/api/backtests?cursor=MTIzOmFiYw');
+		const p = await api.backtests.list({ limit: 2 });
+		expect(p.next_cursor).toBeNull();
 	});
 
 	it('buildQuery encodes values', () => {

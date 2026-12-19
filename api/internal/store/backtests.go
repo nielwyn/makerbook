@@ -108,12 +108,17 @@ func (s *Store) GetBacktestByID(ctx context.Context, id uuid.UUID) (BacktestRun,
 	return backtestFromDB(r), nil
 }
 
-// ListBacktests returns the user's runs, newest created first, and the next before_ms cursor.
-func (s *Store) ListBacktests(ctx context.Context, userID uuid.UUID, limit int, beforeMs *int64) ([]BacktestRun, *int64, error) {
+// ListBacktests returns the user's runs, newest first (created_ms, id), and the next cursor
+// (nil = last page). cursor "" = first page; a malformed cursor → ErrInvalidCursor.
+func (s *Store) ListBacktests(ctx context.Context, userID uuid.UUID, limit int, cursor string) ([]BacktestRun, *string, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
 	lim := clampLimit(limit, 100, 500)
-	rows, err := s.q.ListBacktests(ctx, db.ListBacktestsParams{UserID: userID, Before: optMsToTS(beforeMs), Lim: lim})
+	curTS, curPK, err := uuidCursor(cursor)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := s.q.ListBacktests(ctx, db.ListBacktestsParams{UserID: userID, CursorTs: curTS, CursorPk: curPK, Lim: lim})
 	if err != nil {
 		return nil, nil, mapErr("list backtests", err)
 	}
@@ -121,9 +126,10 @@ func (s *Store) ListBacktests(ctx context.Context, userID uuid.UUID, limit int, 
 	for _, r := range rows {
 		items = append(items, backtestFromDB(r))
 	}
-	var next *int64
+	var next *string
 	if len(items) == int(lim) {
-		v := items[len(items)-1].CreatedMs
+		last := items[len(items)-1]
+		v := EncodeCursor(last.CreatedMs, last.ID.String())
 		next = &v
 	}
 	return items, next, nil

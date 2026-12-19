@@ -257,6 +257,7 @@ fn start_req(id: &str, mode: pb::Mode) -> pb::StartStrategyRequest {
         risk_limits: Some(risk_limits()),
         initial_quote_balance: "1000".into(),
         initial_position: None,
+        owned_client_order_ids: vec![],
     }
 }
 
@@ -1177,4 +1178,156 @@ async fn halt_cancels_live_orders_under_one_second() {
     assert!(tail
         .iter()
         .any(|e| order_status(e) == Some(pb::OrderStatus::Canceled)));
+}
+
+/// An order left on the "exchange" by a previous engine run (the exchange knows no strategy).
+async fn leftover_order(venue: &FakeLive, id: &str) -> ClientOrderId {
+    let id = ClientOrderId::parse(id).unwrap();
+    venue
+        .place_order(&OrderRequest {
+            client_order_id: id.clone(),
+            strategy_id: None,
+            symbol: btc(),
+            side: makerbook_domain::Side::Buy,
+            order_type: makerbook_domain::OrderType::LimitMaker,
+            time_in_force: makerbook_domain::TimeInForce::Gtc,
+            qty: dec!(0.002),
+            price: Some(dec!(40000)),
+            mode: Mode::Live,
+            ts_ms: T0 - MIN,
+        })
+        .await
+        .unwrap();
+    id
+}
+
+fn event_order_id(e: &pb::EngineEvent) -> Option<&str> {
+    match &e.event {
+        Some(Event::OrderUpdate(o)) => Some(o.client_order_id.as_str()),
+        Some(Event::Fill(f)) => Some(f.client_order_id.as_str()),
+        _ => None,
+    }
+}
+
+fn event_strategy(e: &pb::EngineEvent) -> Option<&str> {
+    match &e.event {
+        Some(Event::OrderUpdate(o)) => o.strategy_id.as_deref(),
+        Some(Event::Fill(f)) => f.strategy_id.as_deref(),
+        Some(Event::Position(p)) => Some(p.strategy_id.as_str()),
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_restart_owned_orders_events_carry_strategy_once() {
+    let LiveHarness { mut h, venue, .. } = live_harness().await;
+    let owned = leftover_order(&venue, "mb-owned-1").await;
+    let other = leftover_order(&venue, "mb-other-1").await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+
+    let mut bad = start_req(&sid(1), pb::Mode::Live);
+    bad.owned_client_order_ids = vec!["not valid!".into()];
+    let err = h.client.start_strategy(bad).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let mut req = start_req(&sid(1), pb::Mode::Live);
+    req.owned_client_order_ids = vec![owned.as_str().into(), "mb-unknown-1".into()];
+    h.client.start_strategy(req).await.unwrap();
+    let mut got = read_until(&mut ev, |e| kind(e) == "order_update").await;
+
+    // GetStatus counts the owned order as the strategy's open order.
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let rt = st
+        .strategies
+        .iter()
+        .find(|s| s.strategy_id == sid(1))
+        .unwrap();
+    let open: Vec<&str> = rt
+        .open_orders
+        .iter()
+        .map(|o| o.client_order_id.as_str())
+        .collect();
+    assert_eq!(open, vec![owned.as_str()]);
+
+    // A resubscribe reconciles again: nothing is repeated. Then the owned order fills.
+    venue.push(UserStreamEvent::Subscribed);
+    venue.fill_first();
+    got.extend(read_until(&mut ev, |e| kind(e) == "position").await);
+    let tail: Vec<(&str, Option<&str>, Option<&str>)> = got
+        .iter()
+        .filter(|e| kind(e) != "strategy_status")
+        .map(|e| (kind(e), event_order_id(e), event_strategy(e)))
+        .collect();
+    let s1 = sid(1);
+    assert_eq!(
+        tail,
+        vec![
+            ("order_update", Some(owned.as_str()), Some(s1.as_str())),
+            ("fill", Some(owned.as_str()), Some(s1.as_str())),
+            ("order_update", Some(owned.as_str()), Some(s1.as_str())),
+            ("position", None, Some(s1.as_str())),
+        ]
+    );
+    assert_eq!(
+        order_status(&got[got.len() - 2]),
+        Some(pb::OrderStatus::Filled)
+    );
+    assert!(got
+        .iter()
+        .all(|e| event_order_id(e) != Some(other.as_str())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paper_ignores_owned_client_order_ids() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let mut req = start_req(&sid(1), pb::Mode::Paper);
+    req.owned_client_order_ids = vec!["not valid!".into(), "mb-owned-1".into()];
+    h.client.start_strategy(req).await.unwrap();
+    read_until(&mut ev, |e| {
+        strategy_state(e) == Some(pb::StrategyState::Running)
+    })
+    .await;
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(st.strategies[0].open_orders.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_strategies_without_cancelling_live_orders() {
+    let LiveHarness { mut h, venue, .. } = live_harness().await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    h.client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap();
+    h.md.set_tob(dec!(50000), dec!(50001));
+    h.md.candle(0, dec!(50000));
+    read_until(&mut ev, |e| order_status(e) == Some(pb::OrderStatus::New)).await;
+
+    h.engine.shutdown().await;
+    read_until(&mut ev, |e| {
+        strategy_state(e) == Some(pb::StrategyState::Stopped)
+    })
+    .await;
+    assert_eq!(venue.cancels.load(Ordering::SeqCst), 0);
+    assert_eq!(venue.orders.lock().unwrap()[0].status, OrderStatus::New);
+    assert!(!h.engine.is_halted());
 }

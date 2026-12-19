@@ -143,6 +143,14 @@ func (a *api) startRequest(ctx context.Context, st store.Strategy) (*enginepb.St
 	case !errors.Is(err, store.ErrNotFound):
 		return nil, err
 	}
+	if mode == enginepb.Mode_MODE_LIVE {
+		// F1: the engine owns these again after a restart (ignored in paper).
+		ids, err := a.Store.OpenClientOrderIDs(ctx, st.ID)
+		if err != nil {
+			return nil, err
+		}
+		req.OwnedClientOrderIds = ids
+	}
 	return req, nil
 }
 

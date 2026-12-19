@@ -25,12 +25,18 @@ SELECT client_order_id FROM orders
 WHERE status IN ('pending_new', 'new', 'partially_filled')
 ORDER BY client_order_id;
 
+-- name: ListOpenClientOrderIDs :many
+SELECT client_order_id, status FROM orders
+WHERE strategy_id = $1 AND status IN ('pending_new', 'new', 'partially_filled')
+ORDER BY client_order_id;
+
 -- name: ListOrders :many
 SELECT o.* FROM orders o
 JOIN strategies s ON s.id = o.strategy_id
 WHERE s.user_id = sqlc.arg(user_id)
   AND (sqlc.narg(strategy_id)::uuid IS NULL OR o.strategy_id = sqlc.narg(strategy_id)::uuid)
   AND (sqlc.narg(status)::text IS NULL OR o.status = sqlc.narg(status)::text)
-  AND (sqlc.narg(before)::timestamptz IS NULL OR o.created_at < sqlc.narg(before)::timestamptz)
+  AND (sqlc.narg(cursor_ts)::timestamptz IS NULL
+       OR (o.created_at, o.client_order_id) < (sqlc.narg(cursor_ts)::timestamptz, sqlc.narg(cursor_pk)::text))
 ORDER BY o.created_at DESC, o.client_order_id DESC
 LIMIT sqlc.arg(lim);

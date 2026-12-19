@@ -6,7 +6,7 @@
 //! (re)subscribe. The venue sits behind a [`SwitchableExchange`], so SetExchangeCredentials
 //! takes effect on the next request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -89,6 +89,8 @@ struct LiveVenue {
     ex: Arc<SwitchableExchange>,
     /// Bumped on every credential change so the user stream resubscribes with the new keys.
     generation: watch::Sender<u64>,
+    /// The user-data-stream task; stopped on shutdown/drop.
+    user_stream: tokio::task::JoinHandle<()>,
 }
 
 type LiveExecs = Arc<Mutex<BTreeMap<Symbol, Arc<LiveExecutor>>>>;
@@ -292,7 +294,7 @@ impl Engine {
             .map_err(|e| Status::failed_precondition(format!("testnet client: {e}")))?;
         let ex = Arc::new(SwitchableExchange::new(ex));
         let (generation, gen_rx) = watch::channel(0u64);
-        tokio::spawn(user_stream_task(
+        let user_stream = tokio::spawn(user_stream_task(
             Arc::clone(&ex),
             Arc::clone(&self.live_execs),
             gen_rx,
@@ -300,6 +302,7 @@ impl Engine {
         *live = Some(LiveVenue {
             ex: Arc::clone(&ex),
             generation,
+            user_stream,
         });
         tracing::info!("live venue (testnet) ready");
         Ok(ex)
@@ -407,6 +410,21 @@ impl Engine {
             Some(_) => position.updated_ms,
             None => now - LIVE_LOOKBACK_MS,
         };
+        // MODE_LIVE: DB-open orders of this strategy, owned again after a restart. Paper ignores.
+        let owned_ids = if mode == Mode::Live {
+            req.owned_client_order_ids
+                .iter()
+                .map(|s| {
+                    ClientOrderId::parse(s).map_err(|_| {
+                        Status::invalid_argument(format!(
+                            "invalid owned_client_order_ids entry: {s:?}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         match mode {
             Mode::Paper => {}
             Mode::Live if !self.config.live_enabled => {
@@ -461,6 +479,7 @@ impl Engine {
                 id,
                 mode,
                 since_ms,
+                owned_ids,
                 strategy,
                 limits,
                 position,
@@ -492,6 +511,7 @@ impl Engine {
         id: StrategyId,
         mode: Mode,
         since_ms: TsMs,
+        owned_ids: Vec<ClientOrderId>,
         mut strategy: Box<dyn Strategy>,
         limits: RiskLimits,
         position: Position,
@@ -517,6 +537,30 @@ impl Engine {
         // Subscribe before warmup so no live candle or exec event is missed.
         let candles = market.feed.subscribe_candles();
         let exec_rx = market.exec.subscribe();
+        // Live: claim this strategy's orders from before a restart (replayed into exec_rx),
+        // reconcile them, and start from the strategy's open orders the executor knows.
+        let mut owned: BTreeSet<ClientOrderId> = BTreeSet::new();
+        let mut open: BTreeMap<ClientOrderId, Order> = BTreeMap::new();
+        if mode == Mode::Live {
+            let live = lock(&self.live_execs).get(&symbol).cloned();
+            if let Some(live) = live {
+                if !owned_ids.is_empty() {
+                    owned.extend(owned_ids.iter().cloned());
+                    live.set_owned(id, owned_ids);
+                    live.reconcile().await.map_err(|e| {
+                        fail(match e {
+                            ExecError::Exchange(x) => exchange_status("live reconcile", &x),
+                            other => Status::internal(format!("live reconcile: {other}")),
+                        })
+                    })?;
+                }
+                let mine = live.open_orders().await.unwrap_or_default();
+                for o in mine.into_iter().filter(|o| o.strategy_id == Some(id)) {
+                    owned.insert(o.client_order_id.clone());
+                    open.insert(o.client_order_id.clone(), o);
+                }
+            }
+        }
 
         let mut last_close = None;
         let warmup = strategy.warmup_candles();
@@ -571,8 +615,8 @@ impl Engine {
             risk,
             position,
             quote_balance,
-            open: BTreeMap::new(),
-            owned: std::collections::BTreeSet::new(),
+            open,
+            owned,
             pending_fills: BTreeMap::new(),
             exec: Arc::clone(&market.exec),
             mode,
@@ -681,6 +725,38 @@ impl Engine {
         (canceled, stopped)
     }
 
+    /// Process shutdown (SIGTERM): stops every strategy and the live background tasks (user
+    /// stream, periodic reconciles). Live orders stay on the exchange, to be owned again after
+    /// the restart; paper orders, which die with the process, are canceled. Only [`Engine::halt`]
+    /// cancels live orders.
+    pub async fn shutdown(&self) {
+        let controls: Vec<(Mode, mpsc::Sender<StopCmd>)> = lock(&self.strategies)
+            .values()
+            .filter(|e| is_active(lock(&e.shared).state))
+            .filter_map(|e| e.control.clone().map(|c| (e.mode, c)))
+            .collect();
+        let stops = controls
+            .iter()
+            .map(|(mode, c)| send_stop(c, *mode != Mode::Live));
+        if tokio::time::timeout(STOP_TIMEOUT, futures_util::future::join_all(stops))
+            .await
+            .is_err()
+        {
+            tracing::warn!("shutdown: not every strategy stopped in time");
+        }
+        if let Some(v) = self.live.lock().await.as_ref() {
+            v.user_stream.abort();
+        }
+        let execs: Vec<Arc<LiveExecutor>> = lock(&self.live_execs).values().cloned().collect();
+        for e in execs {
+            e.shutdown().await;
+        }
+        tracing::info!(
+            stopped = controls.len(),
+            "engine shut down; live orders left open"
+        );
+    }
+
     /// Clears the kill switch and emits `resumed`. Strategies stay stopped.
     pub async fn resume(&self, reason: &str) {
         let _guard = self.halt_lock.lock().await;
@@ -738,6 +814,18 @@ impl Engine {
             m.feed.subscribe_trades(),
             m.feed.subscribe_candles(),
         ))
+    }
+}
+
+impl Drop for Engine {
+    /// Stops the user stream and the live reconcile loops; never cancels orders.
+    fn drop(&mut self) {
+        if let Some(v) = self.live.get_mut().as_ref() {
+            v.user_stream.abort();
+        }
+        for e in lock(&self.live_execs).values() {
+            e.stop_background();
+        }
     }
 }
 
@@ -843,7 +931,7 @@ struct StrategyTask {
     /// Own open orders, latest state.
     open: BTreeMap<ClientOrderId, Order>,
     /// Every client_order_id this strategy created.
-    owned: std::collections::BTreeSet<ClientOrderId>,
+    owned: BTreeSet<ClientOrderId>,
     /// Fills waiting for the order_update that follows them.
     pending_fills: BTreeMap<ClientOrderId, Vec<Fill>>,
     exec: Arc<dyn Executor>,
@@ -1263,6 +1351,7 @@ mod tests {
             }),
             initial_quote_balance: "1000".into(),
             initial_position: None,
+            owned_client_order_ids: vec![],
         };
         assert_eq!(
             engine.start_strategy(req).await.unwrap(),

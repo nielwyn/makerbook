@@ -8,17 +8,22 @@
 //!   own fills since the last seen fill, open orders, and a lookup of every locally open order
 //!   the exchange no longer lists.
 //!
+//! Ownership: orders this executor submits carry their strategy. Orders first seen on the
+//! exchange (e.g. after an engine restart) belong to the strategy that registered their
+//! client_order_id with [`LiveExecutor::set_owned`]; until then they are unowned (`strategy_id`
+//! None) and their fills are kept so the owner gets them, once, when it registers.
+//!
 //! Fill-driven statuses (partially_filled, filled) only come from fills, so the C4 order
 //! `order_update → fill → order_update` holds. A terminal status reported while fills are still
 //! missing locally waits until the fills arrive.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use makerbook_domain::{
     ClientOrderId, Exchange, ExchangeError, Fill, Mode, Order, OrderRequest, OrderStatus,
-    OrderType, Symbol, SymbolRules, TsMs,
+    OrderType, StrategyId, Symbol, SymbolRules, TsMs,
 };
 use makerbook_risk::KillSwitch;
 use tokio::sync::{broadcast, watch};
@@ -41,6 +46,32 @@ struct Book {
     state: OrderState,
     /// Newest own fill seen; the next reconcile asks for fills since then.
     since_ms: TsMs,
+    /// Registered owners of orders first seen on the exchange ([`LiveExecutor::set_owned`]).
+    owners: BTreeMap<ClientOrderId, StrategyId>,
+    /// Fills of known orders without an owner, replayed to the owner when it registers.
+    unowned_fills: BTreeMap<ClientOrderId, Vec<Fill>>,
+}
+
+impl Book {
+    fn owner(&self, order: &Order) -> Option<StrategyId> {
+        order
+            .strategy_id
+            .or_else(|| self.owners.get(&order.client_order_id).copied())
+    }
+
+    /// `order` with its owner filled in.
+    fn attribute(&self, mut order: Order) -> Order {
+        order.strategy_id = self.owner(&order);
+        order
+    }
+
+    fn open_orders(&self) -> Vec<Order> {
+        self.state
+            .open_orders()
+            .into_iter()
+            .map(|o| self.attribute(o))
+            .collect()
+    }
 }
 
 struct Core {
@@ -73,6 +104,7 @@ impl Core {
     ) -> Option<Order> {
         match book.state.transition(id, next, ts_ms, reason) {
             Ok(o) => {
+                let o = book.attribute(o);
                 self.emit(ExecEvent::OrderUpdate(o.clone()));
                 Some(o)
             }
@@ -86,9 +118,10 @@ impl Core {
     /// Inserts an order first seen on the exchange (no event; its first status change emits).
     fn ensure_known(book: &mut Book, remote: &Order) {
         if book.state.get(&remote.client_order_id).is_none() {
+            let strategy_id = book.owner(remote);
             book.state.insert(&OrderRequest {
                 client_order_id: remote.client_order_id.clone(),
-                strategy_id: remote.strategy_id,
+                strategy_id,
                 symbol: remote.symbol.clone(),
                 side: remote.side,
                 order_type: remote.order_type,
@@ -148,7 +181,7 @@ impl Core {
             return false;
         };
         let mut fill = fill.clone();
-        fill.strategy_id = local.strategy_id;
+        fill.strategy_id = book.owner(&local);
         fill.mode = Mode::Live;
         if local.status == OrderStatus::PendingNew {
             // C4 rule 2: an order_update precedes any fill.
@@ -163,6 +196,13 @@ impl Core {
         match book.state.apply_fill(&fill) {
             Ok(Some(updated)) => {
                 book.since_ms = book.since_ms.max(fill.ts_ms);
+                if fill.strategy_id.is_none() {
+                    book.unowned_fills
+                        .entry(fill.client_order_id.clone())
+                        .or_default()
+                        .push(fill.clone());
+                }
+                let updated = book.attribute(updated);
                 self.emit(ExecEvent::Fill(fill));
                 self.emit(ExecEvent::OrderUpdate(updated));
                 true
@@ -284,6 +324,7 @@ impl Core {
                 book.state
                     .get(id)
                     .cloned()
+                    .map(|o| book.attribute(o))
                     .ok_or_else(|| ExecError::UnknownOrder(id.as_str().to_string()))
             }
             Err(ExchangeError::Rejected { .. } | ExchangeError::NotFound(_)) => {
@@ -295,6 +336,35 @@ impl Core {
                 Err(ExecError::NotOpen(id.as_str().to_string()))
             }
             Err(e) => Err(ExecError::Exchange(e)),
+        }
+    }
+
+    fn set_owned(&self, strategy: StrategyId, ids: Vec<ClientOrderId>) {
+        let mut book = self.lock();
+        for id in ids {
+            let known_owner = book
+                .owners
+                .get(&id)
+                .copied()
+                .or_else(|| book.state.get(&id).and_then(|o| o.strategy_id));
+            match known_owner {
+                Some(s) if s == strategy => continue,
+                Some(other) => {
+                    tracing::warn!(client_order_id = id.as_str(), owner = %other, claimed_by = %strategy, "order already owned; claim ignored");
+                    continue;
+                }
+                None => {}
+            }
+            book.owners.insert(id.clone(), strategy);
+            // Already seen while unowned: replay its fills and current state to the owner.
+            let Some(local) = book.state.get(&id).cloned() else {
+                continue;
+            };
+            for mut f in book.unowned_fills.remove(&id).unwrap_or_default() {
+                f.strategy_id = Some(strategy);
+                self.emit(ExecEvent::Fill(f));
+            }
+            self.emit(ExecEvent::OrderUpdate(book.attribute(local)));
         }
     }
 
@@ -339,14 +409,24 @@ impl Core {
                 }
             }
         }
-        let missing: Vec<ClientOrderId> = self
-            .lock()
-            .state
-            .open_orders()
-            .into_iter()
-            .map(|o| o.client_order_id)
-            .filter(|id| !listed.contains(id))
-            .collect();
+        // Locally open orders the exchange no longer lists, plus owned orders never seen yet
+        // (e.g. filled or canceled while the engine was down).
+        let missing: Vec<ClientOrderId> = {
+            let book = self.lock();
+            let mut ids: BTreeSet<ClientOrderId> = book
+                .state
+                .open_orders()
+                .into_iter()
+                .map(|o| o.client_order_id)
+                .collect();
+            ids.extend(
+                book.owners
+                    .keys()
+                    .filter(|id| book.state.get(id).is_none())
+                    .cloned(),
+            );
+            ids.into_iter().filter(|id| !listed.contains(id)).collect()
+        };
         for id in missing {
             match self.ex.get_order(&self.symbol, &id).await {
                 Ok(remote) => {
@@ -357,6 +437,15 @@ impl Core {
                 Err(ExchangeError::NotFound(_)) => {
                     let now = self.clock.now_ms();
                     let mut book = self.lock();
+                    if book.state.get(&id).is_none() {
+                        // An owned id the exchange does not know: ignored from now on.
+                        book.owners.remove(&id);
+                        tracing::debug!(
+                            client_order_id = id.as_str(),
+                            "owned order not on exchange; ignored"
+                        );
+                        continue;
+                    }
                     if book
                         .state
                         .get(&id)
@@ -438,6 +527,8 @@ impl LiveExecutor {
             book: Mutex::new(Book {
                 state: OrderState::new(),
                 since_ms,
+                owners: BTreeMap::new(),
+                unowned_fills: BTreeMap::new(),
             }),
             op: tokio::sync::Mutex::new(()),
         });
@@ -467,12 +558,32 @@ impl LiveExecutor {
         &self.core.symbol
     }
 
+    /// Registers `ids` as owned by `strategy` (orders first seen on the exchange, e.g. open
+    /// in the DB before an engine restart). From now on their order_update and fill events
+    /// carry `strategy`, and every reconcile also looks up owned ids it has never seen.
+    /// Orders already seen while unowned are replayed now, once: their kept fills, then one
+    /// order_update with the current state. Ids owned by another strategy, or already owned
+    /// by this one, are skipped; ids the exchange does not know are dropped at the next
+    /// reconcile.
+    pub fn set_owned(&self, strategy: StrategyId, ids: Vec<ClientOrderId>) {
+        self.core.set_owned(strategy, ids);
+    }
+
     /// Stops the periodic reconcile.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let handle = lock(&self.task).take();
         if let Some(h) = handle {
             let _ = h.await;
+        }
+    }
+
+    /// Stops the periodic reconcile without waiting (for synchronous drop paths). Open orders
+    /// are left untouched.
+    pub fn stop_background(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = lock(&self.task).take() {
+            h.abort();
         }
     }
 }
@@ -510,7 +621,7 @@ impl Executor for LiveExecutor {
     /// Cancels every open order concurrently. Waits up to 800 ms; orders whose cancel is not
     /// confirmed by then are still returned (counted) and their cancels keep running.
     async fn cancel_all(&self) -> Result<Vec<Order>, ExecError> {
-        let open = self.core.lock().state.open_orders();
+        let open = self.core.lock().open_orders();
         let handles: Vec<(Order, JoinHandle<Result<Order, ExecError>>)> = open
             .into_iter()
             .map(|o| {
@@ -546,7 +657,7 @@ impl Executor for LiveExecutor {
     }
 
     async fn open_orders(&self) -> Result<Vec<Order>, ExecError> {
-        Ok(self.core.lock().state.open_orders())
+        Ok(self.core.lock().open_orders())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ExecEvent> {

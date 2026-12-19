@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,7 +18,6 @@ import (
 
 	"github.com/nielwyn/makerbook/api/internal/config"
 	"github.com/nielwyn/makerbook/api/internal/crypto"
-	"github.com/nielwyn/makerbook/api/internal/enginepb"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
 	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
@@ -34,37 +31,8 @@ var (
 	fakeSec = strings.Repeat("FAKESEC", 6)
 )
 
-// pushRecorder wraps the fake engine client and records SetExchangeCredentials.
-type pushRecorder struct {
-	*grpcclient.Client
-	mu    sync.Mutex
-	reqs  []*enginepb.SetExchangeCredentialsRequest
-	fails error
-}
-
-func (p *pushRecorder) SetExchangeCredentials(_ context.Context, r *enginepb.SetExchangeCredentialsRequest) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.reqs = append(p.reqs, &enginepb.SetExchangeCredentialsRequest{
-		Exchange: r.GetExchange(), Testnet: r.GetTestnet(), ApiKey: r.GetApiKey(), ApiSecret: r.GetApiSecret(),
-	})
-	return p.fails
-}
-
-func (p *pushRecorder) calls() []*enginepb.SetExchangeCredentialsRequest {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]*enginepb.SetExchangeCredentialsRequest(nil), p.reqs...)
-}
-
-func (p *pushRecorder) setFail(err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.fails = err
-}
-
 // newCredEnv is newEnv plus a Box and a recording engine.
-func newCredEnv(t *testing.T) (*env, *pushRecorder) {
+func newCredEnv(t *testing.T) (*env, *testengine.Fake) {
 	t.Helper()
 	s := testengine.NewStore(t)
 	f := testengine.Start(t)
@@ -73,7 +41,6 @@ func newCredEnv(t *testing.T) (*env, *pushRecorder) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	rec := &pushRecorder{Client: c}
 	box, err := crypto.NewBox(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, crypto.KeySize)))
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +53,7 @@ func newCredEnv(t *testing.T) (*env, *pushRecorder) {
 	reg := prometheus.NewRegistry()
 	tr := grpcclient.NewStatusTracker()
 	h := NewRouter(Deps{
-		Store: s, Engine: rec, Hub: ws.NewHub(log), Status: tr, Cfg: cfg, Log: log, Metrics: metrics.New(reg), Box: box,
+		Store: s, Engine: c, Hub: ws.NewHub(log), Status: tr, Cfg: cfg, Log: log, Metrics: metrics.New(reg), Box: box,
 	})
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
@@ -95,7 +62,7 @@ func newCredEnv(t *testing.T) (*env, *pushRecorder) {
 	var out loginOut
 	en.do("POST", "/api/auth/login", "", `{"email":"`+email+`","password":"`+password+`"}`, http.StatusOK, &out)
 	en.token = out.Token
-	return en, rec
+	return en, f
 }
 
 func credBody(exchange, label, key, sec string) string {
@@ -111,7 +78,7 @@ func noKeyMaterial(t *testing.T, what, s string) {
 }
 
 func TestCredentialsRoutes(t *testing.T) {
-	e, rec := newCredEnv(t)
+	e, fake := newCredEnv(t)
 
 	e.do("GET", "/api/credentials", "", "", http.StatusUnauthorized, nil)
 	e.do("POST", "/api/credentials", "", credBody("binance", "main", fakeKey, fakeSec), http.StatusUnauthorized, nil)
@@ -145,7 +112,7 @@ func TestCredentialsRoutes(t *testing.T) {
 			noKeyMaterial(t, "400 body", b)
 		})
 	}
-	if len(rec.calls()) != 0 {
+	if len(fake.CredentialsCalls()) != 0 {
 		t.Fatal("pushed on invalid input")
 	}
 
@@ -171,9 +138,9 @@ func TestCredentialsRoutes(t *testing.T) {
 	if c.Exchange != "binance" || c.Label != "main" || !c.Testnet || c.CreatedMs == 0 {
 		t.Fatalf("credential %s", raw)
 	}
-	calls := rec.calls()
-	if len(calls) != 1 || calls[0].GetExchange() != "binance" || !calls[0].GetTestnet() ||
-		calls[0].GetApiKey() != fakeKey || calls[0].GetApiSecret() != fakeSec {
+	calls := fake.CredentialsCalls()
+	if len(calls) != 1 || calls[0].Exchange != "binance" || !calls[0].Testnet ||
+		calls[0].APIKey != fakeKey || calls[0].APISecret != fakeSec {
 		t.Fatalf("push calls %d", len(calls))
 	}
 
@@ -185,11 +152,11 @@ func TestCredentialsRoutes(t *testing.T) {
 	noKeyMaterial(t, "409 body", b)
 
 	// Push failure is logged and not fatal.
-	rec.setFail(status.Error(codes.Unavailable, "engine down"))
+	fake.SetCredentialsError(status.Error(codes.Unavailable, "engine down"))
 	var c2 store.Credential
 	e.api("POST", "/api/credentials", credBody("binance", "backup", fakeKey+"2", fakeSec+"2"), http.StatusCreated, &c2)
-	if len(rec.calls()) != 2 { // the duplicate never pushed
-		t.Fatalf("push calls %d", len(rec.calls()))
+	if len(fake.CredentialsCalls()) != 2 { // the duplicate never pushed
+		t.Fatalf("push calls %d", len(fake.CredentialsCalls()))
 	}
 
 	var list struct {

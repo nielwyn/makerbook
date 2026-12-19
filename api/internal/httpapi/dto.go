@@ -73,8 +73,8 @@ type itemsOut[T any] struct {
 
 // pageOut is a paginated list.
 type pageOut[T any] struct {
-	Items        []T    `json:"items"`
-	NextBeforeMs *int64 `json:"next_before_ms"`
+	Items      []T     `json:"items"`
+	NextCursor *string `json:"next_cursor"`
 }
 
 func items[T any](v []T) itemsOut[T] {
@@ -84,11 +84,11 @@ func items[T any](v []T) itemsOut[T] {
 	return itemsOut[T]{Items: v}
 }
 
-func page[T any](v []T, next *int64) pageOut[T] {
+func page[T any](v []T, next *string) pageOut[T] {
 	if v == nil {
 		v = []T{}
 	}
-	return pageOut[T]{Items: v, NextBeforeMs: next}
+	return pageOut[T]{Items: v, NextCursor: next}
 }
 
 // decode reads a ≤ 1 MiB JSON body into dst, rejecting unknown fields and trailing data.

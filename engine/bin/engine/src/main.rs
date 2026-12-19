@@ -1,4 +1,5 @@
-//! makerbook-engine binary: parses CLI/env, sets up tracing, serves gRPC until SIGINT/SIGTERM.
+//! makerbook-engine binary: parses CLI/env, sets up tracing, serves gRPC until SIGINT/SIGTERM,
+//! then shuts down without cancelling live orders (only Halt cancels).
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -29,6 +30,10 @@ ENVIRONMENT:
     MAKERBOOK_FEE_TAKER_BPS      default taker fee in bps (10)
     MAKERBOOK_BINANCE_WS_URL     public market-data WebSocket (wss://stream.binance.com:9443)
     MAKERBOOK_BINANCE_REST_URL   public market-data REST (https://api.binance.com)
+    MAKERBOOK_BINANCE_TESTNET_REST_URL  live trading REST, testnet only
+                                 (https://testnet.binance.vision)
+    MAKERBOOK_BINANCE_TESTNET_WS_URL    live market-data WebSocket, testnet only
+                                 (wss://stream.testnet.binance.vision)
     MAKERBOOK_DATA_DIR           historical data dir (./data)
     MAKERBOOK_EVENT_BUFFER       events kept for resume (10000)
     MAKERBOOK_LOG                log filter (info)
@@ -152,8 +157,8 @@ async fn main() -> anyhow::Result<()> {
         shutdown_signal().await;
         let _ = metrics_stop.send(());
         tracing::info!("shutdown signal received");
-        let (canceled, stopped) = shutdown_engine.halt("engine shutdown").await;
-        tracing::info!(canceled, stopped, "engine halted for shutdown");
+        // Not a halt: live orders stay open on the exchange and are owned again on restart.
+        shutdown_engine.shutdown().await;
     };
     let result = serve(engine, listen, shutdown).await;
     if let Some(t) = metrics_task {
@@ -188,6 +193,8 @@ mod tests {
         assert!(parse_args(args(&["--mainnet"])).is_err());
         assert!(HELP.contains("--live"));
         assert!(HELP.contains("MAKERBOOK_METRICS_LISTEN"));
+        assert!(HELP.contains("MAKERBOOK_BINANCE_TESTNET_REST_URL"));
+        assert!(HELP.contains("MAKERBOOK_BINANCE_TESTNET_WS_URL"));
     }
 
     #[test]

@@ -263,9 +263,10 @@ export interface EngineStatus {
 	version: string | null;
 	started_ms: number | null;
 }
+/** C7 paginated list. next_cursor is opaque: pass it back as ?cursor for the next page. */
 export interface Page<T> {
 	items: T[];
-	next_before_ms: number | null;
+	next_cursor: string | null;
 }
 /** C7 Credential: a stored testnet key pair. Key material is never returned. */
 export interface Credential {

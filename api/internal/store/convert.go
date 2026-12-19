@@ -63,14 +63,6 @@ func tsToMsPtr(t pgtype.Timestamptz) *int64 {
 	return &ms
 }
 
-// optMsToTS converts *ms to a nullable timestamptz.
-func optMsToTS(ms *int64) pgtype.Timestamptz {
-	if ms == nil {
-		return pgtype.Timestamptz{}
-	}
-	return msToTS(*ms)
-}
-
 // parseDec parses a proto decimal string; invalid or empty → error, never zero.
 func parseDec(field, s string) (decimal.Decimal, error) {
 	d, err := decimal.NewFromString(s)
