@@ -1,11 +1,13 @@
 # HANDOFF — 2026-12-19
 
 ## State
-- main @ dc1e024 (pushed). Steps done and ticked in README.md: 00–11 (10b merged after verification).
-- Remaining: 12 (deploy) only. 10b notes are already in 12-deploy.md.
+- ALL STEPS DONE (00–12), each verified by the dispatcher and merged to main.
+- Run: `make env && make up` → UI at http://localhost:3000 (bootstrap user/password in .env). Stop: `make down`.
 
-## Next session (dispatcher)
-1. Dispatch 12: `git worktree add ../mb-12 -b step-12`, one general-purpose agent. Verify, merge, tick, push.
+## Next (needs user)
+1. F1 decision (contract change for live-order ownership after an engine restart).
+2. Testnet keys → run the `#[ignore]` testnet tests, then the 48 h soak (procedure in the step 10b report: live DCA, 6-hourly DB vs exchange diff, ≥3 restarts each, kill switch < 1 s).
+3. Optional follow-ups F2–F10 in DISPATCH.md.
 
 ## Gotchas
 - The remote uses SHA-256 objects.

@@ -19,7 +19,7 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 10a | 10a-rust-live-testnet.md | Binance testnet client, LiveExecutor, reconciliation, engine wiring | 07 | [x] |
 | 10b | 10b-go-web-credentials.md | AES-GCM credential storage, push to engine, settings page | 08b, 09 | [x] |
 | 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08b | [x] |
-| 12 | 12-deploy.md | docker-compose, env, Makefile | 07, 08b, 09 (+10a, 10b, 11) | [ ] |
+| 12 | 12-deploy.md | docker-compose, env, Makefile | 07, 08b, 09 (+10a, 10b, 11) | [x] |
 
 ## Run
 1. `make env` creates `.env` with generated secrets (gitignored; the bootstrap login is in it).
