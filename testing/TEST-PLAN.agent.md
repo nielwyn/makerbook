@@ -55,9 +55,25 @@ Status: DRAFT — do not execute until the user approves TEST-PLAN.md. Precedenc
   - recon.py on an empty account → exit 0
   - every tool has `--help` and a dry-run self-test against local stubs (no network)
   - browser: Playwright chromium project only (`npx playwright install chromium`), if approved
+- SMOKE (≤ 5 min; after every `make up`, deploy or merge; required before QUICK). `make smoke` runs testing/tools/smoke.py.
+  - Paper only; no keys read. Target: `--api http://localhost:3000/api` (normal stack), or :3100 (staging).
+  - Creates and deletes its own strategy `smoke-<ts>`. Never touches other strategies, except that halt is global: refuse to run (exit 2) if any non-smoke strategy is running, unless `--allow-halt`.
+  - Output: one line per check plus the total time; exit 0 iff all pass.
 - QUICK (about ½ day; run after any change, and always right before LONG). Runs in order and stops at the first FAIL. Output: testing/results/quick-<ts>/summary.md.
-- LONG (about 1 week). Precondition: a QUICK PASS on the same git commit (record the hash). Output: testing/results/long-<ts>/.
+- LONG (about 1 week). Precondition: a SMOKE PASS, then a QUICK PASS, on the same git commit (record the hash). Output: testing/results/long-<ts>/.
 - A LONG failure → fix, then a QUICK PASS, then rerun the failed LONG phase. An L3 failure restarts its 72 h clock.
+
+## SMOKE
+- S-01: GET /api/health → 200 and engine.connected=true, within 10 s.
+- S-02: login with the bootstrap credentials from the env file (never printed); POST a paper DCA BTCUSDT 1m, quote "10", every_n_candles 1, offset "5"; start → running.
+- S-03: poll /api/orders?strategy_id every 2 s for ≤ 70 s → ≥1 order; price and qty are JSON strings.
+- S-04: POST /api/halt, timed: response < 1.0 s; canceled_orders ≥ 1; strategy state `stopped` within 2 s; start → 409.
+- S-05: resume → halted=false; delete the smoke strategy → 204.
+- S-06: Playwright chromium headless: /dashboard, /strategies and /orders load with 0 console errors. If Playwright is not installed → SKIP (counts as pass, printed as SKIP).
+- S-07: `docker compose logs --since <start>` for api and engine: token count 0; level=ERROR count 0.
+- S-08: the 01 §9 safety greps → empty.
+- Exit: 0 all pass; 1 any FAIL; 2 refused (running non-smoke strategies).
+- Files: testing/tools/smoke.py (stdlib only), Makefile target `smoke` (`API=` override). Both are built in the ENV tier.
 
 ## QUICK
 - Q-01 gate:

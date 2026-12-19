@@ -14,19 +14,19 @@ The build steps (00–13) proved each part works on its own and in short smoke r
 
 **Live mainnet trading is not part of this plan, and nothing in it can turn mainnet trading on.**
 
-## 2. Two kinds of test
+## 2. Three kinds of test
 
-| | **Quick test** | **Long test** |
-|---|---|---|
-| Purpose | "Is anything broken?" Fast confidence after any change | "Can we trust it for days?" Full proof before relying on testnet results |
-| Duration | **about ½ day**: 3–4 h of running, mostly automatic | **about 1 week**: 4 days of work, plus a 72 h unattended run |
-| When | After every change, and always right before a long test | Once now; again after big changes (new strategy, exchange code, database schema) |
-| Covers | Every feature once, the kill switch, the two most common crashes, a 2 h mini soak | Everything in quick, but all failure scenarios, many repetitions, 72 h soak, security and backup checks |
-| Needs you | Testnet keys entered once | Keys, and the machine left on for 72 h |
+| | **Smoke test** | **Quick test** | **Long test** |
+|---|---|---|---|
+| Purpose | "Does it start and trade at all?" | "Is anything broken?" Fast confidence after any change | "Can we trust it for days?" Full proof before relying on testnet results |
+| Duration | **about 5 minutes**, fully automatic | **about ½ day**: 3–4 h of running, mostly automatic | **about 1 week**: 4 days of work, plus a 72 h unattended run |
+| When | After every `make up`, deploy or merge; before starting a quick test | After every change, and always right before a long test | Once now; again after big changes (new strategy, exchange code, database schema) |
+| Covers | Health, login, one paper order, kill switch once, UI page loads, no secrets in logs | Every feature once, the kill switch, the two most common crashes, a 2 h mini soak | Everything in quick, but all failure scenarios, many repetitions, 72 h soak, security and backup checks |
+| Needs you | Nothing (paper mode, no keys) | Testnet keys entered once | Keys, and the machine left on for 72 h |
 
-**Order:** the test environment is built once (½ day), then quick test, then long test. **A long test starts only after a quick test has passed on the same code.** That catches cheap bugs before spending a week on them.
+**Order:** the test environment is built once (½ day), then smoke, then quick, then long. **Each tier starts only after the one before it has passed on the same code.** That catches cheap bugs before spending a week on them.
 
-## 3. The test environment (built once, used by both)
+## 3. The test environment (built once, used by all three)
 
 A **staging stack**, separate from the normal one, so testing never touches your everyday setup.
 
@@ -53,9 +53,26 @@ A **staging stack**, separate from the normal one, so testing never touches your
 | `chaos.sh` | Kills, restarts or cuts off one container at a time, the same way each run. |
 | `soak.sh` | Takes a health reading on a schedule: runs `recon.py`, saves the metrics and memory use, and writes a log line. The quick test runs it every 10 minutes, the long test every hour. |
 
-**Browser test:** Playwright drives its own copy of **Chromium** (Chromium only, your choice). You don't need any browser installed. It needs your approval as a new web development dependency (see §9).
+**Browser test:** Playwright drives its own copy of **Chromium** (Chromium only, your choice). You don't need any browser installed. It needs your approval as a new web development dependency (see §10).
 
-## 4. Quick test (about ½ day)
+## 4. Smoke test (about 5 minutes)
+
+One command, `make smoke`. It runs against a stack that is already up: your normal paper stack or staging. It uses **paper mode only**, so it needs no keys and can't place a testnet order. It cleans up the strategy it creates.
+
+| # | Check | Time | Pass means |
+|---|---|---|---|
+| S-01 | All services healthy; engine connected | 10 s | Health check says so |
+| S-02 | Log in; create a paper DCA strategy (BTCUSDT, 1 min) and start it | 10 s | Running |
+| S-03 | First order appears at the next 1-minute candle close | ≤ 70 s | An order with exact decimal price and quantity |
+| S-04 | Kill switch | 5 s | Halt confirmed under 1 s; order cancelled; strategy stopped; start refused while halted |
+| S-05 | Resume, then delete the smoke strategy | 5 s | Clean state again |
+| S-06 | UI: dashboard, strategies and orders pages load in headless Chromium | 20 s | No console errors (skipped, and marked as skipped, if Playwright isn't approved) |
+| S-07 | Logs since the smoke started: no session token, no error lines | 5 s | Zero hits |
+| S-08 | Safety checks on the code (no floats for money, no mainnet addresses, no withdraw code, no keys) | 5 s | Zero hits |
+
+**Smoke passes** when all 8 pass. It prints one PASS or FAIL line per check, plus the total time.
+
+## 5. Quick test (about ½ day)
 
 Runs top to bottom; stops at the first failure.
 
@@ -77,7 +94,7 @@ Runs top to bottom; stops at the first failure.
 
 **Quick test passes** when all 11 pass. The result is a one-page summary with PASS or FAIL per item.
 
-## 5. Long test (about 1 week)
+## 6. Long test (about 1 week)
 
 It runs only after a passing quick test. It repeats nothing that the quick test already proves once. It adds **repetition, every failure case, time and security**.
 
@@ -122,11 +139,11 @@ Each scenario runs while a testnet strategy has open orders. After each one, `re
 - Apply database migrations down and up on a scratch copy, and confirm the schema comes back identical. Never run it on the staging data: the down step drops the tables.
 
 ### L5 — Report (1 h)
-Results per test, the defects found, and a go/no-go against §6.
+Results per test, the defects found, and a go/no-go against §7.
 
 **If anything in the long test fails**, the fix is tested, a quick test must pass again, and the failed part of the long test is repeated. **If the soak fails, its 72 h clock starts over.**
 
-## 6. Long test pass criteria (go / no-go)
+## 7. Long test pass criteria (go / no-go)
 
 All must hold:
 - **Zero** differences between the database and testnet, at every hourly check and after every failure test.
@@ -140,18 +157,18 @@ All must hold:
 
 A failure produces a defect note: what happened, the evidence, and how to reproduce it. It is fixed in its own step.
 
-## 7. Risks and how the plan handles them
+## 8. Risks and how the plan handles them
 - **Binance resets the testnet** (about monthly; data and keys can be wiped). If that happens during the soak, the soak restarts after new keys.
 - **Testnet prices and order book differ from the real market:** orders may fill rarely. DCA uses a small price offset so some orders do fill. The point here is correctness, not profit.
 - **The machine must stay on for 72 h.** If it sleeps or restarts, the soak restarts. A small always-on server works too (see open questions).
 - **Testnet rate limits:** the tools stay well under them. Rate-limit handling is covered by unit tests and is not provoked on purpose.
 
-## 8. What is not in this plan
+## 9. What is not in this plan
 - Mainnet trading, profit or strategy quality, and ML model accuracy.
 - Load testing beyond one user.
 - The known minor follow-ups F5–F8 and F11, which are listed in DISPATCH.md.
 
-## 9. Decisions and open questions
+## 10. Decisions and open questions
 
 **Decisions I made (change any of them):**
 
