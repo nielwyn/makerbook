@@ -1,0 +1,39 @@
+# makerbook STAGING override (testing/TEST-PLAN.agent.md "Env"). Testnet live trading is enabled
+# here and ONLY here. Never merge these settings into deploy/docker-compose.yml. Run from the repo root:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.staging.yml \
+#     -p makerbook-staging --env-file .env.staging up -d --build        (= make staging-up)
+# Separate project and volumes, so it runs beside the normal `makerbook` stack without touching it.
+# Host ports (127.0.0.1 only): web 3100, api 8180 (MAKERBOOK_API_HOST_PORT), grafana 3101,
+# prometheus 9190. Keys are never set here: the user enters testnet keys in the staging UI
+# (Settings), and the api pushes them to the engine. Trading host: testnet.binance.vision only.
+name: makerbook-staging
+
+services:
+  engine:
+    command: ["makerbook-engine", "--live"]
+    environment:
+      MAKERBOOK_LIVE_ENABLED: "true"
+
+  api:
+    environment:
+      MAKERBOOK_CORS_ORIGIN: http://localhost:3100
+    ports: !override
+      - "127.0.0.1:${MAKERBOOK_API_HOST_PORT:-8180}:8080"
+
+  web:
+    ports: !override
+      - "127.0.0.1:3100:80"
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:9190:9090"
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:3101:3000"
+
+volumes:
+  pgdata:
+    name: makerbook-staging_pgdata
+  grafana-data:
+    name: makerbook-staging_grafana-data
