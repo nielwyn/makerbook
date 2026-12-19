@@ -1,0 +1,945 @@
+//! Binance **spot testnet** trading client: signed REST (HMAC-SHA256), server-time sync,
+//! idempotent submit, and the [`MarketData`] + [`Exchange`] traits. Only the testnet hosts in
+//! [`ALLOWED_HOSTS`] are accepted; there is no mainnet trading path and no fund movement.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use makerbook_domain::{
+    Balance, BookSnapshot, Candle, ClientOrderId, Exchange, ExchangeError, Fill, Interval,
+    MarketData, MarketStream, Order, OrderRequest, OrderType, Side, StreamKind, Symbol,
+    SymbolRules, TsMs,
+};
+use serde::Deserialize;
+
+pub use super::parse::parse_execution_report;
+use super::parse::{self, ExchangeOrder};
+use super::sign::sign_query;
+use super::{BinanceConfig, BinanceMarketData};
+use crate::MarketError;
+
+const ENV_REST_URL: &str = "MAKERBOOK_BINANCE_TESTNET_REST_URL";
+const ENV_WS_URL: &str = "MAKERBOOK_BINANCE_TESTNET_WS_URL";
+const DEFAULT_REST_URL: &str = "https://testnet.binance.vision";
+const DEFAULT_WS_URL: &str = "wss://stream.testnet.binance.vision";
+const DEFAULT_WS_API_URL: &str = "wss://ws-api.testnet.binance.vision/ws-api/v3";
+const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+/// Hosts the trading client may talk to (01 §9). Anything else is rejected at construction.
+pub const ALLOWED_HOSTS: [&str; 3] = [
+    "testnet.binance.vision",
+    "stream.testnet.binance.vision",
+    "ws-api.testnet.binance.vision",
+];
+pub(crate) const RECV_WINDOW_MS: u64 = 5_000;
+/// Server-time offset is refreshed this often.
+const TIME_SYNC_EVERY: Duration = Duration::from_secs(600);
+const DAY_MS: i64 = 86_400_000;
+/// myTrades accepts at most a 24 h window; we never look back further than this.
+const MAX_FILL_LOOKBACK_MS: i64 = 7 * DAY_MS;
+const MY_TRADES_LIMIT: usize = 1000;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Trade-only testnet API credentials. Debug never prints them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TestnetCredentials {
+    /// API key (secret).
+    pub api_key: String,
+    /// API secret (secret).
+    pub api_secret: String,
+}
+
+impl std::fmt::Debug for TestnetCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestnetCredentials")
+            .field("api_key", &"***")
+            .field("api_secret", &"***")
+            .finish()
+    }
+}
+
+/// Endpoints and timeouts for [`BinanceTestnet`].
+#[derive(Debug, Clone)]
+pub struct BinanceTestnetConfig {
+    /// REST base (MAKERBOOK_BINANCE_TESTNET_REST_URL, default `https://testnet.binance.vision`).
+    pub rest_url: String,
+    /// Market-data stream base (MAKERBOOK_BINANCE_TESTNET_WS_URL, default
+    /// `wss://stream.testnet.binance.vision`).
+    pub ws_url: String,
+    /// WebSocket API (user-data stream), `wss://ws-api.testnet.binance.vision/ws-api/v3`.
+    pub ws_api_url: String,
+    /// Per-request (and WS connect) timeout.
+    pub request_timeout_ms: u64,
+}
+
+impl BinanceTestnetConfig {
+    /// Reads the C8 testnet variables (defaults above), timeout 10 s, and checks the hosts.
+    pub fn from_env() -> Result<Self, MarketError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, MarketError> {
+        let cfg = Self {
+            rest_url: get(ENV_REST_URL).unwrap_or_else(|| DEFAULT_REST_URL.to_string()),
+            ws_url: get(ENV_WS_URL).unwrap_or_else(|| DEFAULT_WS_URL.to_string()),
+            ws_api_url: DEFAULT_WS_API_URL.to_string(),
+            request_timeout_ms: DEFAULT_TIMEOUT_MS,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), MarketError> {
+        check_host("rest_url", &self.rest_url, "https")?;
+        check_host("ws_url", &self.ws_url, "wss")?;
+        check_host("ws_api_url", &self.ws_api_url, "wss")?;
+        if self.request_timeout_ms == 0 {
+            return Err(MarketError::Config("request_timeout_ms must be > 0".into()));
+        }
+        Ok(())
+    }
+}
+
+/// `url` must use `scheme` and a host from [`ALLOWED_HOSTS`].
+fn check_host(field: &str, url: &str, scheme: &str) -> Result<(), MarketError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| MarketError::Config(format!("{field}: invalid url")))?;
+    if parsed.scheme() != scheme {
+        return Err(MarketError::Config(format!(
+            "{field}: scheme must be {scheme}"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MarketError::Config(format!(
+            "{field}: userinfo not allowed"
+        )));
+    }
+    match parsed.host_str() {
+        Some(h) if ALLOWED_HOSTS.contains(&h) => Ok(()),
+        Some(h) => Err(MarketError::Config(format!(
+            "{field}: host {h} is not a Binance testnet host"
+        ))),
+        None => Err(MarketError::Config(format!("{field}: missing host"))),
+    }
+}
+
+pub(crate) fn local_now_ms() -> TsMs {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Offset between Binance server time and the local clock.
+#[derive(Debug, Default)]
+pub(crate) struct TimeSync {
+    /// (server − local ms, when measured). None = never synced / must resync.
+    state: Mutex<Option<(i64, Instant)>>,
+}
+
+impl TimeSync {
+    pub(crate) fn current(&self) -> Option<i64> {
+        lock(&self.state)
+            .filter(|(_, at)| at.elapsed() < TIME_SYNC_EVERY)
+            .map(|(o, _)| o)
+    }
+
+    fn set(&self, offset: i64) {
+        *lock(&self.state) = Some((offset, Instant::now()));
+    }
+
+    fn invalidate(&self) {
+        *lock(&self.state) = None;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerTime {
+    server_time: i64,
+}
+
+#[derive(Clone, Copy)]
+enum Method {
+    Get,
+    Post,
+    Delete,
+}
+
+/// Binance spot testnet: public market data from the testnet hosts plus signed trading.
+pub struct BinanceTestnet {
+    cfg: BinanceTestnetConfig,
+    creds: TestnetCredentials,
+    http: reqwest::Client,
+    md: BinanceMarketData,
+    pub(crate) time: std::sync::Arc<TimeSync>,
+    /// Binance orderId → our client order id (myTrades only carries orderId).
+    order_ids: Mutex<BTreeMap<u64, ClientOrderId>>,
+}
+
+impl std::fmt::Debug for BinanceTestnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinanceTestnet")
+            .field("cfg", &self.cfg)
+            .field("creds", &self.creds)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BinanceTestnet {
+    /// Validates `cfg` (testnet host allow-list, else [`MarketError::Config`]) and builds the
+    /// HTTP client.
+    pub fn new(cfg: BinanceTestnetConfig, creds: TestnetCredentials) -> Result<Self, MarketError> {
+        cfg.validate()?;
+        Self::build(cfg, creds)
+    }
+
+    /// Like `new` without the host check: unit tests point it at a local stub.
+    #[cfg(test)]
+    pub(crate) fn new_unchecked_for_tests(
+        cfg: BinanceTestnetConfig,
+        creds: TestnetCredentials,
+    ) -> Result<Self, MarketError> {
+        Self::build(cfg, creds)
+    }
+
+    fn build(cfg: BinanceTestnetConfig, creds: TestnetCredentials) -> Result<Self, MarketError> {
+        if creds.api_key.is_empty() || creds.api_secret.is_empty() {
+            return Err(MarketError::Config("testnet credentials are empty".into()));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(cfg.request_timeout_ms))
+            .build()
+            .map_err(|e| MarketError::Config(format!("http client: {e}")))?;
+        let md = BinanceMarketData::new(BinanceConfig {
+            ws_url: cfg.ws_url.clone(),
+            rest_url: cfg.rest_url.clone(),
+            request_timeout_ms: cfg.request_timeout_ms,
+        })?;
+        Ok(Self {
+            cfg,
+            creds,
+            http,
+            md,
+            time: std::sync::Arc::default(),
+            order_ids: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub(crate) fn config(&self) -> &BinanceTestnetConfig {
+        &self.cfg
+    }
+
+    pub(crate) fn credentials(&self) -> &TestnetCredentials {
+        &self.creds
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.cfg.rest_url.trim_end_matches('/'))
+    }
+
+    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<String, ExchangeError> {
+        let net = |e: reqwest::Error| {
+            if e.is_timeout() {
+                ExchangeError::Timeout
+            } else {
+                // without_url: the URL carries the signature.
+                ExchangeError::Network(e.without_url().to_string())
+            }
+        };
+        let resp = rb.send().await.map_err(net)?;
+        let status = resp.status();
+        let retry_after_s = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let body = resp.text().await.map_err(net)?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        Err(
+            match parse::map_http_error(status.as_u16(), retry_after_s, &body) {
+                ExchangeError::Rejected {
+                    code: -2014 | -2015 | -1022 | 401,
+                    message,
+                } => ExchangeError::Auth(message),
+                e => e,
+            },
+        )
+    }
+
+    /// Server time now (local clock + offset), syncing the offset when stale.
+    pub(crate) async fn server_now(&self) -> Result<TsMs, ExchangeError> {
+        if let Some(o) = self.time.current() {
+            return Ok(local_now_ms().saturating_add(o));
+        }
+        let before = local_now_ms();
+        let body = self.send(self.http.get(self.url("/api/v3/time"))).await?;
+        let after = local_now_ms();
+        let st: ServerTime = serde_json::from_str(&body)
+            .map_err(|e| ExchangeError::Decode(format!("server time: {e}")))?;
+        let offset = st.server_time - (before + (after - before) / 2);
+        self.time.set(offset);
+        tracing::debug!(offset_ms = offset, "testnet server time synced");
+        Ok(after.saturating_add(offset))
+    }
+
+    /// Signed request: params + recvWindow + timestamp, signature over that query string.
+    async fn signed(
+        &self,
+        method: Method,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<String, ExchangeError> {
+        let ts = self.server_now().await?;
+        let mut query: String = params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str(&format!("recvWindow={RECV_WINDOW_MS}&timestamp={ts}"));
+        let sig = sign_query(self.creds.api_secret.as_bytes(), &query);
+        let url = format!("{}?{query}&signature={sig}", self.url(path));
+        let rb = match method {
+            Method::Get => self.http.get(url),
+            Method::Post => self.http.post(url),
+            Method::Delete => self.http.delete(url),
+        }
+        .header("X-MBX-APIKEY", &self.creds.api_key);
+        let out = self.send(rb).await;
+        if let Err(ExchangeError::Rejected { code: -1021, .. }) = &out {
+            // Timestamp outside recvWindow: resync before the next request.
+            self.time.invalidate();
+        }
+        out
+    }
+
+    fn remember(&self, o: &ExchangeOrder) {
+        lock(&self.order_ids).insert(o.order_id, o.order.client_order_id.clone());
+    }
+
+    fn order_params(req: &OrderRequest) -> Result<Vec<(&'static str, String)>, ExchangeError> {
+        let mut p = vec![
+            ("symbol", req.symbol.to_string()),
+            (
+                "side",
+                match req.side {
+                    Side::Buy => "BUY",
+                    Side::Sell => "SELL",
+                }
+                .to_string(),
+            ),
+            (
+                "type",
+                match req.order_type {
+                    OrderType::Limit => "LIMIT",
+                    OrderType::LimitMaker => "LIMIT_MAKER",
+                    OrderType::Market => "MARKET",
+                }
+                .to_string(),
+            ),
+        ];
+        if req.order_type == OrderType::Limit {
+            p.push(("timeInForce", req.time_in_force.as_str().to_uppercase()));
+        }
+        p.push(("quantity", req.qty.to_string()));
+        if req.order_type != OrderType::Market {
+            let price = req
+                .price
+                .ok_or(ExchangeError::Unsupported("limit order without price"))?;
+            p.push(("price", price.to_string()));
+        }
+        p.push(("newClientOrderId", req.client_order_id.as_str().to_string()));
+        p.push(("newOrderRespType", "FULL".to_string()));
+        Ok(p)
+    }
+
+    async fn post_order(&self, params: &[(&str, String)]) -> Result<Order, ExchangeError> {
+        let body = self.signed(Method::Post, "/api/v3/order", params).await?;
+        let o = parse::parse_order(&body)?;
+        self.remember(&o);
+        Ok(o.order)
+    }
+
+    async fn get_order_by_id(
+        &self,
+        symbol: &Symbol,
+        order_id: u64,
+    ) -> Result<ExchangeOrder, ExchangeError> {
+        let body = self
+            .signed(
+                Method::Get,
+                "/api/v3/order",
+                &[
+                    ("symbol", symbol.to_string()),
+                    ("orderId", order_id.to_string()),
+                ],
+            )
+            .await?;
+        let o = parse::parse_order(&body)?;
+        self.remember(&o);
+        Ok(o)
+    }
+}
+
+fn is_duplicate(e: &ExchangeError) -> bool {
+    matches!(e, ExchangeError::Rejected { code: -2010, message } if message.contains("Duplicate"))
+}
+
+#[async_trait::async_trait]
+impl MarketData for BinanceTestnet {
+    fn exchange(&self) -> &'static str {
+        "binance"
+    }
+
+    async fn subscribe(
+        &self,
+        symbol: &Symbol,
+        streams: &[StreamKind],
+    ) -> Result<MarketStream, ExchangeError> {
+        self.md.subscribe(symbol, streams).await
+    }
+
+    async fn depth_snapshot(
+        &self,
+        symbol: &Symbol,
+        limit: u16,
+    ) -> Result<BookSnapshot, ExchangeError> {
+        self.md.depth_snapshot(symbol, limit).await
+    }
+
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start_ms: TsMs,
+        end_ms: TsMs,
+        limit: u16,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.md
+            .klines(symbol, interval, start_ms, end_ms, limit)
+            .await
+    }
+
+    async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
+        self.md.symbol_rules(symbol).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Exchange for BinanceTestnet {
+    /// Idempotent: on timeout/network error the order is looked up by client order id; if the
+    /// exchange does not know it (-2013) it is resubmitted once with the same id. Rate limits
+    /// are returned as-is (never blind-retried).
+    async fn place_order(&self, req: &OrderRequest) -> Result<Order, ExchangeError> {
+        let params = Self::order_params(req)?;
+        let first = self.post_order(&params).await;
+        match first {
+            Ok(o) => Ok(o),
+            Err(e) if is_duplicate(&e) => self.get_order(&req.symbol, &req.client_order_id).await,
+            Err(e @ (ExchangeError::Timeout | ExchangeError::Network(_))) => {
+                tracing::warn!(client_order_id = req.client_order_id.as_str(), error = %e, "submit outcome unknown; querying");
+                match self.get_order(&req.symbol, &req.client_order_id).await {
+                    Ok(o) => Ok(o),
+                    Err(ExchangeError::NotFound(_)) => {
+                        tracing::info!(
+                            client_order_id = req.client_order_id.as_str(),
+                            "order not on exchange; resubmitting once"
+                        );
+                        match self.post_order(&params).await {
+                            Err(e) if is_duplicate(&e) => {
+                                self.get_order(&req.symbol, &req.client_order_id).await
+                            }
+                            other => other,
+                        }
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn cancel_order(
+        &self,
+        symbol: &Symbol,
+        id: &ClientOrderId,
+    ) -> Result<Order, ExchangeError> {
+        let body = self
+            .signed(
+                Method::Delete,
+                "/api/v3/order",
+                &[
+                    ("symbol", symbol.to_string()),
+                    ("origClientOrderId", id.as_str().to_string()),
+                ],
+            )
+            .await?;
+        let o = parse::parse_order(&body)?;
+        self.remember(&o);
+        Ok(o.order)
+    }
+
+    async fn get_order(&self, symbol: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
+        let body = self
+            .signed(
+                Method::Get,
+                "/api/v3/order",
+                &[
+                    ("symbol", symbol.to_string()),
+                    ("origClientOrderId", id.as_str().to_string()),
+                ],
+            )
+            .await
+            .map_err(|e| match e {
+                ExchangeError::Rejected { code: -2013, .. } => {
+                    ExchangeError::NotFound(format!("order {}", id.as_str()))
+                }
+                other => other,
+            })?;
+        let o = parse::parse_order(&body)?;
+        self.remember(&o);
+        Ok(o.order)
+    }
+
+    async fn open_orders(&self, symbol: &Symbol) -> Result<Vec<Order>, ExchangeError> {
+        let body = self
+            .signed(
+                Method::Get,
+                "/api/v3/openOrders",
+                &[("symbol", symbol.to_string())],
+            )
+            .await?;
+        let v = parse::parse_open_orders(&body)?;
+        Ok(v.into_iter()
+            .map(|o| {
+                self.remember(&o);
+                o.order
+            })
+            .collect())
+    }
+
+    async fn my_fills(&self, symbol: &Symbol, since_ms: TsMs) -> Result<Vec<Fill>, ExchangeError> {
+        let now = self.server_now().await?;
+        let mut start = since_ms.max(now - MAX_FILL_LOOKBACK_MS);
+        let mut trades = Vec::new();
+        let mut seen = BTreeSet::new();
+        while start <= now {
+            let end = start + DAY_MS - 1;
+            let body = self
+                .signed(
+                    Method::Get,
+                    "/api/v3/myTrades",
+                    &[
+                        ("symbol", symbol.to_string()),
+                        ("startTime", start.to_string()),
+                        ("endTime", end.to_string()),
+                        ("limit", MY_TRADES_LIMIT.to_string()),
+                    ],
+                )
+                .await?;
+            let page = parse::parse_my_trades(&body)?;
+            let full = page.len() >= MY_TRADES_LIMIT;
+            let last_ts = page.last().map(|t| t.ts_ms);
+            for t in page {
+                if seen.insert(t.trade_id) {
+                    trades.push(t);
+                }
+            }
+            start = match (full, last_ts) {
+                (true, Some(ts)) if ts > start => ts,
+                (true, Some(_)) => start + 1,
+                _ => end + 1,
+            };
+        }
+        trades.sort_by_key(|t| (t.ts_ms, t.trade_id));
+        let mut fills = Vec::with_capacity(trades.len());
+        for t in trades {
+            let known = lock(&self.order_ids).get(&t.order_id).cloned();
+            let coid = match known {
+                Some(c) => c,
+                None => match self.get_order_by_id(symbol, t.order_id).await {
+                    Ok(o) => o.order.client_order_id,
+                    Err(e) => {
+                        tracing::warn!(order_id = t.order_id, error = %e, "cannot resolve order of trade; skipping");
+                        continue;
+                    }
+                },
+            };
+            fills.push(t.to_fill(coid));
+        }
+        Ok(fills)
+    }
+
+    async fn balances(&self) -> Result<Vec<Balance>, ExchangeError> {
+        let body = self
+            .signed(
+                Method::Get,
+                "/api/v3/account",
+                &[("omitZeroBalances", "true".to_string())],
+            )
+            .await?;
+        parse::parse_account(&body)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use makerbook_domain::{Mode, OrderStatus, TimeInForce};
+    use rust_decimal_macros::dec;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn creds() -> TestnetCredentials {
+        TestnetCredentials {
+            api_key: "test-key".into(),
+            api_secret: "test-secret".into(),
+        }
+    }
+
+    #[test]
+    fn credentials_debug_redacted() {
+        let s = format!("{:?}", creds());
+        assert!(!s.contains("test-key") && !s.contains("test-secret"), "{s}");
+        assert!(s.contains("***"));
+    }
+
+    #[test]
+    fn host_allow_list() {
+        let c = BinanceTestnetConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(c.rest_url, DEFAULT_REST_URL);
+        assert_eq!(c.ws_url, DEFAULT_WS_URL);
+        assert_eq!(c.ws_api_url, DEFAULT_WS_API_URL);
+        assert!(BinanceTestnet::new(c.clone(), creds()).is_ok());
+        let s = format!("{:?}", BinanceTestnet::new(c.clone(), creds()).unwrap());
+        assert!(!s.contains("test-secret"), "{s}");
+
+        // Mainnet hosts are covered in tests/testnet.rs (keeps them out of this file).
+        for (field, bad) in [
+            ("rest", "https://example.com"),
+            ("rest", "https://testnet.binance.vision.evil.com"),
+            ("rest", "https://testnet.binance.vision@evil.com"),
+            ("rest", "http://testnet.binance.vision"),
+            ("rest", "not a url"),
+            ("ws", "wss://example.com"),
+            ("ws_api", "ws://ws-api.testnet.binance.vision/ws-api/v3"),
+        ] {
+            let mut cfg = c.clone();
+            match field {
+                "rest" => cfg.rest_url = bad.into(),
+                "ws" => cfg.ws_url = bad.into(),
+                _ => cfg.ws_api_url = bad.into(),
+            }
+            assert!(
+                matches!(
+                    BinanceTestnet::new(cfg, creds()),
+                    Err(MarketError::Config(_))
+                ),
+                "{bad} must be rejected"
+            );
+        }
+        let env = BinanceTestnetConfig::from_lookup(|k| {
+            (k == ENV_REST_URL).then(|| "https://example.com".into())
+        });
+        assert!(matches!(env, Err(MarketError::Config(_))));
+        let mut zero = c;
+        zero.request_timeout_ms = 0;
+        assert!(BinanceTestnet::new(zero, creds()).is_err());
+        let _ = BinanceTestnetConfig::from_env();
+        let empty = TestnetCredentials {
+            api_key: String::new(),
+            api_secret: "x".into(),
+        };
+        assert!(
+            BinanceTestnet::new(BinanceTestnetConfig::from_lookup(|_| None).unwrap(), empty)
+                .is_err()
+        );
+    }
+
+    // ------------------------------------------------------------ local HTTP stub
+
+    /// One scripted response: delay, HTTP status, body.
+    pub(crate) struct Reply {
+        pub delay_ms: u64,
+        pub status: u16,
+        pub body: String,
+    }
+
+    pub(crate) fn ok(body: &str) -> Reply {
+        Reply {
+            delay_ms: 0,
+            status: 200,
+            body: body.to_string(),
+        }
+    }
+
+    /// Serves `/api/v3/time` itself and pops the next scripted reply for every other
+    /// request. Records "METHOD path?query" lines.
+    pub(crate) struct Stub {
+        pub url: String,
+        pub requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    pub(crate) async fn stub(script: Vec<Reply>) -> Stub {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+        let reqs = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let reqs = Arc::clone(&reqs);
+                let script = Arc::clone(&script);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let line = head.lines().next().unwrap_or("").to_string();
+                    let mut parts = line.split(' ');
+                    let method = parts.next().unwrap_or("").to_string();
+                    let target = parts.next().unwrap_or("").to_string();
+                    assert!(
+                        head.to_lowercase().contains("x-mbx-apikey: test-key")
+                            || target.starts_with("/api/v3/time")
+                    );
+                    let reply = if target.starts_with("/api/v3/time") {
+                        ok(&format!("{{\"serverTime\":{}}}", local_now_ms()))
+                    } else {
+                        reqs.lock().unwrap().push(format!("{method} {target}"));
+                        script.lock().unwrap().pop_front().unwrap_or(Reply {
+                            delay_ms: 0,
+                            status: 500,
+                            body: "{}".into(),
+                        })
+                    };
+                    tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
+                    let resp = format!(
+                        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.status,
+                        reply.body.len(),
+                        reply.body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        Stub { url, requests }
+    }
+
+    pub(crate) fn client(url: &str, timeout_ms: u64) -> BinanceTestnet {
+        BinanceTestnet::new_unchecked_for_tests(
+            BinanceTestnetConfig {
+                rest_url: url.to_string(),
+                ws_url: "ws://127.0.0.1:1".into(),
+                ws_api_url: "ws://127.0.0.1:1".into(),
+                request_timeout_ms: timeout_ms,
+            },
+            creds(),
+        )
+        .unwrap()
+    }
+
+    fn req() -> OrderRequest {
+        OrderRequest {
+            client_order_id: ClientOrderId::parse("mb0190a1b2c3d47e5f8a9b000000000001").unwrap(),
+            strategy_id: None,
+            symbol: Symbol::parse("BTCUSDT").unwrap(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            qty: dec!(0.002),
+            price: Some(dec!(42000.00)),
+            mode: Mode::Live,
+            ts_ms: 0,
+        }
+    }
+
+    const ORDER_FULL: &str = include_str!("../../tests/fixtures/order_full.json");
+    const NOT_FOUND: &str = r#"{"code":-2013,"msg":"Order does not exist."}"#;
+
+    fn slow(status: u16, body: &str) -> Reply {
+        Reply {
+            delay_ms: 1_000,
+            status,
+            body: body.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_signs_and_parses() {
+        let s = stub(vec![ok(ORDER_FULL)]).await;
+        let c = client(&s.url, 2_000);
+        let o = c.place_order(&req()).await.unwrap();
+        assert_eq!(o.status, OrderStatus::PartiallyFilled);
+        let reqs = s.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        let r = &reqs[0];
+        assert!(r.starts_with("POST /api/v3/order?symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=0.002&price=42000.00&newClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001&newOrderRespType=FULL&recvWindow=5000&timestamp="), "{r}");
+        // Signature = HMAC over everything before "&signature=".
+        let (q, sig) = r
+            .split_once('?')
+            .unwrap()
+            .1
+            .rsplit_once("&signature=")
+            .unwrap();
+        assert_eq!(sig, sign_query(b"test-secret", q));
+    }
+
+    #[tokio::test]
+    async fn timeout_then_found_does_not_resubmit() {
+        let s = stub(vec![slow(200, ORDER_FULL), ok(ORDER_FULL)]).await;
+        let c = client(&s.url, 300);
+        let o = c.place_order(&req()).await.unwrap();
+        assert_eq!(
+            o.client_order_id.as_str(),
+            "mb0190a1b2c3d47e5f8a9b000000000001"
+        );
+        let reqs = s.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert!(reqs[1].starts_with("GET /api/v3/order?symbol=BTCUSDT&origClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001&"));
+    }
+
+    #[tokio::test]
+    async fn timeout_then_not_found_resubmits_once() {
+        let s = stub(vec![
+            slow(200, ORDER_FULL),
+            Reply {
+                delay_ms: 0,
+                status: 400,
+                body: NOT_FOUND.into(),
+            },
+            ok(ORDER_FULL),
+        ])
+        .await;
+        let c = client(&s.url, 300);
+        c.place_order(&req()).await.unwrap();
+        let reqs = s.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[2].starts_with("POST /api/v3/order?"));
+        assert!(reqs[2].contains("newClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001"));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_is_not_resubmitted() {
+        let s = stub(vec![Reply {
+            delay_ms: 0,
+            status: 429,
+            body: r#"{"code":-1003,"msg":"Too many requests"}"#.into(),
+        }])
+        .await;
+        let c = client(&s.url, 2_000);
+        let e = c.place_order(&req()).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::RateLimited { .. }), "{e:?}");
+        assert_eq!(s.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejections_and_auth_errors() {
+        let s = stub(vec![
+            Reply {
+                delay_ms: 0,
+                status: 400,
+                body: r#"{"code":-2010,"msg":"Order would immediately match and take."}"#.into(),
+            },
+            Reply {
+                delay_ms: 0,
+                status: 401,
+                body: r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}"#
+                    .into(),
+            },
+            Reply {
+                delay_ms: 0,
+                status: 400,
+                body: NOT_FOUND.into(),
+            },
+        ])
+        .await;
+        let c = client(&s.url, 2_000);
+        let e = c.place_order(&req()).await.unwrap_err();
+        assert!(
+            matches!(e, ExchangeError::Rejected { code: -2010, .. }),
+            "{e:?}"
+        );
+        let e = c.balances().await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Auth(_)), "{e:?}");
+        let r = req();
+        let e = c
+            .get_order(&r.symbol, &r.client_order_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ExchangeError::NotFound(_)), "{e:?}");
+        assert_eq!(s.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cancel_open_orders_balances() {
+        let cancel = r#"{"symbol":"BTCUSDT","origClientOrderId":"mb0190a1b2c3d47e5f8a9b000000000002","orderId":30,"orderListId":-1,"clientOrderId":"x1","transactTime":5,"price":"40000","origQty":"0.001","executedQty":"0","cummulativeQuoteQty":"0","status":"CANCELED","timeInForce":"GTC","type":"LIMIT_MAKER","side":"BUY"}"#;
+        let s = stub(vec![
+            ok(cancel),
+            ok(include_str!("../../tests/fixtures/open_orders.json")),
+            ok(include_str!("../../tests/fixtures/account.json")),
+        ])
+        .await;
+        let c = client(&s.url, 2_000);
+        let sym = Symbol::parse("BTCUSDT").unwrap();
+        let id = ClientOrderId::parse("mb0190a1b2c3d47e5f8a9b000000000002").unwrap();
+        let o = c.cancel_order(&sym, &id).await.unwrap();
+        assert_eq!((o.client_order_id, o.status), (id, OrderStatus::Canceled));
+        assert_eq!(c.open_orders(&sym).await.unwrap().len(), 2);
+        let b = c.balances().await.unwrap();
+        assert_eq!(b.len(), 2);
+        let reqs = s.requests.lock().unwrap().clone();
+        assert!(reqs[0].starts_with("DELETE /api/v3/order?symbol=BTCUSDT&origClientOrderId="));
+        assert!(reqs[1].starts_with("GET /api/v3/openOrders?symbol=BTCUSDT&"));
+        assert!(reqs[2].starts_with("GET /api/v3/account?omitZeroBalances=true&"));
+    }
+
+    #[tokio::test]
+    async fn my_fills_resolves_client_order_ids() {
+        // Trade 501 belongs to order 28 (learned from the submit), trade 502 to order 31
+        // (resolved with GET /api/v3/order?orderId=31).
+        let order31 = r#"{"symbol":"BTCUSDT","orderId":31,"orderListId":-1,"clientOrderId":"mb0190a1b2c3d47e5f8a9b000000000003","price":"45000","origQty":"0.002","executedQty":"0.0005","cummulativeQuoteQty":"22.5","status":"PARTIALLY_FILLED","timeInForce":"GTC","type":"LIMIT","side":"SELL","time":1,"updateTime":2}"#;
+        let s = stub(vec![
+            ok(ORDER_FULL),
+            ok(include_str!("../../tests/fixtures/my_trades.json")),
+            ok(order31),
+        ])
+        .await;
+        let c = client(&s.url, 2_000);
+        c.place_order(&req()).await.unwrap();
+        let sym = Symbol::parse("BTCUSDT").unwrap();
+        // since = now - 1h: one 24 h window.
+        let fills = c.my_fills(&sym, local_now_ms() - 3_600_000).await.unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_eq!(
+            fills[0].client_order_id.as_str(),
+            "mb0190a1b2c3d47e5f8a9b000000000001"
+        );
+        assert_eq!(
+            fills[1].client_order_id.as_str(),
+            "mb0190a1b2c3d47e5f8a9b000000000003"
+        );
+        let reqs = s.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[1].starts_with("GET /api/v3/myTrades?symbol=BTCUSDT&startTime="));
+        assert!(reqs[2].starts_with("GET /api/v3/order?symbol=BTCUSDT&orderId=31&"));
+    }
+}

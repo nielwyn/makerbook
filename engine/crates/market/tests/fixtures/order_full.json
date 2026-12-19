@@ -1,0 +1,27 @@
+{
+  "symbol": "BTCUSDT",
+  "orderId": 28,
+  "orderListId": -1,
+  "clientOrderId": "mb0190a1b2c3d47e5f8a9b000000000001",
+  "transactTime": 1704067200123,
+  "price": "42000.00000000",
+  "origQty": "0.00200000",
+  "executedQty": "0.00100000",
+  "origQuoteOrderQty": "0.00000000",
+  "cummulativeQuoteQty": "42.00000000",
+  "status": "PARTIALLY_FILLED",
+  "timeInForce": "GTC",
+  "type": "LIMIT",
+  "side": "BUY",
+  "workingTime": 1704067200123,
+  "selfTradePreventionMode": "EXPIRE_MAKER",
+  "fills": [
+    {
+      "price": "42000.00000000",
+      "qty": "0.00100000",
+      "commission": "0.00000100",
+      "commissionAsset": "BTC",
+      "tradeId": 501
+    }
+  ]
+}

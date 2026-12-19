@@ -1,17 +1,25 @@
-//! Engine runtime: market feeds, paper executors, strategy tasks, kill switch.
+//! Engine runtime: market feeds, paper and live executors, strategy tasks, kill switch.
+//!
+//! Live (MODE_LIVE, gate on, testnet credentials set): one [`LiveExecutor`] per symbol shared
+//! by its strategies, a testnet [`MarketFeed`] per (symbol, interval), and one user-data-stream
+//! task that feeds execution reports to the executors and reconciles them after every
+//! (re)subscribe. The venue sits behind a [`SwitchableExchange`], so SetExchangeCredentials
+//! takes effect on the next request.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use makerbook_domain::Exchange;
 use makerbook_domain::{
     Candle, ClientOrderId, Decimal, EventPayload, Fill, Interval, MarketData, Mode, Order,
     Position, RiskLimits, Side, Signal, StrategyId, StrategyKind, StrategyState, Symbol,
     SymbolRules, TopOfBook, TsMs,
 };
-use makerbook_exec::{Clock, ExecError, ExecEvent, Executor, PaperExecutor};
-use makerbook_market::{MarketFeed, MarketFeedHandle};
+use makerbook_exec::{Clock, ExecError, ExecEvent, Executor, LiveExecutor, PaperExecutor};
+use makerbook_market::{Backoff, MarketFeed, MarketFeedHandle, UserDataSource, UserStreamEvent};
 use makerbook_risk::{KillSwitch, RiskInput, RiskManager};
 use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
 use tokio::sync::broadcast::error::RecvError;
@@ -20,7 +28,7 @@ use tonic::Status;
 
 use crate::config::EngineConfig;
 use crate::convert::{self, exchange_status};
-use crate::credentials::Credentials;
+use crate::credentials::{default_factory, Credentials, ExchangeFactory, SwitchableExchange};
 use crate::events::EventBus;
 use crate::pb;
 
@@ -28,6 +36,8 @@ use crate::pb;
 const HALT_TIMEOUT: Duration = Duration::from_millis(900);
 /// How long StopStrategy waits for the strategy task.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Live executors look back this far for own fills when no position timestamp is given.
+const LIVE_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -54,12 +64,24 @@ impl Emitter {
     }
 }
 
-/// Feed + paper executor for one (symbol, interval).
+/// Feed + executor for one (symbol, interval): paper, or the symbol's shared live executor.
 pub(crate) struct Market {
     pub(crate) feed: MarketFeedHandle,
-    pub(crate) exec: Arc<PaperExecutor>,
+    pub(crate) exec: Arc<dyn Executor>,
     pub(crate) rules: SymbolRules,
 }
+
+/// The live venue, built from the current credentials on first live use.
+struct LiveVenue {
+    ex: Arc<SwitchableExchange>,
+    /// Bumped on every credential change so the user stream resubscribes with the new keys.
+    generation: watch::Sender<u64>,
+}
+
+type LiveExecs = Arc<Mutex<BTreeMap<Symbol, Arc<LiveExecutor>>>>;
+
+/// Market, warmup data source and (live only) the account for balances.
+type LaunchVenue = (Arc<Market>, Arc<dyn MarketData>, Option<Arc<dyn Exchange>>);
 
 /// State a strategy task shares with GetStatus.
 struct Shared {
@@ -90,7 +112,11 @@ pub struct Engine {
     kill: KillSwitch,
     started_ms: TsMs,
     markets: tokio::sync::Mutex<BTreeMap<(Symbol, Interval), Arc<Market>>>,
-    executors: Mutex<Vec<Arc<PaperExecutor>>>,
+    live_markets: tokio::sync::Mutex<BTreeMap<(Symbol, Interval), Arc<Market>>>,
+    live: tokio::sync::Mutex<Option<LiveVenue>>,
+    live_execs: LiveExecs,
+    factory: ExchangeFactory,
+    executors: Mutex<Vec<Arc<dyn Executor>>>,
     rules: tokio::sync::Mutex<BTreeMap<Symbol, SymbolRules>>,
     strategies: Mutex<BTreeMap<StrategyId, StrategyEntry>>,
     halt_lock: tokio::sync::Mutex<()>,
@@ -98,8 +124,21 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Builds the engine (no feeds are started until first use).
+    /// Builds the engine (no feeds are started until first use). Live trading uses the
+    /// Binance spot testnet ([`default_factory`]).
     pub fn new(config: EngineConfig, md: Arc<dyn MarketData>, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::new_with(config, md, clock, default_factory())
+    }
+
+    /// Like [`Engine::new`] with an injectable live venue factory (test hook: pass a factory
+    /// returning a scripted fake [`crate::LiveExchange`]). The factory is called with the
+    /// current credentials on first live use and again after every SetExchangeCredentials.
+    pub fn new_with(
+        config: EngineConfig,
+        md: Arc<dyn MarketData>,
+        clock: Arc<dyn Clock>,
+        factory: ExchangeFactory,
+    ) -> Arc<Self> {
         let bus = Arc::new(EventBus::new(config.event_buffer));
         let started_ms = clock.now_ms();
         Arc::new(Self {
@@ -110,6 +149,10 @@ impl Engine {
             kill: KillSwitch::new(),
             started_ms,
             markets: tokio::sync::Mutex::new(BTreeMap::new()),
+            live_markets: tokio::sync::Mutex::new(BTreeMap::new()),
+            live: tokio::sync::Mutex::new(None),
+            live_execs: Arc::default(),
+            factory,
             executors: Mutex::new(Vec::new()),
             rules: tokio::sync::Mutex::new(BTreeMap::new()),
             strategies: Mutex::new(BTreeMap::new()),
@@ -176,10 +219,107 @@ impl Engine {
             self.kill.clone(),
             Arc::clone(&self.clock),
         );
+        let exec: Arc<dyn Executor> = exec;
         lock(&self.executors).push(Arc::clone(&exec));
         let m = Arc::new(Market { feed, exec, rules });
         markets.insert((symbol.clone(), interval), Arc::clone(&m));
         tracing::info!(%symbol, interval = interval.as_str(), "market started");
+        Ok(m)
+    }
+
+    /// SetExchangeCredentials: validates and stores; a running live venue is rebuilt with the
+    /// new keys and the user stream resubscribes.
+    pub(crate) async fn set_credentials(
+        &self,
+        req: &pb::SetExchangeCredentialsRequest,
+    ) -> Result<(), Status> {
+        self.credentials.set_from_pb(req)?;
+        let live = self.live.lock().await;
+        if let (Some(v), Some(creds)) = (live.as_ref(), self.credentials.get()) {
+            let ex = (self.factory)(&creds.to_testnet())
+                .map_err(|e| Status::failed_precondition(format!("testnet client: {e}")))?;
+            v.ex.replace(ex);
+            v.generation.send_modify(|g| *g += 1);
+            tracing::info!("live venue switched to new credentials");
+        }
+        Ok(())
+    }
+
+    /// The live venue; built (and its user stream started) on first use.
+    async fn live_venue(&self) -> Result<Arc<SwitchableExchange>, Status> {
+        let mut live = self.live.lock().await;
+        if let Some(v) = live.as_ref() {
+            return Ok(Arc::clone(&v.ex));
+        }
+        let creds = self
+            .credentials
+            .get()
+            .ok_or_else(|| Status::failed_precondition("no testnet credentials"))?;
+        let ex = (self.factory)(&creds.to_testnet())
+            .map_err(|e| Status::failed_precondition(format!("testnet client: {e}")))?;
+        let ex = Arc::new(SwitchableExchange::new(ex));
+        let (generation, gen_rx) = watch::channel(0u64);
+        tokio::spawn(user_stream_task(
+            Arc::clone(&ex),
+            Arc::clone(&self.live_execs),
+            gen_rx,
+        ));
+        *live = Some(LiveVenue {
+            ex: Arc::clone(&ex),
+            generation,
+        });
+        tracing::info!("live venue (testnet) ready");
+        Ok(ex)
+    }
+
+    /// Testnet feed + the symbol's shared live executor; started on first use.
+    async fn live_market(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        since_ms: TsMs,
+    ) -> Result<Arc<Market>, Status> {
+        let venue = self.live_venue().await?;
+        let mut markets = self.live_markets.lock().await;
+        if let Some(m) = markets.get(&(symbol.clone(), interval)) {
+            return Ok(Arc::clone(m));
+        }
+        let rules = venue
+            .symbol_rules(symbol)
+            .await
+            .map_err(|e| exchange_status("testnet symbol rules", &e))?;
+        let existing = lock(&self.live_execs).get(symbol).cloned();
+        let exec = match existing {
+            Some(e) => e,
+            None => {
+                let ex: Arc<dyn Exchange> = venue.clone();
+                let e = LiveExecutor::start(
+                    ex,
+                    symbol.clone(),
+                    rules.clone(),
+                    self.kill.clone(),
+                    Arc::clone(&self.clock),
+                    since_ms,
+                )
+                .await
+                .map_err(|e| match e {
+                    ExecError::Exchange(x) => exchange_status("live executor", &x),
+                    other => Status::internal(format!("live executor: {other}")),
+                })?;
+                lock(&self.live_execs).insert(symbol.clone(), Arc::clone(&e));
+                let dyn_exec: Arc<dyn Executor> = e.clone();
+                lock(&self.executors).push(dyn_exec);
+                tracing::info!(%symbol, "live executor started");
+                e
+            }
+        };
+        let md: Arc<dyn MarketData> = venue;
+        let feed = MarketFeed::start(md, symbol.clone(), interval)
+            .await
+            .map_err(|e| Status::unavailable(format!("testnet market feed for {symbol}: {e}")))?;
+        let m = Arc::new(Market { feed, exec, rules });
+        markets.insert((symbol.clone(), interval), Arc::clone(&m));
+        tracing::info!(%symbol, interval = interval.as_str(), "live market started");
         Ok(m)
     }
 
@@ -229,6 +369,11 @@ impl Engine {
             }
             None => Position::flat(id, symbol.clone(), now),
         };
+        // Live executors fetch own fills since the position's timestamp, else the last 24 h.
+        let since_ms = match &req.initial_position {
+            Some(_) => position.updated_ms,
+            None => now - LIVE_LOOKBACK_MS,
+        };
         match mode {
             Mode::Paper => {}
             Mode::Live if !self.config.live_enabled => {
@@ -236,7 +381,11 @@ impl Engine {
                     "live mode is disabled (needs --live and MAKERBOOK_LIVE_ENABLED=true)",
                 ))
             }
-            Mode::Live => return Err(Status::unimplemented("live executor arrives in step 10")),
+            Mode::Live => {
+                if self.credentials.get().is_none() {
+                    return Err(Status::failed_precondition("no testnet credentials"));
+                }
+            }
             Mode::Backtest => {
                 return Err(Status::invalid_argument(
                     "MODE_BACKTEST is not valid for StartStrategy; use RunBacktest",
@@ -275,7 +424,16 @@ impl Engine {
         em.status(id, StrategyState::Starting, None);
 
         match self
-            .launch(id, strategy, limits, position, quote_balance, &shared)
+            .launch(
+                id,
+                mode,
+                since_ms,
+                strategy,
+                limits,
+                position,
+                quote_balance,
+                &shared,
+            )
             .await
         {
             Ok(control) => {
@@ -295,9 +453,12 @@ impl Engine {
     }
 
     /// Market, warmup, risk manager and task spawn. On error returns the final state to set.
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &self,
         id: StrategyId,
+        mode: Mode,
+        since_ms: TsMs,
         mut strategy: Box<dyn Strategy>,
         limits: RiskLimits,
         position: Position,
@@ -307,7 +468,19 @@ impl Engine {
         let symbol = strategy.symbol().clone();
         let interval = strategy.interval();
         let fail = |s: Status| (StrategyState::Error, s);
-        let market = self.market(&symbol, interval).await.map_err(fail)?;
+        let (market, md, account): LaunchVenue = if mode == Mode::Live {
+            let m = self
+                .live_market(&symbol, interval, since_ms)
+                .await
+                .map_err(fail)?;
+            let venue = self.live_venue().await.map_err(fail)?;
+            let md: Arc<dyn MarketData> = venue.clone();
+            let account: Arc<dyn Exchange> = venue;
+            (m, md, Some(account))
+        } else {
+            let m = self.market(&symbol, interval).await.map_err(fail)?;
+            (m, Arc::clone(&self.md), None)
+        };
         // Subscribe before warmup so no live candle or exec event is missed.
         let candles = market.feed.subscribe_candles();
         let exec_rx = market.exec.subscribe();
@@ -321,8 +494,7 @@ impl Engine {
                 .duration_ms()
                 .saturating_mul(i64::try_from(n).unwrap_or(i64::MAX));
             let limit = u16::try_from(n).unwrap_or(u16::MAX);
-            let hist = self
-                .md
+            let hist = md
                 .klines(&symbol, interval, now.saturating_sub(span), now, limit)
                 .await
                 .map_err(|e| fail(exchange_status("warmup klines", &e)))?;
@@ -369,6 +541,8 @@ impl Engine {
             owned: std::collections::BTreeSet::new(),
             pending_fills: BTreeMap::new(),
             exec: Arc::clone(&market.exec),
+            mode,
+            account,
             rules: market.rules.clone(),
             tob: market.feed.top_of_book(),
             em,
@@ -432,7 +606,7 @@ impl Engine {
             .filter(|e| is_active(lock(&e.shared).state))
             .filter_map(|e| e.control.clone())
             .collect();
-        let execs: Vec<Arc<PaperExecutor>> = lock(&self.executors).clone();
+        let execs: Vec<Arc<dyn Executor>> = lock(&self.executors).clone();
         let canceled = Arc::new(AtomicU32::new(0));
         let stopped = Arc::new(AtomicU32::new(0));
         let stops = controls.iter().map(|c| {
@@ -540,6 +714,66 @@ fn is_active(s: StrategyState) -> bool {
     )
 }
 
+/// Keeps the account's user-data stream running: execution reports go to the symbol's live
+/// executor; every (re)subscribe triggers a reconcile of all live executors. Resubscribes when
+/// the credentials change.
+async fn user_stream_task(
+    venue: Arc<SwitchableExchange>,
+    execs: LiveExecs,
+    mut generation: watch::Receiver<u64>,
+) {
+    let mut backoff = Backoff::new(1_000, 30_000);
+    loop {
+        generation.borrow_and_update();
+        let mut stream = match venue.user_stream().await {
+            Ok(s) => {
+                backoff.reset();
+                s
+            }
+            Err(e) => {
+                let delay = backoff.next_delay_ms();
+                tracing::warn!(error = %e, delay_ms = delay, "user stream subscribe failed");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    r = generation.changed() => if r.is_err() { return },
+                }
+                continue;
+            }
+        };
+        loop {
+            tokio::select! {
+                r = generation.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    tracing::info!("credentials changed; resubscribing user stream");
+                    break;
+                }
+                ev = stream.next() => match ev {
+                    Some(UserStreamEvent::Subscribed) => {
+                        let all: Vec<Arc<LiveExecutor>> = lock(&execs).values().cloned().collect();
+                        for e in all {
+                            if let Err(err) = e.reconcile().await {
+                                tracing::warn!(symbol = %e.symbol(), error = %err, "reconcile after subscribe failed");
+                            }
+                        }
+                    }
+                    Some(UserStreamEvent::Execution { order, fill }) => {
+                        let exec = lock(&execs).get(&order.symbol).cloned();
+                        if let Some(e) = exec {
+                            e.on_execution(&order, fill.as_ref());
+                        }
+                    }
+                    Some(UserStreamEvent::Disconnected) => {
+                        tracing::warn!("user stream disconnected; reconnecting");
+                    }
+                    None => break,
+                },
+            }
+        }
+    }
+}
+
 /// Sends a stop command and waits for the reply (canceled order count).
 async fn send_stop(control: &mpsc::Sender<StopCmd>, cancel_open: bool) -> Option<u32> {
     let (reply, rx) = oneshot::channel();
@@ -561,7 +795,10 @@ struct StrategyTask {
     owned: std::collections::BTreeSet<ClientOrderId>,
     /// Fills waiting for the order_update that follows them.
     pending_fills: BTreeMap<ClientOrderId, Vec<Fill>>,
-    exec: Arc<PaperExecutor>,
+    exec: Arc<dyn Executor>,
+    mode: Mode,
+    /// Live only: account balances for the quote cap.
+    account: Option<Arc<dyn Exchange>>,
     rules: SymbolRules,
     tob: watch::Receiver<Option<TopOfBook>>,
     em: Emitter,
@@ -657,10 +894,27 @@ impl StrategyTask {
 
     async fn on_signal(&mut self, s: Signal, c: &Candle, tob: Option<&TopOfBook>) {
         self.em.emit(EventPayload::Signal(s.clone()));
+        let mut quote_available = self.quote_balance - self.reserved();
+        if let Some(account) = &self.account {
+            // Live: never more than the account's free quote (free already excludes locked).
+            match account.balances().await {
+                Ok(b) => {
+                    let free = b
+                        .iter()
+                        .find(|x| x.asset == self.symbol.quote())
+                        .map_or(Decimal::ZERO, |x| x.free);
+                    quote_available = quote_available.min(free);
+                }
+                Err(e) => {
+                    self.reject(s, format!("account balances unavailable: {e}"));
+                    return;
+                }
+            }
+        }
         let input = RiskInput {
             signal: &s,
             position: &self.position,
-            quote_available: self.quote_balance - self.reserved(),
+            quote_available,
             open_orders: self.open.len(),
             top_of_book: tob,
             mark_price: c.close,
@@ -669,7 +923,7 @@ impl StrategyTask {
         let req = match self.risk.check(
             &input,
             ClientOrderId::new_random(),
-            Mode::Paper,
+            self.mode,
             c.close_time_ms,
         ) {
             Ok(req) => req,

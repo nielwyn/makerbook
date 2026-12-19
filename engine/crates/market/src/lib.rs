@@ -1,6 +1,7 @@
 //! Market data for the makerbook engine: the Binance [`MarketData`](makerbook_domain::MarketData)
 //! adapter (WebSocket + REST), a synced local order book, candle aggregation and
-//! [`MarketFeed`], which turns a market-data stream into top-of-book and closed candles.
+//! [`MarketFeed`], which turns a market-data stream into top-of-book and closed candles, and
+//! the Binance spot testnet trading client [`BinanceTestnet`] with its user-data stream.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -12,6 +13,10 @@ pub mod error;
 pub mod feed;
 
 pub use backoff::Backoff;
+pub use binance::parse::parse_execution_report;
+pub use binance::sign::sign_query;
+pub use binance::trade::{BinanceTestnet, BinanceTestnetConfig, TestnetCredentials};
+pub use binance::user_stream::{UserDataSource, UserStream, UserStreamEvent};
 pub use binance::{BinanceConfig, BinanceMarketData};
 pub use book::{ApplyOutcome, BookError, BookSync, OrderBook, SyncAction};
 pub use candles::CandleAggregator;

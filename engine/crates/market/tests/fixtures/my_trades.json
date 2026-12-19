@@ -1,0 +1,32 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "id": 501,
+    "orderId": 28,
+    "orderListId": -1,
+    "price": "42000.00000000",
+    "qty": "0.00100000",
+    "quoteQty": "42.00000000",
+    "commission": "0.00000100",
+    "commissionAsset": "BTC",
+    "time": 1704067200123,
+    "isBuyer": true,
+    "isMaker": false,
+    "isBestMatch": true
+  },
+  {
+    "symbol": "BTCUSDT",
+    "id": 502,
+    "orderId": 31,
+    "orderListId": -1,
+    "price": "45000.00000000",
+    "qty": "0.00050000",
+    "quoteQty": "22.50000000",
+    "commission": "0.02250000",
+    "commissionAsset": "USDT",
+    "time": 1704067201500,
+    "isBuyer": false,
+    "isMaker": true,
+    "isBestMatch": true
+  }
+]

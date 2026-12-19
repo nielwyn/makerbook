@@ -45,6 +45,8 @@ tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 csv = "1"
 sha2 = "0.11"
+hmac = "0.13"
+hex = "0.4"
 tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
