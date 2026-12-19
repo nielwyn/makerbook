@@ -1,0 +1,67 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestDecUnmarshal(t *testing.T) {
+	tests := []struct {
+		in string
+		ok bool
+	}{
+		{`"10"`, true}, {`"0.001"`, true}, {`"-1.5"`, true},
+		{`10`, false}, {`"1e3"`, false}, {`"abc"`, false}, {`""`, false}, {`" 1"`, false}, {`null`, false},
+	}
+	for _, tt := range tests {
+		var d Dec
+		if err := json.Unmarshal([]byte(tt.in), &d); (err == nil) != tt.ok {
+			t.Errorf("%s: %v", tt.in, err)
+		}
+	}
+}
+
+func TestValidateParams(t *testing.T) {
+	tests := []struct {
+		kind, raw string
+		ok        bool
+	}{
+		{"dca", `{"quote_amount":"25","every_n_candles":24,"max_buys":null,"limit_offset_bps":"5"}`, true},
+		{"dca", `{"quote_amount":"25","every_n_candles":24,"limit_offset_bps":"0"}`, true},
+		{"dca", `{"quote_amount":"25","every_n_candles":24,"max_buys":3,"limit_offset_bps":"9999.9"}`, true},
+		{"dca", `{"quote_amount":"0","every_n_candles":24,"limit_offset_bps":"5"}`, false},
+		{"dca", `{"quote_amount":"25","limit_offset_bps":"5"}`, false},
+		{"dca", `{"quote_amount":"25","every_n_candles":1.5,"limit_offset_bps":"5"}`, false},
+		{"dca", `{"quote_amount":"25","every_n_candles":1,"limit_offset_bps":"-1"}`, false},
+		{"dca", `[]`, false},
+		{"ema_cross_rsi", `{"fast_period":9,"slow_period":21,"rsi_period":14,"rsi_buy_max":"70","rsi_sell_min":"80","quote_amount":"100"}`, true},
+		{"ema_cross_rsi", `{"fast_period":0,"slow_period":21,"rsi_period":14,"rsi_buy_max":"70","rsi_sell_min":"80","quote_amount":"100"}`, false},
+		{"ema_cross_rsi", `{"fast_period":9,"slow_period":21,"rsi_period":1,"rsi_buy_max":"70","rsi_sell_min":"80","quote_amount":"100"}`, false},
+		{"ema_cross_rsi", `{"fast_period":9,"slow_period":21,"rsi_period":14,"rsi_buy_max":"70","rsi_sell_min":"101","quote_amount":"100"}`, false},
+		{"ema_cross_rsi", `{"fast_period":9,"slow_period":21,"rsi_period":14,"rsi_buy_max":"0","rsi_sell_min":"80","quote_amount":"100"}`, false},
+		{"ml", `{"model":"x"}`, true},
+		{"ml", `"x"`, false},
+		{"dca", `null`, false},
+	}
+	for _, tt := range tests {
+		if _, err := validateParams(tt.kind, json.RawMessage(tt.raw)); (err == nil) != tt.ok {
+			t.Errorf("%s %s: %v", tt.kind, tt.raw, err)
+		}
+	}
+}
+
+func TestValidateRiskLimits(t *testing.T) {
+	good := `{"max_order_quote":"100","max_position_quote":"100","max_daily_loss_quote":"50","max_drawdown_pct":"100","max_open_orders":1}`
+	rl, raw, err := validateRiskLimits(json.RawMessage(good))
+	if err != nil || rl.MaxOpenOrders != 1 || string(raw) != good {
+		t.Fatalf("%+v %s %v", rl, raw, err)
+	}
+	for _, bad := range []string{
+		`{}`, `{"max_order_quote":"100","max_position_quote":"100","max_daily_loss_quote":"0","max_drawdown_pct":"20","max_open_orders":1}`,
+		`{"max_order_quote":"100","max_position_quote":"100","max_daily_loss_quote":"5","max_drawdown_pct":"20","max_open_orders":-1}`,
+	} {
+		if _, _, err := validateRiskLimits(json.RawMessage(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}

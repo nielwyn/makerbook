@@ -167,3 +167,25 @@ func (s *Store) SetStrategyState(ctx context.Context, id uuid.UUID, state string
 	}
 	return strategyFromDB(r), nil
 }
+
+// Market is one (symbol, interval) pair.
+type Market struct {
+	Symbol   string
+	Interval string
+}
+
+// ListActiveMarkets returns the distinct (symbol, interval) pairs of strategies that are starting,
+// running or stopping, across all users (market-stream refcounts).
+func (s *Store) ListActiveMarkets(ctx context.Context) ([]Market, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	rows, err := s.q.ListActiveMarkets(ctx)
+	if err != nil {
+		return nil, mapErr("list active markets", err)
+	}
+	out := make([]Market, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, Market{Symbol: r.Symbol, Interval: r.Interval})
+	}
+	return out, nil
+}

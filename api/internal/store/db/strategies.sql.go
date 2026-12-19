@@ -137,6 +137,37 @@ func (q *Queries) GetStrategyByID(ctx context.Context, id uuid.UUID) (Strategy, 
 	return i, err
 }
 
+const listActiveMarkets = `-- name: ListActiveMarkets :many
+SELECT DISTINCT symbol, interval FROM strategies
+WHERE state IN ('starting', 'running', 'stopping')
+ORDER BY symbol, interval
+`
+
+type ListActiveMarketsRow struct {
+	Symbol   string
+	Interval string
+}
+
+func (q *Queries) ListActiveMarkets(ctx context.Context) ([]ListActiveMarketsRow, error) {
+	rows, err := q.db.Query(ctx, listActiveMarkets)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveMarketsRow
+	for rows.Next() {
+		var i ListActiveMarketsRow
+		if err := rows.Scan(&i.Symbol, &i.Interval); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStrategies = `-- name: ListStrategies :many
 SELECT id, user_id, name, kind, symbol, interval, mode, params, risk_limits, initial_quote_balance, state, state_message, created_at, updated_at FROM strategies WHERE user_id = $1 ORDER BY created_at, id
 `
