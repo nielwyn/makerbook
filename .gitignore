@@ -1,0 +1,26 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# rust
+engine/target/
+
+# go
+api/bin/
+
+# web
+web/node_modules/
+web/.svelte-kit/
+web/build/
+
+# market data dumps and local state
+data/
+*.log
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store
