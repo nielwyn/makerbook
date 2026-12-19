@@ -69,6 +69,7 @@
 - Engine-sourced inserts idempotent per C4 rule 5.
 
 ## §7 Web
+- TypeScript only, never JavaScript: .ts modules, .svelte.ts rune modules, `<script lang="ts">` in every .svelte, .ts config files wherever the tool loads them (vite.config.ts, eslint.config.ts). A .js file only where the tool cannot load TS (e.g. svelte.config.js if SvelteKit rejects .ts) — justify it in the report.
 - SvelteKit 2, Svelte 5 runes ($state/$derived/$effect/$props), TS strict, no Svelte 4 stores in new code.
 - All server calls via web/src/lib/api.ts; types mirror C7 (decimals string, times number ms).
 - Tailwind, lightweight-charts, vitest, ESLint+Prettier (`npm run lint`), svelte-check (`npm run check`). Other packages only if step 09 names them. Kill switch on every page.

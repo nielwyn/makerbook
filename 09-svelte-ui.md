@@ -29,7 +29,7 @@ Package makerbook-web in web/: SPA for login, dashboard (engine status, position
 ## Files
 - web/package.json — new — name makerbook-web, "type":"module", engines node ≥22, scripts: dev, build, preview, check (svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings), lint (prettier --check . && eslint .), format, test (vitest run)
 - web/package-lock.json — new
-- web/{svelte.config.js, vite.config.ts, tsconfig.json, eslint.config.js, .prettierrc, .prettierignore, .gitignore} — new
+- web/{svelte.config.(ts|js — .js only if SvelteKit cannot load .ts; verify), vite.config.ts, tsconfig.json, eslint.config.ts, .prettierrc, .prettierignore, .gitignore} — new (TypeScript only, 01 §7)
 - web/src/{app.html, app.css, app.d.ts} — new (app.css: `@import "tailwindcss";`)
 - web/src/lib/{api.ts, ws.ts, format.ts, types.ts, validate.ts} — new
 - web/src/lib/state/{engine.svelte.ts, events.svelte.ts} — new
@@ -86,6 +86,8 @@ cd web && npm run lint
 cd web && npm run check          # 0 errors, 0 warnings
 cd web && npm test
 cd web && npm run build          # outputs web/build/index.html
+find web -name '*.js' -o -name '*.mjs' -o -name '*.cjs' | grep -vE 'node_modules|\.svelte-kit|/build/'   # empty, or only svelte.config.js with a stated reason
+grep -rLE '<script[^>]*lang="ts"' web/src --include=*.svelte | xargs -r grep -l '<script'                                  # empty (every .svelte script is lang="ts")
 grep -rnE 'parseFloat|Number\(' web/src --include=*.ts --include=*.svelte | grep -v 'CandleChart\|EquityChart' | grep -v '\.test\.ts'   # empty (money never converted outside charts)
 grep -rn 'window.confirm\|confirm(' web/src --include=*.svelte                                                                         # empty
 grep -rln 'KillSwitch' web/src/routes/+layout.svelte                                                                                    # found
