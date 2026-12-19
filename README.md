@@ -8,8 +8,8 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 00 | 00-overview.md | context, layout, naming | — | [x] |
 | 01 | 01-conventions.md | coding rules | 00 | [x] |
 | 02 | 02-contracts.md | proto, domain crate, schema (contracts/) | 00, 01 | [x] |
-| 03 | 03-rust-market-data.md | Binance WS/REST, book, candles | 02 | [ ] |
-| 04 | 04-rust-indicators-strategy.md | EMA/RSI/ATR/VWAP, Strategy, DCA, EMA×RSI | 02 | [ ] |
+| 03 | 03-rust-market-data.md | Binance WS/REST, book, candles | 02 | [x] |
+| 04 | 04-rust-indicators-strategy.md | EMA/RSI/ATR/VWAP, Strategy, DCA, EMA×RSI | 02 | [x] |
 | 05 | 05-rust-backtester.md | dump import, replay, fees/slippage, metrics | 03, 04, 06 | [ ] |
 | 06 | 06-rust-risk-paper-exec.md | order state machine, paper exec, risk, kill switch | 03, 04 | [ ] |
 | 07 | 07-rust-grpc-server.md | tonic server wiring | 03–06 | [ ] |

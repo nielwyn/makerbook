@@ -1,0 +1,21 @@
+[package]
+name = "makerbook-indicators"
+version = "0.1.0"
+description = "Incremental Decimal technical indicators (EMA, RSI, ATR, VWAP) for makerbook"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+makerbook-domain = { path = "../domain" }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "indicators"
+harness = false

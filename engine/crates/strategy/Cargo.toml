@@ -1,0 +1,18 @@
+[package]
+name = "makerbook-strategy"
+version = "0.1.0"
+description = "Strategy trait and built-in strategies (DCA, EMA cross + RSI) for makerbook"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+makerbook-domain = { path = "../domain" }
+makerbook-indicators = { path = "../indicators" }
+rust_decimal = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }
+proptest = { workspace = true }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/market"]
+members = ["crates/domain", "crates/market", "crates/indicators", "crates/strategy"]
 
 [workspace.package]
 edition = "2021"
@@ -24,3 +24,5 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+proptest = "1"
+criterion = "0.8"
