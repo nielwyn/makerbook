@@ -1,0 +1,19 @@
+[package]
+name = "makerbook-risk"
+version = "0.1.0"
+description = "Kill switch and pre-trade risk checks for makerbook"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "makerbook_risk"
+
+[dependencies]
+makerbook-domain = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }

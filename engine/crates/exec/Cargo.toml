@@ -1,0 +1,23 @@
+[package]
+name = "makerbook-exec"
+version = "0.1.0"
+description = "Order state machine, executor trait and paper executor for makerbook"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "makerbook_exec"
+
+[dependencies]
+makerbook-domain = { workspace = true }
+makerbook-risk = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time", "test-util", "rt-multi-thread"] }
+rust_decimal_macros = { workspace = true }
