@@ -18,7 +18,7 @@ After an engine restart, live orders reconciled from the exchange are owned by t
   - Each change is still emitted once (C4).
 - F1, API: on start of a live strategy, send the client_order_ids of that strategy's DB orders with an open status (store.IsOpenStatus), via a new store query.
 - F3, API:
-  - The cursor is base64url (no padding) of `"<time_ms>:<pk>"`. Malformed → 400 invalid_argument.
+  - The cursor is base64url (no padding) of `"<time_ms>:<pk>"`. Malformed → 400 bad_request.
   - SQL uses a row comparison `(time_col, pk) < ($ms, $pk)` with ORDER BY time_col DESC, pk DESC.
   - Primary keys: orders.client_order_id, fills.id (bigint row id; add it to the sqlc row if it isn't selected), backtest_runs.id.
   - Replace `before_ms`/`next_before_ms` everywhere: store filters, httpapi, web/src/lib/types.ts and api.ts, and the orders, strategies/[id] and backtests pages ("load more" uses next_cursor).

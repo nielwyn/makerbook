@@ -3,7 +3,7 @@ General
 - Base /api. JSON. snake_case fields; decimals = strings; times = `*_ms` ints; enums = C1 strings.
 - Auth: `Authorization: Bearer <JWT>` HS256 (MAKERBOOK_JWT_SECRET), claims sub=user id, exp=12h. All routes except POST /api/auth/login, GET /api/health.
 - Error: HTTP status + `{"error":{"code","message"}}`. codes: bad_request 400, unauthorized 401, forbidden 403, not_found 404, conflict 409, engine_unavailable 503, internal 500.
-- Paginated lists: `?limit` (default 100, max 500) `&cursor` (opaque string from the previous page), newest first, ordered by (list's time field DESC, primary key DESC) → `{"items":[...],"next_cursor":string|null}`. next_cursor is non-null only when the page is full. The cursor encodes (time_ms, primary key) of the last item; the next page holds rows strictly after it in that order, so rows sharing a millisecond are never skipped or repeated. Invalid cursor → 400 invalid_argument. Clients must treat it as opaque. Unpaginated → `{"items":[...]}`.
+- Paginated lists: `?limit` (default 100, max 500) `&cursor` (opaque string from the previous page), newest first, ordered by (list's time field DESC, primary key DESC) → `{"items":[...],"next_cursor":string|null}`. next_cursor is non-null only when the page is full. The cursor encodes (time_ms, primary key) of the last item; the next page holds rows strictly after it in that order, so rows sharing a millisecond are never skipped or repeated. Invalid cursor → 400 bad_request. Clients must treat it as opaque. Unpaginated → `{"items":[...]}`.
 
 DTOs: Order, Fill, Position, Candle, TopOfBook, Trade, Signal, RiskLimits, BacktestMetrics, EquityPoint = serde JSON of C2 types exactly. Plus:
 ```
