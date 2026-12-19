@@ -76,7 +76,22 @@ cd engine && cargo check -p makerbook-strategy --features ml
 test "$(cd engine && cargo tree -p makerbook-strategy -e normal | grep -c ' ort v')" = 0     # ort absent without the feature
 cd api && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
 python3 -m json.tool deploy/grafana/dashboards/makerbook.json >/dev/null
-for m in $(python3 -c "import json,re;d=json.load(open('deploy/grafana/dashboards/makerbook.json'));s=set();f=lambda o:[f(v) for v in (o.values() if isinstance(o,dict) else o if isinstance(o,list) else [])] or (isinstance(o,dict) and 'expr' in o and s.update(re.sub(r'_(bucket|sum|count)$','',m) for m in re.findall(r'makerbook_[a-z_]+',o['expr'])));f(d);print(' '.join(sorted(s)))"); do grep -rq "$m" engine/bin/engine/src api/internal/metrics || echo "MISSING $m"; done   # prints nothing
+python3 - <<'PY'   # prints nothing when every dashboard metric exists in code
+import json, re, pathlib
+found = set()
+def walk(o):
+    if isinstance(o, dict):
+        if isinstance(o.get("expr"), str):
+            found.update(re.sub(r"_(bucket|sum|count)$", "", m) for m in re.findall(r"makerbook_[a-z_]+", o["expr"]))
+        for v in o.values(): walk(v)
+    elif isinstance(o, list):
+        for v in o: walk(v)
+walk(json.load(open("deploy/grafana/dashboards/makerbook.json")))
+src = "".join(p.read_text() for d in ("engine/bin/engine/src", "api/internal/metrics") for p in pathlib.Path(d).rglob("*") if p.is_file())
+for m in sorted(found):
+    if m not in src: print("MISSING", m)
+if not found: print("MISSING no metrics found in dashboard")
+PY
 python3 -m py_compile ml/train.py
 ```
 Smoke (run + report): engine with MAKERBOOK_METRICS_LISTEN=127.0.0.1:9100 → `curl -s 127.0.0.1:9100/metrics | grep makerbook_halted`.
