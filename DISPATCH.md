@@ -40,3 +40,6 @@ Open follow-ups (need a decision before the 48 h soak; not yet assigned to a ste
 - F2 (10a): Exchange trait has no bulk cancel; halt uses concurrent per-order DELETE. Optional contract add: cancel_open_orders(symbol).
 - F3 (08a): before_ms cursor is strict; rows sharing the boundary ms can be skipped across pages. Fix = compound cursor (C7 change).
 - F4 (10a): user-stream task + live executors not shut down on engine drop; --help lacks testnet env vars.
+- F5 (09): npm audit flags SvelteKit 2 / cookie (1 high, 2 low); fixes need Kit 3. Static SPA, mostly server-side advisories. Revisit when moving to Kit 3.
+- F6 (09): dashboard chart starts empty — GET /api/candles only returns DB-stored candles; nothing backfills history. Needs an API/engine backfill (e.g. API persists `candle` events, or fetches klines on first subscribe).
+- F7 (09): no real-browser click-through yet (modal focus trap, banner, chart render); smoke was API-level via Node through the Vite proxy.
