@@ -51,3 +51,6 @@ tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 prost = "0.14"
+prometheus = { version = "0.14", default-features = false }
+# ONNX Runtime; only pulled in by makerbook-strategy's optional `ml` feature. rustls, no OpenSSL.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-27"] }

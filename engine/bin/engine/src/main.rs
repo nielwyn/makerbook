@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use makerbook_engine::{serve, Engine, EngineConfig, SystemClock};
+use makerbook_engine::{
+    default_factory, metrics::serve_metrics_on, serve, Engine, EngineConfig, EngineMetrics,
+    SystemClock,
+};
 use makerbook_market::{BinanceConfig, BinanceMarketData};
 use tracing_subscriber::EnvFilter;
 
@@ -30,6 +33,7 @@ ENVIRONMENT:
     MAKERBOOK_EVENT_BUFFER       events kept for resume (10000)
     MAKERBOOK_LOG                log filter (info)
     MAKERBOOK_LOG_FORMAT         json | text (json)
+    MAKERBOOK_METRICS_LISTEN     Prometheus GET /metrics address (unset = off)
 ";
 
 enum Cli {
@@ -61,6 +65,17 @@ fn init_tracing() -> anyhow::Result<()> {
         other => anyhow::bail!("MAKERBOOK_LOG_FORMAT: expected json|text, got {other:?}"),
     }
     Ok(())
+}
+
+/// MAKERBOOK_METRICS_LISTEN: unset or empty = no metrics listener.
+fn metrics_listen(value: Option<String>) -> anyhow::Result<Option<std::net::SocketAddr>> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => s
+            .parse()
+            .map(Some)
+            .with_context(|| format!("MAKERBOOK_METRICS_LISTEN: invalid address {s:?}")),
+    }
 }
 
 async fn shutdown_signal() {
@@ -97,20 +112,54 @@ async fn main() -> anyhow::Result<()> {
     };
     init_tracing()?;
     let config = EngineConfig::from_env(live)?;
-    let md = BinanceMarketData::new(BinanceConfig::from_env()?)?;
+    let metrics_addr = metrics_listen(std::env::var("MAKERBOOK_METRICS_LISTEN").ok())?;
+    let metrics = EngineMetrics::new();
+    let md = BinanceMarketData::new(BinanceConfig::from_env()?)?
+        .with_ws_observer(Arc::new(metrics.clone()));
     if live && !config.live_enabled {
         tracing::warn!("--live given but MAKERBOOK_LIVE_ENABLED is not true; live mode stays off");
     }
     let listen = config.listen;
-    let engine = Engine::new(config, Arc::new(md), Arc::new(SystemClock));
+    let engine = Engine::new_with_metrics(
+        config,
+        Arc::new(md),
+        Arc::new(SystemClock),
+        default_factory(),
+        metrics.clone(),
+    );
+    // Fires once shutdown starts so the metrics listener stops with the gRPC server.
+    let (metrics_stop, metrics_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let metrics_task = match metrics_addr {
+        Some(addr) => {
+            let registry = metrics.registry().clone();
+            // Bind now so a bad or busy address fails startup.
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("bind metrics {addr}"))?;
+            Some(tokio::spawn(async move {
+                let stop = async move {
+                    let _ = metrics_stop_rx.await;
+                };
+                if let Err(e) = serve_metrics_on(listener, registry, stop).await {
+                    tracing::error!(error = %e, %addr, "metrics listener failed");
+                }
+            }))
+        }
+        None => None,
+    };
     let shutdown_engine = Arc::clone(&engine);
     let shutdown = async move {
         shutdown_signal().await;
+        let _ = metrics_stop.send(());
         tracing::info!("shutdown signal received");
         let (canceled, stopped) = shutdown_engine.halt("engine shutdown").await;
         tracing::info!(canceled, stopped, "engine halted for shutdown");
     };
-    serve(engine, listen, shutdown).await
+    let result = serve(engine, listen, shutdown).await;
+    if let Some(t) = metrics_task {
+        t.abort();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -138,5 +187,19 @@ mod tests {
         assert!(matches!(parse_args(args(&["-h"])).unwrap(), Cli::Help));
         assert!(parse_args(args(&["--mainnet"])).is_err());
         assert!(HELP.contains("--live"));
+        assert!(HELP.contains("MAKERBOOK_METRICS_LISTEN"));
+    }
+
+    #[test]
+    fn metrics_listen_is_optional() {
+        assert_eq!(metrics_listen(None).unwrap(), None);
+        assert_eq!(metrics_listen(Some(" ".into())).unwrap(), None);
+        assert_eq!(
+            metrics_listen(Some("127.0.0.1:9100".into()))
+                .unwrap()
+                .map(|a| a.port()),
+            Some(9100)
+        );
+        assert!(metrics_listen(Some("nope".into())).is_err());
     }
 }

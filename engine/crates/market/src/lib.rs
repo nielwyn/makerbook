@@ -17,7 +17,7 @@ pub use binance::parse::parse_execution_report;
 pub use binance::sign::sign_query;
 pub use binance::trade::{BinanceTestnet, BinanceTestnetConfig, TestnetCredentials};
 pub use binance::user_stream::{UserDataSource, UserStream, UserStreamEvent};
-pub use binance::{BinanceConfig, BinanceMarketData};
+pub use binance::{BinanceConfig, BinanceMarketData, NoopWsObserver, WsObserver};
 pub use book::{ApplyOutcome, BookError, BookSync, OrderBook, SyncAction};
 pub use candles::CandleAggregator;
 pub use error::MarketError;

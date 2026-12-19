@@ -3,16 +3,21 @@ package jobs
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/shopspring/decimal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
 	"github.com/nielwyn/makerbook/api/internal/grpcclient"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/testengine"
 	"github.com/nielwyn/makerbook/api/internal/ws"
@@ -80,9 +85,12 @@ func (e *env) waitStatus(t *testing.T, id uuid.UUID, want string) store.Backtest
 
 func TestRunnerDone(t *testing.T) {
 	e := setup(t)
+	reg := prometheus.NewRegistry()
+	e.r.SetMetrics(metrics.New(reg))
 	run := e.create(t)
 	e.start(t)
 	got := e.waitStatus(t, run.ID, "done")
+	scrapeUntil(t, reg, `makerbook_api_backtests_total{status="running"} 1`, `makerbook_api_backtests_total{status="done"} 1`)
 	if got.Metrics == nil || got.ProcessedCandles != 2 || got.TotalCandles != 2 || got.FinishedMs == nil {
 		t.Fatalf("run %+v", got)
 	}
@@ -170,5 +178,29 @@ func TestRunnerCancelRunning(t *testing.T) {
 	got, err := e.s.GetBacktest(ctx, e.user, run.ID)
 	if err != nil || got.Status != "canceled" || got.ProcessedCandles != 1 {
 		t.Fatalf("run %+v %v", got, err)
+	}
+}
+
+// scrapeUntil polls reg's /metrics text until it contains every want (5 s deadline).
+func scrapeUntil(t *testing.T, reg *prometheus.Registry, want ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rec := httptest.NewRecorder()
+		metrics.Handler(reg).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		out, missing := rec.Body.String(), ""
+		for _, w := range want {
+			if !strings.Contains(out, w) {
+				missing = w
+				break
+			}
+		}
+		if missing == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("metrics missing %q in\n%s", missing, out)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

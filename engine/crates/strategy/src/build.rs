@@ -21,6 +21,12 @@ pub fn build_strategy(
             let p: EmaCrossRsiParams = serde_json::from_str(params_json).map_err(invalid)?;
             Ok(Box::new(EmaCrossRsi::new(id, symbol, interval, p)?))
         }
+        #[cfg(feature = "ml")]
+        StrategyKind::Ml => {
+            let p: crate::MlParams = serde_json::from_str(params_json).map_err(invalid)?;
+            Ok(Box::new(crate::MlStrategy::new(id, symbol, interval, p)?))
+        }
+        #[cfg(not(feature = "ml"))]
         StrategyKind::Ml => Err(StrategyError::Unsupported("ml")),
     }
 }
@@ -90,9 +96,26 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "ml"))]
     #[test]
     fn ml_unsupported() {
         let err = build_strategy(sid(), StrategyKind::Ml, btc(), Interval::H1, "{}").err();
         assert_eq!(err, Some(StrategyError::Unsupported("ml")));
+    }
+
+    #[cfg(feature = "ml")]
+    #[test]
+    fn ml_params_are_parsed_and_validated() {
+        for json in [
+            "{}",
+            r#"{"model_path":"m.onnx","window":5,"buy_threshold":"0.6","sell_threshold":"0.4","quote_amount":"100"}"#,
+            r#"{"model_path":"/nonexistent/m.onnx","window":20,"buy_threshold":"0.6","sell_threshold":"0.4","quote_amount":"100"}"#,
+        ] {
+            let err = build_strategy(sid(), StrategyKind::Ml, btc(), Interval::H1, json).err();
+            assert!(
+                matches!(err, Some(StrategyError::InvalidParams(_))),
+                "{json}: {err:?}"
+            );
+        }
     }
 }

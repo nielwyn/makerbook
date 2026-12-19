@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use makerbook_domain::Exchange;
@@ -20,7 +20,7 @@ use makerbook_domain::{
 };
 use makerbook_exec::{Clock, ExecError, ExecEvent, Executor, LiveExecutor, PaperExecutor};
 use makerbook_market::{Backoff, MarketFeed, MarketFeedHandle, UserDataSource, UserStreamEvent};
-use makerbook_risk::{KillSwitch, RiskInput, RiskManager};
+use makerbook_risk::{KillSwitch, RejectCode, RiskInput, RiskManager};
 use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -30,6 +30,7 @@ use crate::config::EngineConfig;
 use crate::convert::{self, exchange_status};
 use crate::credentials::{default_factory, Credentials, ExchangeFactory, SwitchableExchange};
 use crate::events::EventBus;
+use crate::metrics::EngineMetrics;
 use crate::pb;
 
 /// Halt must finish within 1 s (C4 rule 6); we wait this long for cancels and stops.
@@ -43,16 +44,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Publishes events stamped with the engine clock.
+/// Publishes events stamped with the engine clock and counts them in the metrics.
 #[derive(Clone)]
 struct Emitter {
     bus: Arc<EventBus>,
     clock: Arc<dyn Clock>,
+    metrics: EngineMetrics,
 }
 
 impl Emitter {
     fn emit(&self, payload: EventPayload) -> u64 {
-        self.bus.publish(self.clock.now_ms(), payload)
+        match &payload {
+            EventPayload::OrderUpdate(o) => self.metrics.on_order(o),
+            EventPayload::Fill(f) => self.metrics.on_fill(f),
+            EventPayload::Halted { .. } => self.metrics.halted.set(1),
+            EventPayload::Resumed { .. } => self.metrics.halted.set(0),
+            _ => {}
+        }
+        let seq = self.bus.publish(self.clock.now_ms(), payload);
+        self.metrics
+            .event_seq
+            .set(i64::try_from(seq).unwrap_or(i64::MAX));
+        seq
     }
 
     fn status(&self, strategy_id: StrategyId, state: StrategyState, message: Option<String>) {
@@ -121,6 +134,7 @@ pub struct Engine {
     strategies: Mutex<BTreeMap<StrategyId, StrategyEntry>>,
     halt_lock: tokio::sync::Mutex<()>,
     pub(crate) credentials: Credentials,
+    metrics: EngineMetrics,
 }
 
 impl Engine {
@@ -138,6 +152,18 @@ impl Engine {
         md: Arc<dyn MarketData>,
         clock: Arc<dyn Clock>,
         factory: ExchangeFactory,
+    ) -> Arc<Self> {
+        Self::new_with_metrics(config, md, clock, factory, EngineMetrics::new())
+    }
+
+    /// Like [`Engine::new_with`], recording into `metrics` (main shares them with the market
+    /// data WebSocket observer and the `/metrics` listener).
+    pub fn new_with_metrics(
+        config: EngineConfig,
+        md: Arc<dyn MarketData>,
+        clock: Arc<dyn Clock>,
+        factory: ExchangeFactory,
+        metrics: EngineMetrics,
     ) -> Arc<Self> {
         let bus = Arc::new(EventBus::new(config.event_buffer));
         let started_ms = clock.now_ms();
@@ -158,7 +184,13 @@ impl Engine {
             strategies: Mutex::new(BTreeMap::new()),
             halt_lock: tokio::sync::Mutex::new(()),
             credentials: Credentials::new(),
+            metrics,
         })
+    }
+
+    /// The engine's metrics.
+    pub fn metrics(&self) -> &EngineMetrics {
+        &self.metrics
     }
 
     /// The gRPC service for this engine.
@@ -174,6 +206,7 @@ impl Engine {
         Emitter {
             bus: Arc::clone(&self.bus),
             clock: Arc::clone(&self.clock),
+            metrics: self.metrics.clone(),
         }
     }
 
@@ -529,6 +562,7 @@ impl Engine {
         let (control_tx, control_rx) = mpsc::channel(4);
         let em = self.emitter();
         lock(shared).state = StrategyState::Running;
+        self.metrics.strategies_running.inc();
         em.status(id, StrategyState::Running, None);
         let task = StrategyTask {
             id,
@@ -774,6 +808,23 @@ async fn user_stream_task(
     }
 }
 
+/// Metrics label of a risk reject code (= its serde snake_case name).
+fn reject_code(c: RejectCode) -> &'static str {
+    match c {
+        RejectCode::Halted => "halted",
+        RejectCode::Tripped => "tripped",
+        RejectCode::MaxOpenOrders => "max_open_orders",
+        RejectCode::InsufficientPosition => "insufficient_position",
+        RejectCode::InvalidSignal => "invalid_signal",
+        RejectCode::NoMarketData => "no_market_data",
+        RejectCode::BelowMinimum => "below_minimum",
+        RejectCode::MaxOrder => "max_order",
+        RejectCode::MaxPosition => "max_position",
+        RejectCode::InsufficientBalance => "insufficient_balance",
+        RejectCode::RuleViolation => "rule_violation",
+    }
+}
+
 /// Sends a stop command and waits for the reply (canceled order count).
 async fn send_stop(control: &mpsc::Sender<StopCmd>, cancel_open: bool) -> Option<u32> {
     let (reply, rx) = oneshot::channel();
@@ -870,6 +921,7 @@ impl StrategyTask {
         if !c.closed || c.symbol != self.symbol || c.interval != self.strategy.interval() {
             return true;
         }
+        let received = Instant::now();
         // Apply any executor events that happened before this candle.
         self.drain(exec_rx);
         let equity = self.quote_balance + self.position.qty * c.close;
@@ -886,13 +938,20 @@ impl StrategyTask {
         };
         let signals = self.strategy.on_candle(c, &ctx);
         for s in signals {
-            self.on_signal(s, c, tob.as_ref()).await;
+            self.on_signal(s, c, tob.as_ref(), received).await;
         }
         self.sync_shared();
         true
     }
 
-    async fn on_signal(&mut self, s: Signal, c: &Candle, tob: Option<&TopOfBook>) {
+    /// `received` = when the closed candle arrived (tick→order latency starts there).
+    async fn on_signal(
+        &mut self,
+        s: Signal,
+        c: &Candle,
+        tob: Option<&TopOfBook>,
+        received: Instant,
+    ) {
         self.em.emit(EventPayload::Signal(s.clone()));
         let mut quote_available = self.quote_balance - self.reserved();
         if let Some(account) = &self.account {
@@ -906,7 +965,11 @@ impl StrategyTask {
                     quote_available = quote_available.min(free);
                 }
                 Err(e) => {
-                    self.reject(s, format!("account balances unavailable: {e}"));
+                    self.reject(
+                        s,
+                        "account_unavailable",
+                        format!("account balances unavailable: {e}"),
+                    );
                     return;
                 }
             }
@@ -928,29 +991,33 @@ impl StrategyTask {
         ) {
             Ok(req) => req,
             Err(rej) => {
-                self.reject(s, rej.reason);
+                self.reject(s, reject_code(rej.code), rej.reason);
                 return;
             }
         };
         self.owned.insert(req.client_order_id.clone());
-        match self.exec.submit(req).await {
+        let submitted = self.exec.submit(req).await;
+        self.em.metrics.observe_tick_to_order(received.elapsed());
+        match submitted {
             Ok(order) => {
                 if order.status.is_open() {
                     self.open.insert(order.client_order_id.clone(), order);
                 }
             }
             Err(e) => {
-                let reason = match e {
-                    ExecError::Halted => "trading halted".to_string(),
-                    other => format!("executor: {other}"),
+                let (code, reason) = match e {
+                    ExecError::Halted => ("halted", "trading halted".to_string()),
+                    other => ("executor", format!("executor: {other}")),
                 };
-                self.reject(s, reason);
+                self.reject(s, code, reason);
             }
         }
     }
 
-    fn reject(&self, signal: Signal, reason: String) {
-        tracing::info!(strategy_id = %self.id, %reason, "signal rejected");
+    /// `code` is the bounded metrics label (risk reject code, or an engine-side reason).
+    fn reject(&self, signal: Signal, code: &'static str, reason: String) {
+        tracing::info!(strategy_id = %self.id, code, %reason, "signal rejected");
+        self.em.metrics.on_rejection(code);
         self.em.emit(EventPayload::RiskRejected {
             strategy_id: self.id,
             signal,
@@ -1050,6 +1117,7 @@ impl StrategyTask {
             self.em.status(self.id, state, None);
         }
         self.sync_shared();
+        self.em.metrics.strategies_running.dec();
         tracing::info!(strategy_id = %self.id, canceled, "strategy stopped");
         if let Some(c) = cmd {
             let _ = c.reply.send(canceled);
@@ -1059,8 +1127,197 @@ impl StrategyTask {
     async fn fail(&mut self, reason: String, exec_rx: &mut broadcast::Receiver<ExecEvent>) {
         tracing::warn!(strategy_id = %self.id, %reason, "strategy error");
         lock(&self.shared).state = StrategyState::Error;
+        self.em.metrics.strategies_running.dec();
         self.em.status(self.id, StrategyState::Error, Some(reason));
         self.cancel_open(exec_rx).await;
         self.sync_shared();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makerbook_domain::{
+        BookSnapshot, ExchangeError, FeeSchedule, MarketEvent, MarketStream, StreamKind,
+    };
+    use makerbook_exec::ManualClock;
+    use rust_decimal_macros::dec;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    const T0: TsMs = 1_704_067_200_000;
+    const MIN: i64 = 60_000;
+
+    type Tx = mpsc::UnboundedSender<Result<MarketEvent, ExchangeError>>;
+
+    /// Market data the test pushes candles into.
+    #[derive(Default)]
+    struct FakeMd {
+        subs: Mutex<Vec<Tx>>,
+    }
+
+    impl FakeMd {
+        fn candle(&self, i: i64, close: Decimal) {
+            let c = Candle {
+                symbol: Symbol::parse("BTCUSDT").unwrap(),
+                interval: Interval::M1,
+                open_time_ms: T0 + i * MIN,
+                close_time_ms: T0 + i * MIN + MIN - 1,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: dec!(1),
+                quote_volume: close,
+                trades: 1,
+                closed: true,
+            };
+            for tx in lock(&self.subs).iter() {
+                let _ = tx.send(Ok(MarketEvent::Candle(c.clone())));
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MarketData for FakeMd {
+        fn exchange(&self) -> &'static str {
+            "binance"
+        }
+        async fn subscribe(
+            &self,
+            _symbol: &Symbol,
+            _streams: &[StreamKind],
+        ) -> Result<MarketStream, ExchangeError> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            lock(&self.subs).push(tx);
+            Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+        }
+        async fn depth_snapshot(
+            &self,
+            symbol: &Symbol,
+            _limit: u16,
+        ) -> Result<BookSnapshot, ExchangeError> {
+            Ok(BookSnapshot {
+                symbol: symbol.clone(),
+                last_update_id: 0,
+                bids: vec![],
+                asks: vec![],
+            })
+        }
+        async fn klines(
+            &self,
+            _symbol: &Symbol,
+            _interval: Interval,
+            _start_ms: TsMs,
+            _end_ms: TsMs,
+            _limit: u16,
+        ) -> Result<Vec<Candle>, ExchangeError> {
+            Ok(vec![])
+        }
+        async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
+            Ok(SymbolRules::new(
+                symbol.clone(),
+                dec!(0.01),
+                dec!(0.00001),
+                dec!(0.00001),
+                dec!(5),
+            )
+            .unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn candle_to_submit_records_tick_to_order_and_counters() {
+        let config = EngineConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            live_enabled: false,
+            fees: FeeSchedule {
+                maker_bps: dec!(10),
+                taker_bps: dec!(10),
+            },
+            data_dir: "./data".into(),
+            event_buffer: 1000,
+        };
+        let md = Arc::new(FakeMd::default());
+        let metrics = EngineMetrics::new();
+        let engine = Engine::new_with_metrics(
+            config,
+            md.clone(),
+            Arc::new(ManualClock::new(T0)),
+            default_factory(),
+            metrics.clone(),
+        );
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        let req = pb::StartStrategyRequest {
+            strategy_id: "0190a1b2-c3d4-7e5f-8a9b-000000000001".into(),
+            kind: pb::StrategyKind::Dca.into(),
+            symbol: "BTCUSDT".into(),
+            interval: pb::Interval::Interval1m.into(),
+            mode: pb::Mode::Paper.into(),
+            params_json: r#"{"quote_amount":"100","every_n_candles":1,"max_buys":null,"limit_offset_bps":"10"}"#.into(),
+            risk_limits: Some(pb::RiskLimits {
+                max_order_quote: "200".into(),
+                max_position_quote: "100000".into(),
+                max_daily_loss_quote: "500".into(),
+                max_drawdown_pct: "50".into(),
+                max_open_orders: 3,
+            }),
+            initial_quote_balance: "1000".into(),
+            initial_position: None,
+        };
+        assert_eq!(
+            engine.start_strategy(req).await.unwrap(),
+            StrategyState::Running
+        );
+        assert_eq!(metrics.strategies_running.get(), 1);
+        assert_eq!(metrics.tick_to_order.get_sample_count(), 0);
+
+        md.candle(0, dec!(40000));
+        // The first order_update is emitted after submit returned in the strategy task.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let e = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("no order_update within 10 s")
+                .unwrap();
+            match e.payload {
+                EventPayload::OrderUpdate(_) => break,
+                EventPayload::RiskRejected { reason, .. } => panic!("rejected: {reason}"),
+                _ => {}
+            }
+        }
+        assert_eq!(metrics.tick_to_order.get_sample_count(), 1);
+        assert!(metrics.orders.with_label_values(&["paper", "new"]).get() >= 1);
+        assert_eq!(
+            metrics.event_seq.get(),
+            i64::try_from(engine.bus.last_seq()).unwrap()
+        );
+
+        engine.halt("test").await;
+        assert_eq!(metrics.halted.get(), 1);
+        assert_eq!(metrics.strategies_running.get(), 0);
+        engine.resume("test").await;
+        assert_eq!(metrics.halted.get(), 0);
+    }
+
+    #[test]
+    fn reject_codes_match_serde_names() {
+        for c in [
+            RejectCode::Halted,
+            RejectCode::Tripped,
+            RejectCode::MaxOpenOrders,
+            RejectCode::InsufficientPosition,
+            RejectCode::InvalidSignal,
+            RejectCode::NoMarketData,
+            RejectCode::BelowMinimum,
+            RejectCode::MaxOrder,
+            RejectCode::MaxPosition,
+            RejectCode::InsufficientBalance,
+            RejectCode::RuleViolation,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&c).unwrap(),
+                format!("\"{}\"", reject_code(c))
+            );
+        }
     }
 }

@@ -12,6 +12,15 @@ makerbook-indicators = { path = "../indicators" }
 rust_decimal = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# Optional ONNX strategy (feature `ml`, off by default).
+ort = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[features]
+default = []
+# `ml` strategy: ONNX model inference via ONNX Runtime (`ort`).
+ml = ["dep:ort", "dep:serde", "dep:tracing"]
 
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }

@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
+	"github.com/nielwyn/makerbook/api/internal/metrics"
 	"github.com/nielwyn/makerbook/api/internal/store"
 	"github.com/nielwyn/makerbook/api/internal/ws"
 )
@@ -22,6 +23,13 @@ const (
 )
 
 var badEvents atomic.Uint64
+
+// recorder receives event-consumer metrics; nil (the default) records nothing.
+var recorder atomic.Pointer[metrics.Metrics]
+
+// SetMetrics makes the event consumer count persisted events and stream reconnects in m
+// (bad events are exported from BadEvents via metrics.SetBadEvents).
+func SetMetrics(m *metrics.Metrics) { recorder.Store(m) }
 
 // BadEvents returns how many engine events were skipped because they could not be converted.
 func BadEvents() uint64 { return badEvents.Load() }
@@ -77,7 +85,10 @@ func RunEventConsumer(ctx context.Context, e Engine, s *store.Store, hub *ws.Hub
 		}
 	}
 	c.retry.reset()
-	for ctx.Err() == nil {
+	for first := true; ctx.Err() == nil; first = false {
+		if !first {
+			recorder.Load().EventStreamReconnect()
+		}
 		err := c.stream(ctx)
 		if ctx.Err() != nil {
 			return
@@ -134,6 +145,7 @@ func (c *consumer) apply(ctx context.Context, ev *enginepb.EngineEvent) bool {
 		k, data, applied, err := c.s.ApplyEvent(ctx, "", ev)
 		if err == nil {
 			if applied {
+				recorder.Load().EventPersisted(kind)
 				c.hub.Broadcast(k, data)
 			}
 			return true

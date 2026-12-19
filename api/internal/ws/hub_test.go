@@ -114,6 +114,9 @@ func TestEngineStatusOnConnectAndBroadcast(t *testing.T) {
 		t.Fatalf("first frame %q", f.Type)
 	}
 	waitFor(t, "registration", func() bool { return h.count() == 1 })
+	if n := h.Clients(); n != 1 {
+		t.Fatalf("Clients() = %d", n)
+	}
 	h.Broadcast("halted", map[string]any{"reason": "x", "canceled_orders": 1})
 	if f := read(t, c); f.Type != "halted" {
 		t.Fatalf("frame %q", f.Type)
