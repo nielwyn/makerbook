@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use makerbook_domain::{
-    Balance, BookSnapshot, Candle, ClientOrderId, Exchange, ExchangeError, Fill, Interval,
+    Balance, BookSnapshot, Candle, ClientOrderId, Decimal, Exchange, ExchangeError, Fill, Interval,
     MarketData, MarketStream, Order, OrderRequest, OrderType, Side, StreamKind, Symbol,
     SymbolRules, TsMs,
 };
@@ -325,6 +325,12 @@ impl BinanceTestnet {
         lock(&self.order_ids).insert(o.order_id, o.order.client_order_id.clone());
     }
 
+    /// Decimal as Binance accepts it: plain digits, at most 20 decimals. Arithmetic can leave
+    /// rust_decimal at scale 28 (trailing zeros), which Binance rejects with -1100.
+    fn wire_decimal(d: Decimal) -> String {
+        d.normalize().to_string()
+    }
+
     fn order_params(req: &OrderRequest) -> Result<Vec<(&'static str, String)>, ExchangeError> {
         let mut p = vec![
             ("symbol", req.symbol.to_string()),
@@ -349,12 +355,12 @@ impl BinanceTestnet {
         if req.order_type == OrderType::Limit {
             p.push(("timeInForce", req.time_in_force.as_str().to_uppercase()));
         }
-        p.push(("quantity", req.qty.to_string()));
+        p.push(("quantity", Self::wire_decimal(req.qty)));
         if req.order_type != OrderType::Market {
             let price = req
                 .price
                 .ok_or(ExchangeError::Unsupported("limit order without price"))?;
-            p.push(("price", price.to_string()));
+            p.push(("price", Self::wire_decimal(price)));
         }
         p.push(("newClientOrderId", req.client_order_id.as_str().to_string()));
         p.push(("newOrderRespType", "FULL".to_string()));
@@ -772,6 +778,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// Binance's parameter rule for quantity/price: `^([0-9]{1,20})(\.[0-9]{1,20})?$`.
+    fn binance_decimal_ok(s: &str) -> bool {
+        let (int, frac) = match s.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (s, None),
+        };
+        let digits = |x: &str, max: usize| {
+            !x.is_empty() && x.len() <= max && x.bytes().all(|c| c.is_ascii_digit())
+        };
+        digits(int, 20) && frac.is_none_or(|f| digits(f, 20))
+    }
+
+    #[test]
+    fn order_params_decimals_fit_binance_rule() {
+        // A quantity from a division keeps rust_decimal's 28-digit scale even after
+        // rounding to the step grid (the testnet rejected exactly this with -1100).
+        let mut r = req();
+        r.qty = (dec!(10) / dec!(47123.45)).round_dp(5);
+        r.qty *= dec!(1.0000000000000000000000000);
+        r.price = Some(dec!(47123.4500000000000000000000));
+        assert!(r.qty.scale() > 20, "precondition: scale {}", r.qty.scale());
+        let p = BinanceTestnet::order_params(&r).unwrap();
+        let get = |k: &str| {
+            p.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert!(
+            binance_decimal_ok(&get("quantity")),
+            "quantity {}",
+            get("quantity")
+        );
+        assert!(binance_decimal_ok(&get("price")), "price {}", get("price"));
+        assert_eq!(get("quantity"), "0.00021");
+        assert_eq!(get("price"), "47123.45");
+    }
+
     const ORDER_FULL: &str = include_str!("../../tests/fixtures/order_full.json");
     const NOT_FOUND: &str = r#"{"code":-2013,"msg":"Order does not exist."}"#;
 
@@ -792,7 +836,7 @@ pub(crate) mod tests {
         let reqs = s.requests.lock().unwrap().clone();
         assert_eq!(reqs.len(), 1);
         let r = &reqs[0];
-        assert!(r.starts_with("POST /api/v3/order?symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=0.002&price=42000.00&newClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001&newOrderRespType=FULL&recvWindow=5000&timestamp="), "{r}");
+        assert!(r.starts_with("POST /api/v3/order?symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=0.002&price=42000&newClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001&newOrderRespType=FULL&recvWindow=5000&timestamp="), "{r}");
         // Signature = HMAC over everything before "&signature=".
         let (q, sig) = r
             .split_once('?')
