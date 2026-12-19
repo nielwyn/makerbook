@@ -6,6 +6,7 @@ Crate makerbook-backtest: import Binance 1m kline dumps, replay them through the
 ## Depends on
 - Steps 02, 03, 04, 06 merged: `cd engine && cargo test --workspace`
 - contracts/C1-vocab.md, C2-domain.md (Candle, Fill, Position, Signal, SymbolRules, FeeSchedule, BacktestMetrics, EquityPoint, ClientOrderId::deterministic), C3-traits.md (Strategy), C8-env.md (MAKERBOOK_DATA_DIR)
+- Notes from step 06: OrderState rejects only from PendingNew (New → Rejected is illegal); market OrderRequests carry time_in_force Gtc as placeholder; risk sizes QuoteAmount sells from price.
 - Crate APIs used: makerbook_market::CandleAggregator; makerbook_strategy::{build_strategy, Strategy, StrategyContext}; makerbook_risk::{RiskManager, RiskInput, KillSwitch, RiskRejection}; makerbook_exec::OrderState.
 
 ## Context
@@ -27,7 +28,7 @@ Replay loop (per 1m candle c, in order):
 
 SimFills (full fills only; fee = FeeSchedule on notional, fee_asset = quote; slip = slippage_bps/10000):
 - Market: next eligible candle's open; buy × (1+slip), sell × (1−slip); taker.
-- LimitMaker / Limit GTC resting: buy fills at limit if c.low < limit (strict); sell if c.high > limit; maker. At the first eligible candle, if marketable at c.open (buy limit ≥ open / sell ≤ open): LimitMaker → Rejected "would immediately match"; Limit → taker at open with slippage, capped at the limit price.
+- LimitMaker / Limit GTC resting: buy fills at limit if c.low < limit (strict); sell if c.high > limit; maker. At the first eligible candle, if marketable at c.open (buy limit ≥ open / sell ≤ open): LimitMaker → Expired, reason "would immediately match" (order is already New; C1 forbids New → Rejected); Limit → taker at open with slippage, capped at the limit price.
 - Limit IOC/FOK: only first eligible candle open; marketable → taker at open with slip capped at limit; else Expired.
 - Pessimistic tick rounding of slipped prices: buy fill price = rules.round_price(p, Side::Sell) (ceil); sell fill price = rules.round_price(p, Side::Buy) (floor).
 
@@ -99,7 +100,7 @@ Bin: `makerbook-import --symbol BTCUSDT --from 2024-01 --to 2024-03 [--data-dir 
 ## Tasks
 1. Register crate/deps; `cargo check -p makerbook-backtest`.
 2. data.rs + tests (month_path, months_covering across year boundary, CSV parse incl. µs timestamps and header row, dedup/sort, MissingData).
-3. sim.rs + tests per fill rule (market slip both sides; resting strict-through; limit_maker reject on marketable open; IOC expire; pessimistic rounding; lookahead: order at T never fills on candle with open ≤ T).
+3. sim.rs + tests per fill rule (market slip both sides; resting strict-through; limit_maker expires on marketable open; IOC expire; pessimistic rounding; lookahead: order at T never fills on candle with open ≤ T).
 4. metrics.rs + hand-computed tests (return, buy&hold, drawdown, sharpe on a 4-point curve, win rate, exposure, zero-std).
 5. runner.rs + tests/replay.rs: DCA over the synthetic fixture → expected number of buys, fills at next-candle prices, equity length = number of target candles, final position consistent with fills.
 6. tests/determinism.rs: run twice → identical serde_json bytes of BacktestReport.
