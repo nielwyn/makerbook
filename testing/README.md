@@ -73,3 +73,15 @@ Each tool has `--help` and an offline `--self-test` that uses local stubs.
 - `soak.sh --interval S`: appends one JSON line per interval to `testing/results/soak-*/soak.jsonl`.
 
 Results go to `testing/results/`. Only `summary.md` there is tracked by git.
+
+## Quick test runner
+
+`testing/tools/quick.py` runs QUICK checks Q-03..Q-11 against staging (Q-01 gate and Q-02 testnet
+round trip are run first, separately). It needs the testnet keys in the environment and an end time for
+the Q-11 soak:
+
+    set -a; . ./.env; set +a     # MAKERBOOK_TESTNET_API_KEY / _SECRET (never printed)
+    python3 -I testing/tools/quick.py --results testing/results/quick-$(date -u +%Y%m%dT%H%M%SZ) --until 2026-12-20T09:00
+
+Progress: `<results>/status.txt`; log: `<results>/quick.log`; result: `<results>/summary.md`.
+Failures are recorded and the run continues; a secret/token in the logs stops it at once.

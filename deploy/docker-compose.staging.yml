@@ -10,17 +10,20 @@ name: makerbook-staging
 
 services:
   engine:
+    image: makerbook-engine:staging   # own tag: building staging never replaces the normal stack's :local image
     command: ["makerbook-engine", "--live"]
     environment:
       MAKERBOOK_LIVE_ENABLED: "true"
 
   api:
+    image: makerbook-api:staging   # own tag: building staging never replaces the normal stack's :local image
     environment:
       MAKERBOOK_CORS_ORIGIN: http://localhost:3100
     ports: !override
       - "127.0.0.1:${MAKERBOOK_API_HOST_PORT:-8180}:8080"
 
   web:
+    image: makerbook-web:staging   # own tag: building staging never replaces the normal stack's :local image
     ports: !override
       - "127.0.0.1:3100:80"
 
