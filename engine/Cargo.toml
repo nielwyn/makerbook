@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain"]
+members = ["crates/domain", "crates/indicators", "crates/strategy"]
 
 [workspace.package]
 edition = "2021"
@@ -16,3 +16,5 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 async-trait = "0.1"
 futures-core = "0.3"
+proptest = "1"
+criterion = "0.8"
