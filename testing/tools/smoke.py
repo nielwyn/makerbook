@@ -336,7 +336,7 @@ class Smoke:
         if not shutil.which("docker"):
             raise Fail("docker not found")
         since = self.start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        cmd = ["docker", "compose", "-p", self.args.project, "logs", "--no-color", "--since", since, "api", "engine"]
+        cmd = ["docker", "compose", "-p", self.args.project, "logs", "--no-color", "--since", since]  # every service, web (nginx) included
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
         if p.returncode != 0:
             raise Fail(f"docker compose logs exit {p.returncode}: {self.redact(p.stderr.strip())[-300:]}")
