@@ -6,6 +6,7 @@
 ## Depends on
 - Steps 07 and 08b merged: `cd engine && cargo test --workspace` · `cd api && go test ./...`
 - contracts/C2-domain.md (Candle, Signal, StrategyKind), C3-traits.md (Strategy), C8-env.md (MAKERBOOK_METRICS_LISTEN)
+- Notes from 08b: export grpcclient.BadEvents() as makerbook_api_bad_events_total; API packages: internal/{httpapi,grpcclient,ws,jobs,dto,testengine}; route patterns come from httpapi/router.go.
 - Test-only env var introduced here: MAKERBOOK_TEST_ONNX_MODEL (path to a model for the ignored ML test).
 
 ## Context
@@ -62,7 +63,7 @@ func Serve(ctx context.Context, addr string, reg *prometheus.Registry) error
 1. Engine metrics registry + responder + tests (GET /metrics returns text format with every metric name; other paths 404).
 2. Instrument runtime/server/ws (WsObserver) + test that a fake candle → submit increments the histogram count.
 3. API metrics + middleware (route pattern labels) + tests (scrape after requests shows counts; no raw ids in labels).
-4. deploy/prometheus.yml + Grafana provisioning + dashboard JSON (valid JSON; every panel expr references an existing metric name; checked by the jq loop in Acceptance).
+4. deploy/prometheus.yml + Grafana provisioning + dashboard JSON (valid JSON; every panel expr references an existing metric name; checked by the python loop in Acceptance (jq is not installed; use python3)).
 5. features() + tests (hand-computed small window; too few candles → None; deterministic).
 6. MlParams + MlStrategy behind `ml` + build_strategy wiring + #[ignore] test with MAKERBOOK_TEST_ONNX_MODEL.
 7. ml/train.py + requirements + README (python -m py_compile only).
@@ -74,8 +75,8 @@ cd engine && cargo fmt --check && cargo clippy --workspace --all-targets -- -D w
 cd engine && cargo check -p makerbook-strategy --features ml
 test "$(cd engine && cargo tree -p makerbook-strategy -e normal | grep -c ' ort v')" = 0     # ort absent without the feature
 cd api && test -z "$(gofmt -l .)" && go vet ./... && go test ./...
-jq empty deploy/grafana/dashboards/makerbook.json
-for m in $(jq -r '.. | .expr? // empty' deploy/grafana/dashboards/makerbook.json | grep -oE 'makerbook_[a-z_]+' | sed -E 's/_(bucket|sum|count)$//' | sort -u); do grep -rq "$m" engine/bin/engine/src api/internal/metrics || echo "MISSING $m"; done   # prints nothing
+python3 -m json.tool deploy/grafana/dashboards/makerbook.json >/dev/null
+for m in $(python3 -c "import json,re;d=json.load(open('deploy/grafana/dashboards/makerbook.json'));s=set();f=lambda o:[f(v) for v in (o.values() if isinstance(o,dict) else o if isinstance(o,list) else [])] or (isinstance(o,dict) and 'expr' in o and s.update(re.sub(r'_(bucket|sum|count)$','',m) for m in re.findall(r'makerbook_[a-z_]+',o['expr'])));f(d);print(' '.join(sorted(s)))"); do grep -rq "$m" engine/bin/engine/src api/internal/metrics || echo "MISSING $m"; done   # prints nothing
 python3 -m py_compile ml/train.py
 ```
 Smoke (run + report): engine with MAKERBOOK_METRICS_LISTEN=127.0.0.1:9100 → `curl -s 127.0.0.1:9100/metrics | grep makerbook_halted`.

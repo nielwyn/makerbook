@@ -15,6 +15,7 @@ Package makerbook-web in web/: SPA for login, dashboard (engine status, position
 - WS: lib/ws.ts connects /api/ws?token=…; reconnect backoff 500 ms ×2 max 10 s; on (re)connect resubscribe markets and emit "reconnected" so pages refetch REST state. Messages dispatched by C7 type.
 - Stores: Svelte 5 runes in .svelte.ts modules (lib/state/*.svelte.ts): engineStatus, live events; no svelte/store.
 - Kill switch (lib/components/KillSwitch.svelte in +layout.svelte): always visible; red "HALT" → in-page confirm modal (not window.confirm) with reason input (default "manual halt") → POST /api/halt → shows counts. While engine_status.halted: banner "Trading halted" + "Resume" (confirm modal, POST /api/resume). Disabled with tooltip when engine disconnected.
+- Notes from 08b: halt/stop responses return before the persisted strategy state catches up (stopping → stopped ~0.1 s later via events); pages must update strategy rows from WS strategy_status frames, not only from the halt/stop response. Decimal inputs must be sent as JSON strings (numbers → 400). limit > 500 is clamped; invalid ids → 400.
 - Pages:
   - /login: email, password, error message.
   - /dashboard: EngineStatus card (connected, halted, live_enabled, version); positions table (symbol, qty, avg entry, realized P&L, fees); symbol/interval picker (default BTCUSDT 1m) → candle chart (GET /api/candles last 500 + live `candle` frames) and top-of-book line; recent fills (GET /api/fills limit 20 + live).

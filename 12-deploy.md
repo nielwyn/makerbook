@@ -48,11 +48,11 @@ Make targets exactly as listed; `make up` = `docker compose -f deploy/docker-com
 docker compose -f deploy/docker-compose.yml -p makerbook --env-file .env.example config -q
 make env && test -f .env && ! grep -q '<generate' .env                     # generated secrets replaced the placeholders
 make up
-sleep 60 && docker compose -f deploy/docker-compose.yml -p makerbook ps --format json | jq -r '.Health' | sort -u   # all "healthy" (services with healthchecks)
-curl -fsS http://127.0.0.1:3000/api/health | jq -e '.engine.connected == true'
+sleep 60 && docker compose -f deploy/docker-compose.yml -p makerbook ps --format json | python3 -c "import sys,json;print(sorted({json.loads(l).get('Health','') for l in sys.stdin if l.strip()}))"   # only 'healthy' (and '' for services without healthchecks)
+curl -fsS http://127.0.0.1:3000/api/health | python3 -c "import sys,json;sys.exit(0 if json.load(sys.stdin)['engine']['connected'] else 1)"
 curl -fsS http://127.0.0.1:3000/ | grep -q '<html'
 curl -fsS http://127.0.0.1:9090/-/ready
-docker compose -f deploy/docker-compose.yml -p makerbook ps --format json | jq -r '.Publishers[]?.URL' | sort -u    # only 127.0.0.1 / empty
+docker compose -f deploy/docker-compose.yml -p makerbook ps --format json | python3 -c "import sys,json;print(sorted({p.get('URL','') for l in sys.stdin if l.strip() for p in (json.loads(l).get('Publishers') or [])}))"    # only '127.0.0.1' (or '')
 docker compose -f deploy/docker-compose.yml -p makerbook exec -T engine env | grep -E '^MAKERBOOK_LIVE_ENABLED=false$'
 make down
 git status --porcelain | grep -E '(^|/)\.env$'                                     # empty (.env not tracked)
