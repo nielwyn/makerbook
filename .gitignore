@@ -26,3 +26,6 @@ data/
 .DS_Store
 testing/results/*
 !testing/results/summary.md
+
+# python
+__pycache__/
