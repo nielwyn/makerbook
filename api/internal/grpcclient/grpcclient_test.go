@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -515,6 +516,94 @@ func TestMarketManagerRefcountAndCandles(t *testing.T) {
 	}
 	_ = w.conn.Close(websocket.StatusNormalClosure, "")
 	waitFor(t, "stream closed after ws close", func() bool { return f.MarketStreams("BTCUSDT", iv) == 0 })
+}
+
+func TestClaimCandleNotOlderThanLastPublished(t *testing.T) {
+	m := NewMarketManager(nil, nil, nil)
+	btc, eth := market{"BTCUSDT", "1m"}, market{"ETHUSDT", "1m"}
+	steps := []struct {
+		k    market
+		open int64
+		want bool
+	}{
+		{btc, 120_000, true},  // first candle of the market
+		{btc, 60_000, false},  // older (backfill / replay): stored only
+		{btc, 120_000, true},  // same bar again (forming update or its close)
+		{btc, 180_000, true},  // newer
+		{btc, 0, false},       // backfill after a reconnect
+		{eth, 0, true},        // markets are independent
+		{btc, 180_000, true},  // still the latest bar
+		{btc, 179_999, false}, // older by 1 ms
+	}
+	for i, st := range steps {
+		if got := m.claimCandle(st.k, st.open); got != st.want {
+			t.Fatalf("step %d %v open %d: got %v want %v", i, st.k, st.open, got, st.want)
+		}
+	}
+}
+
+func TestMarketManagerStoresBackfillButPublishesOnlyNewer(t *testing.T) {
+	s := testengine.NewStore(t)
+	subscribed := make(chan struct{}, 1)
+	w := newWSClient(t, func() any { return nil }, func(string, string, int) {
+		select {
+		case subscribed <- struct{}{}:
+		default:
+		}
+	})
+	m := NewMarketManager(nil, s, w.hub)
+	ctx := context.Background()
+	if err := w.conn.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe_market","data":{"symbol":"BTCUSDT","interval":"1m"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-subscribed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no subscription")
+	}
+	iv := enginepb.Interval_INTERVAL_1M
+	candle := func(open int64, closed bool) *enginepb.MarketUpdate {
+		return &enginepb.MarketUpdate{Update: &enginepb.MarketUpdate_Candle{Candle: &enginepb.Candle{
+			Symbol: "BTCUSDT", Interval: iv, OpenTimeMs: open, CloseTimeMs: open + 59_999, Open: "1", High: "2",
+			Low: "0.5", Close: "1.5", Volume: "10", QuoteVolume: "15", Trades: 3, Closed: closed,
+		}}}
+	}
+	k := market{"BTCUSDT", "1m"}
+	for _, u := range []*enginepb.MarketUpdate{
+		candle(120_000, true),  // published
+		candle(60_000, true),   // older: stored only
+		candle(180_000, false), // newer forming bar: published, not stored
+		candle(180_000, false), // forming update of the same bar: published
+		candle(120_000, true),  // replay: stored (idempotent) only
+		candle(180_000, true),  // the bar closes: published + stored
+	} {
+		m.handle(ctx, k, u)
+	}
+	var got []int64
+	for range 4 {
+		var c struct {
+			OpenTimeMs int64 `json:"open_time_ms"`
+		}
+		if err := json.Unmarshal(w.nextOf(t, "candle").Data, &c); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, c.OpenTimeMs)
+	}
+	if want := []int64{120_000, 180_000, 180_000, 180_000}; !slices.Equal(got, want) {
+		t.Fatalf("published %v want %v", got, want)
+	}
+	w.none(t, 100*time.Millisecond)
+	cs, err := s.ListCandles(ctx, "BTCUSDT", "1m", 0, 1_000_000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored []int64
+	for _, c := range cs {
+		stored = append(stored, c.OpenTimeMs)
+	}
+	if want := []int64{60_000, 120_000, 180_000}; !slices.Equal(stored, want) {
+		t.Fatalf("stored %v want %v", stored, want)
+	}
 }
 
 func TestMarketManagerDBRefs(t *testing.T) {

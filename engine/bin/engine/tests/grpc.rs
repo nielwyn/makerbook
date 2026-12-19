@@ -1,6 +1,6 @@
 //! End-to-end gRPC tests: in-process server on 127.0.0.1:0, tonic client, scripted market data.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,8 @@ struct FakeMarketData {
     next_update_id: AtomicU64,
     last_tob: Mutex<Option<(Decimal, Decimal)>>,
     klines: Mutex<Vec<Candle>>,
+    /// Makes every klines request fail.
+    klines_fail: AtomicBool,
 }
 
 impl FakeMarketData {
@@ -152,6 +154,9 @@ impl MarketData for FakeMarketData {
         end_ms: TsMs,
         limit: u16,
     ) -> Result<Vec<Candle>, ExchangeError> {
+        if self.klines_fail.load(Ordering::SeqCst) {
+            return Err(ExchangeError::Network("klines down".into()));
+        }
         Ok(self
             .klines
             .lock()
@@ -190,6 +195,14 @@ async fn harness(live_enabled: bool) -> Harness {
 }
 
 async fn harness_with(live_enabled: bool, factory: Option<ExchangeFactory>) -> Harness {
+    harness_backfill(live_enabled, factory, 0).await
+}
+
+async fn harness_backfill(
+    live_enabled: bool,
+    factory: Option<ExchangeFactory>,
+    backfill_candles: u16,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -202,6 +215,7 @@ async fn harness_with(live_enabled: bool, factory: Option<ExchangeFactory>) -> H
         },
         data_dir: dir.path().to_path_buf(),
         event_buffer: 10_000,
+        backfill_candles,
     };
     let md = Arc::new(FakeMarketData::default());
     let clock = Arc::new(ManualClock::new(T0));
@@ -1330,4 +1344,183 @@ async fn shutdown_stops_strategies_without_cancelling_live_orders() {
     assert_eq!(venue.cancels.load(Ordering::SeqCst), 0);
     assert_eq!(venue.orders.lock().unwrap()[0].status, OrderStatus::New);
     assert!(!h.engine.is_halted());
+}
+
+// ---------------------------------------------------------------- backfill (F6)
+
+async fn market_stream(h: &mut Harness) -> Streaming<pb::MarketUpdate> {
+    h.client
+        .stream_market(pb::StreamMarketRequest {
+            symbol: "BTCUSDT".into(),
+            interval: pb::Interval::Interval1m.into(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn next_candle(s: &mut Streaming<pb::MarketUpdate>) -> pb::Candle {
+    use pb::market_update::Update;
+    loop {
+        let u = tokio::time::timeout(WAIT, s.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended")
+            .expect("stream error");
+        if let Some(Update::Candle(c)) = u.update {
+            return c;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_market_sends_backfill_oldest_first_then_live() {
+    let mut h = harness_backfill(false, None, 3).await;
+    // 5 closed bars before T0 (the engine clock); only the last 3 are sent.
+    *h.md.klines.lock().unwrap() = (-5..0).map(|i| candle_1m(i, dec!(100))).collect();
+    let mut s = market_stream(&mut h).await;
+    for i in -3..0 {
+        let c = next_candle(&mut s).await;
+        assert!(c.closed);
+        assert_eq!(c.open_time_ms, T0 + i * MIN);
+    }
+    h.md.candle(0, dec!(101));
+    let live = next_candle(&mut s).await;
+    assert_eq!((live.open_time_ms, live.close.as_str()), (T0, "101"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_market_backfill_failure_is_live_only() {
+    let mut h = harness_backfill(false, None, 3).await;
+    *h.md.klines.lock().unwrap() = (-5..0).map(|i| candle_1m(i, dec!(100))).collect();
+    h.md.klines_fail.store(true, Ordering::SeqCst);
+    let mut s = market_stream(&mut h).await;
+    h.md.candle(0, dec!(101));
+    assert_eq!(next_candle(&mut s).await.open_time_ms, T0);
+}
+
+// ---------------------------------------------------------------- testnet feed metrics (F8)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn testnet_feed_reports_ws_lag_to_metrics() {
+    let LiveHarness { mut h, .. } = live_harness().await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    h.client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap();
+    assert_eq!(h.engine.metrics().ws_lag.get_sample_count(), 0);
+    // h.md only feeds the testnet venue here; the paper market data is a separate fake.
+    h.md.trade(1, dec!(50000));
+    let deadline = Instant::now() + WAIT;
+    while h.engine.metrics().ws_lag.get_sample_count() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no ws lag sample from the testnet feed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// ---------------------------------------------------------------- shutdown (D-004)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_ends_open_streams_and_server_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = EngineConfig {
+        listen: addr,
+        live_enabled: false,
+        fees: FeeSchedule {
+            maker_bps: dec!(10),
+            taker_bps: dec!(10),
+        },
+        data_dir: dir.path().to_path_buf(),
+        event_buffer: 10_000,
+        backfill_candles: 0,
+    };
+    let md = Arc::new(FakeMarketData::default());
+    let engine = Engine::new(config, md.clone(), Arc::new(ManualClock::new(T0)));
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let shutdown_engine = Arc::clone(&engine);
+    // Same shape as main: signal, then Engine::shutdown.
+    let server = tokio::spawn(makerbook_engine::serve_with_listener(
+        Arc::clone(&engine),
+        listener,
+        async move {
+            let _ = stop_rx.await;
+            shutdown_engine.shutdown().await;
+        },
+    ));
+    let mut client = EngineServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let mut ev = events(&mut client, "", 0).await;
+    let mut market = client
+        .stream_market(pb::StreamMarketRequest {
+            symbol: "BTCUSDT".into(),
+            interval: pb::Interval::Interval1m.into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    md.candle(0, dec!(100));
+    next_candle(&mut market).await;
+    assert_eq!(engine.open_streams(), (1, 1));
+
+    let t = Instant::now();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server did not stop within 2 s")
+        .unwrap()
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2));
+
+    let st = loop {
+        match tokio::time::timeout(WAIT, market.next()).await.unwrap() {
+            Some(Ok(_)) => continue,
+            Some(Err(st)) => break st,
+            None => panic!("stream ended without a status"),
+        }
+    };
+    assert_eq!(st.code(), Code::Unavailable);
+    assert_eq!(st.message(), "engine shutting down");
+    let st = loop {
+        match tokio::time::timeout(WAIT, ev.next()).await.unwrap() {
+            Some(Ok(_)) => continue,
+            Some(Err(st)) => break st,
+            None => panic!("stream ended without a status"),
+        }
+    };
+    assert_eq!(st.code(), Code::Unavailable);
+    assert_eq!(engine.open_streams(), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_after_shutdown_are_unavailable() {
+    let mut h = harness(false).await;
+    h.engine.shutdown().await;
+    let err = h
+        .client
+        .stream_events(pb::StreamEventsRequest {
+            engine_run_id: String::new(),
+            after_seq: 0,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+    let err = h
+        .client
+        .stream_market(pb::StreamMarketRequest {
+            symbol: "BTCUSDT".into(),
+            interval: pb::Interval::Interval1m.into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
 }

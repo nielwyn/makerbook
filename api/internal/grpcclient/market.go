@@ -18,6 +18,10 @@ type market struct{ symbol, interval string }
 
 // MarketManager keeps one engine StreamMarket per (symbol, interval) that has references from WS
 // subscribers or running strategies, publishing frames to the hub and storing closed candles.
+//
+// Every closed candle is stored (UpsertCandle is idempotent). A candle is published only if its
+// open_time is >= the last one published for that market, so the engine's backfill and replays
+// after a reconnect are stored but never sent to the chart as an older bar.
 type MarketManager struct {
 	e       Engine
 	s       *store.Store
@@ -30,6 +34,9 @@ type MarketManager struct {
 	dbRefs  map[market]bool
 	streams map[market]context.CancelFunc
 	wake    chan struct{}
+	// lastPub is the open_time_ms of the newest candle published per market; kept across
+	// stream restarts (bounded by the valid markets).
+	lastPub map[market]int64
 }
 
 // NewMarketManager returns an idle manager; call Run.
@@ -37,7 +44,7 @@ func NewMarketManager(e Engine, s *store.Store, hub *ws.Hub) *MarketManager {
 	return &MarketManager{
 		e: e, s: s, hub: hub, log: slog.Default(), refresh: marketRefreshEvery,
 		wsRefs: map[market]int{}, dbRefs: map[market]bool{}, streams: map[market]context.CancelFunc{},
-		wake: make(chan struct{}, 1),
+		wake: make(chan struct{}, 1), lastPub: map[market]int64{},
 	}
 }
 
@@ -180,11 +187,25 @@ func (m *MarketManager) handle(ctx context.Context, k market, u *enginepb.Market
 			m.log.Warn("bad candle frame", "symbol", k.symbol, "err", err)
 			return
 		}
-		m.hub.PublishMarket(k.symbol, k.interval, "candle", d)
+		if m.claimCandle(k, d.OpenTimeMs) {
+			m.hub.PublishMarket(k.symbol, k.interval, "candle", d)
+		}
 		if d.Closed {
 			if err := m.s.UpsertCandle(ctx, d); err != nil && ctx.Err() == nil {
 				m.log.Error("store candle", "symbol", d.Symbol, "interval", d.Interval, "open_time_ms", d.OpenTimeMs, "err", err)
 			}
 		}
 	}
+}
+
+// claimCandle reports whether a candle opening at openTimeMs may be published for k (not older
+// than the last published one) and, if so, records it.
+func (m *MarketManager) claimCandle(k market, openTimeMs int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if last, ok := m.lastPub[k]; ok && openTimeMs < last {
+		return false
+	}
+	m.lastPub[k] = openTimeMs
+	return true
 }

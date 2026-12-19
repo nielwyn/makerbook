@@ -10,6 +10,9 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:50051";
 const DEFAULT_FEE_BPS: &str = "10";
 const DEFAULT_DATA_DIR: &str = "./data";
 const DEFAULT_EVENT_BUFFER: usize = 10_000;
+const DEFAULT_BACKFILL_CANDLES: u16 = 500;
+/// Upper bound of MAKERBOOK_BACKFILL_CANDLES (one Binance klines request).
+pub const MAX_BACKFILL_CANDLES: u16 = 1000;
 
 /// Runtime configuration of the engine.
 #[derive(Debug, Clone)]
@@ -24,6 +27,8 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     /// Number of events kept for StreamEvents resume (MAKERBOOK_EVENT_BUFFER).
     pub event_buffer: usize,
+    /// Closed candles sent first on every StreamMarket (MAKERBOOK_BACKFILL_CANDLES, 0 = off).
+    pub backfill_candles: u16,
 }
 
 impl EngineConfig {
@@ -74,12 +79,25 @@ impl EngineConfig {
                 n
             }
         };
+        let backfill_candles = match get("MAKERBOOK_BACKFILL_CANDLES").as_deref().map(str::trim) {
+            None | Some("") => DEFAULT_BACKFILL_CANDLES,
+            Some(s) => {
+                let n: u16 = s
+                    .parse()
+                    .with_context(|| format!("MAKERBOOK_BACKFILL_CANDLES: invalid number {s:?}"))?;
+                if n > MAX_BACKFILL_CANDLES {
+                    bail!("MAKERBOOK_BACKFILL_CANDLES must be <= {MAX_BACKFILL_CANDLES}, got {n}");
+                }
+                n
+            }
+        };
         Ok(Self {
             listen,
             live_enabled: live_flag && live_env,
             fees,
             data_dir,
             event_buffer,
+            backfill_candles,
         })
     }
 }
@@ -107,6 +125,18 @@ mod tests {
         assert_eq!(c.fees.taker_bps, dec!(10));
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert_eq!(c.event_buffer, 10_000);
+        assert_eq!(c.backfill_candles, 500);
+    }
+
+    #[test]
+    fn backfill_candles_range() {
+        let n = |v: &str| cfg(false, &[("MAKERBOOK_BACKFILL_CANDLES", v)]);
+        assert_eq!(n("0").unwrap().backfill_candles, 0);
+        assert_eq!(n(" 1000 ").unwrap().backfill_candles, 1000);
+        assert_eq!(n("").unwrap().backfill_candles, 500);
+        assert!(n("1001").is_err());
+        assert!(n("-1").is_err());
+        assert!(n("many").is_err());
     }
 
     #[test]

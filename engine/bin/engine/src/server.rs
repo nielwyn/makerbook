@@ -13,7 +13,14 @@ use tonic::{Request, Response, Status};
 
 use crate::convert;
 use crate::pb;
-use crate::runtime::Engine;
+use crate::runtime::{Engine, StreamGuard};
+
+/// Status every open server stream ends with on engine shutdown.
+fn shutting_down() -> Status {
+    Status::unavailable("engine shutting down")
+}
+
+type Closed = Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
 
 /// TopOfBook updates are sent at most this often per stream (≤ 10/s).
 const TOB_MIN_GAP: Duration = Duration::from_millis(100);
@@ -36,11 +43,14 @@ impl EngineGrpc {
 }
 
 /// Replay first, then live events. A lagging subscriber gets ABORTED "lagged" and the stream
-/// ends; the client resumes from its last seq.
+/// ends; the client resumes from its last seq. On shutdown (`closed`) the events already
+/// published are still delivered, then the stream ends with UNAVAILABLE.
 fn event_stream(
     run_id: String,
     replay: Vec<EngineEvent>,
     rx: broadcast::Receiver<EngineEvent>,
+    closed: Closed,
+    guard: StreamGuard,
 ) -> BoxStream<pb::EngineEvent> {
     let rid = run_id.clone();
     let replay = futures_util::stream::iter(
@@ -48,17 +58,21 @@ fn event_stream(
             .into_iter()
             .map(move |e| Ok(convert::event_to_pb(&rid, &e))),
     );
-    let live = futures_util::stream::unfold(Some(rx), move |state| {
+    let live = futures_util::stream::unfold(Some((rx, closed, guard)), move |state| {
         let run_id = run_id.clone();
         async move {
-            let mut rx = state?;
-            match rx.recv().await {
-                Ok(e) => Some((Ok(convert::event_to_pb(&run_id, &e)), Some(rx))),
-                Err(RecvError::Lagged(n)) => {
-                    tracing::warn!(skipped = n, "event subscriber lagged; ending stream");
-                    Some((Err(Status::aborted("lagged")), None))
-                }
-                Err(RecvError::Closed) => None,
+            let (mut rx, mut closed, guard) = state?;
+            tokio::select! {
+                biased;
+                r = rx.recv() => match r {
+                    Ok(e) => Some((Ok(convert::event_to_pb(&run_id, &e)), Some((rx, closed, guard)))),
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!(skipped = n, "event subscriber lagged; ending stream");
+                        Some((Err(Status::aborted("lagged")), None))
+                    }
+                    Err(RecvError::Closed) => None,
+                },
+                () = &mut closed => Some((Err(shutting_down()), None)),
             }
         }
     });
@@ -69,20 +83,72 @@ fn market_update(u: pb::market_update::Update) -> Result<pb::MarketUpdate, Statu
     Ok(pb::MarketUpdate { update: Some(u) })
 }
 
-/// Forwards one market to a client until it disconnects. TopOfBook is throttled (latest wins).
-async fn forward_market(
-    mut tob: watch::Receiver<Option<TopOfBook>>,
-    mut trades: broadcast::Receiver<Trade>,
-    mut candles: broadcast::Receiver<Candle>,
+/// Market receivers of one StreamMarket.
+struct MarketRx {
+    tob: watch::Receiver<Option<TopOfBook>>,
+    trades: broadcast::Receiver<Trade>,
+    candles: broadcast::Receiver<Candle>,
+}
+
+/// One StreamMarket: the backfill (closed candles, oldest first; a failed fetch sends none),
+/// then live updates. Ends with UNAVAILABLE on shutdown.
+async fn run_market_stream(
+    engine: Arc<Engine>,
+    symbol: makerbook_domain::Symbol,
+    interval: makerbook_domain::Interval,
+    rx: MarketRx,
     tx: mpsc::Sender<Result<pb::MarketUpdate, Status>>,
+    _guard: StreamGuard,
 ) {
     use pb::market_update::Update;
+    let mut closed: Closed = Box::pin(engine.closed());
+    let backfill = tokio::select! {
+        b = engine.backfill(&symbol, interval) => b,
+        () = &mut closed => {
+            let _ = tx.send(Err(shutting_down())).await;
+            return;
+        }
+        _ = tx.closed() => return,
+    };
+    drop(engine);
+    let n = backfill.len();
+    for c in backfill {
+        if tx
+            .send(market_update(Update::Candle(convert::candle_to_pb(&c))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    if n > 0 {
+        tracing::debug!(%symbol, interval = interval.as_str(), candles = n, "candle backfill sent");
+    }
+    forward_market(rx, tx, closed).await;
+}
+
+/// Forwards one market to a client until it disconnects. TopOfBook is throttled (latest wins).
+async fn forward_market(
+    rx: MarketRx,
+    tx: mpsc::Sender<Result<pb::MarketUpdate, Status>>,
+    mut closed: Closed,
+) {
+    use pb::market_update::Update;
+    let MarketRx {
+        mut tob,
+        mut trades,
+        mut candles,
+    } = rx;
     let mut next_tob = tokio::time::Instant::now();
     let mut tob_pending = tob.borrow().is_some();
     let (mut tob_open, mut trades_open, mut candles_open) = (true, true, true);
     loop {
         tokio::select! {
             _ = tx.closed() => return,
+            () = &mut closed => {
+                let _ = tx.send(Err(shutting_down())).await;
+                return;
+            }
             r = tob.changed(), if tob_open && !tob_pending => match r {
                 Ok(()) => tob_pending = true,
                 Err(_) => tob_open = false,
@@ -136,9 +202,25 @@ impl pb::engine_service_server::EngineService for EngineGrpc {
         let req = request.into_inner();
         let symbol = convert::symbol_from_pb("symbol", &req.symbol)?;
         let interval = convert::interval_from_pb(req.interval)?;
+        if self.engine.is_closing() {
+            return Err(shutting_down());
+        }
+        // Subscribe before the backfill fetch so no live update is missed.
         let (tob, trades, candles) = self.engine.market_streams(&symbol, interval).await?;
+        let guard = self.engine.market_stream_guard();
         let (tx, rx) = mpsc::channel(MARKET_CHANNEL);
-        tokio::spawn(forward_market(tob, trades, candles, tx));
+        tokio::spawn(run_market_stream(
+            Arc::clone(&self.engine),
+            symbol,
+            interval,
+            MarketRx {
+                tob,
+                trades,
+                candles,
+            },
+            tx,
+            guard,
+        ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
@@ -147,12 +229,21 @@ impl pb::engine_service_server::EngineService for EngineGrpc {
         request: Request<pb::StreamEventsRequest>,
     ) -> Result<Response<Self::StreamEventsStream>, Status> {
         let req = request.into_inner();
+        if self.engine.is_closing() {
+            return Err(shutting_down());
+        }
         let (replay, rx) = self
             .engine
             .bus
             .subscribe_from(&req.engine_run_id, req.after_seq)?;
         let run_id = self.engine.bus.run_id().to_string();
-        Ok(Response::new(event_stream(run_id, replay, rx)))
+        Ok(Response::new(event_stream(
+            run_id,
+            replay,
+            rx,
+            Box::pin(self.engine.closed()),
+            self.engine.event_stream_guard(),
+        )))
     }
 
     async fn start_strategy(

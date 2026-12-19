@@ -36,6 +36,8 @@ ENVIRONMENT:
                                  (wss://stream.testnet.binance.vision)
     MAKERBOOK_DATA_DIR           historical data dir (./data)
     MAKERBOOK_EVENT_BUFFER       events kept for resume (10000)
+    MAKERBOOK_BACKFILL_CANDLES   closed candles sent first on each StreamMarket
+                                 (500; max 1000; 0 = off)
     MAKERBOOK_LOG                log filter (info)
     MAKERBOOK_LOG_FORMAT         json | text (json)
     MAKERBOOK_METRICS_LISTEN     Prometheus GET /metrics address (unset = off)
@@ -158,6 +160,8 @@ async fn main() -> anyhow::Result<()> {
         let _ = metrics_stop.send(());
         tracing::info!("shutdown signal received");
         // Not a halt: live orders stay open on the exchange and are owned again on restart.
+        // Ends with every open server stream closed, so tonic's graceful shutdown completes
+        // (bounded by makerbook_engine::SHUTDOWN_GRACE in serve).
         shutdown_engine.shutdown().await;
     };
     let result = serve(engine, listen, shutdown).await;
@@ -195,6 +199,7 @@ mod tests {
         assert!(HELP.contains("MAKERBOOK_METRICS_LISTEN"));
         assert!(HELP.contains("MAKERBOOK_BINANCE_TESTNET_REST_URL"));
         assert!(HELP.contains("MAKERBOOK_BINANCE_TESTNET_WS_URL"));
+        assert!(HELP.contains("MAKERBOOK_BACKFILL_CANDLES"));
     }
 
     #[test]
