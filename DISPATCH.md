@@ -1,9 +1,9 @@
 # DISPATCH.md — for the dispatcher only (step agents don't read this)
 
-Order: 02 → A(03‖04) → 06 → 05 → 07 → 08 → C(09‖10‖11) → 12. (05 reuses 06's RiskManager/OrderState so backtest ≡ live; no group B.)
+Order: 02 → A(03‖04) → 06 → 05 → 07 → 08a → 08b → C(09‖10a‖11) → 10b → 12. (08 = 08a+08b, 10 = 10a+10b; split to keep each agent's context small.) (05 reuses 06's RiskManager/OrderState so backtest ≡ live; no group B.)
 Parallel groups: each agent in its own git worktree (`git worktree add ../mb-NN -b step-NN`), merged in listed order:
 - A: 03, 04 — conflict: engine/Cargo.toml members/deps → merge 03 first
-- C: 09, 10, 11 — 10 and 11 both touch engine/bin/engine/src/{runtime,server,main}.rs → 10 first
+- C: 09, 10a, 11 — 10a and 11 both touch engine/bin/engine/src/{runtime,server,main}.rs → merge 10a first; 10b runs after C is merged (touches api/internal/grpcclient + web like 11/09)
 
 Per step:
 1. Write the step file if missing (template below), commit it.

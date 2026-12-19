@@ -4,7 +4,7 @@
 `make up` brings up the whole stack locally (postgres, engine, api, web, prometheus, grafana) in paper mode, bound to 127.0.0.1, with healthchecks; `make` targets for dev, test, lint, codegen, data import.
 
 ## Depends on
-- Steps 07, 08, 09 merged (10, 11 if present): `cd engine && cargo build --release -p makerbook-engine` · `cd api && go build ./...` · `cd web && npm run build`
+- Steps 07, 08b, 09 merged (10a, 10b, 11 if present): `cd engine && cargo build --release -p makerbook-engine` · `cd api && go build ./...` · `cd web && npm run build`
 - contracts/C8-env.md (all variables); deploy/prometheus.yml + deploy/grafana/** from step 11 if present (else create minimal ones here).
 - docker with compose v2.
 

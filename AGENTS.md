@@ -14,7 +14,7 @@ Never read other step files, README.md, DISPATCH.md. Read existing source only w
 ## Scope (hard)
 - Touch only listed files + lockfiles + workspace member/dependency registration the step names.
 - Deps: only those in the step or 01.
-- Never edit proto/engine.proto, api/migrations/*.sql, contracts/*. Need a change → Stop. (Step 08 adds api/migrations/embed.go.)
+- Never edit proto/engine.proto, api/migrations/*.sql, contracts/*. Need a change → Stop. (Step 08a adds api/migrations/embed.go.)
 - Names/signatures exactly as in 00 naming, contracts, step Interfaces.
 - Out-of-scope items → report as follow-ups.
 - Safety: money never float · live never default · no real keys anywhere · trading endpoints testnet only · no code path that moves funds out (withdraw/transfer).

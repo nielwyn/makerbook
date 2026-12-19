@@ -4,7 +4,7 @@
 /metrics endpoints on engine and API with the metrics below, Prometheus config + Grafana dashboard JSON; an optional `ml` strategy behind cargo feature `ml` (off by default) using ONNX via `ort`, plus an offline Python walk-forward training script.
 
 ## Depends on
-- Steps 07 and 08 merged: `cd engine && cargo test --workspace` · `cd api && go test ./...`
+- Steps 07 and 08b merged: `cd engine && cargo test --workspace` · `cd api && go test ./...`
 - contracts/C2-domain.md (Candle, Signal, StrategyKind), C3-traits.md (Strategy), C8-env.md (MAKERBOOK_METRICS_LISTEN)
 - Test-only env var introduced here: MAKERBOOK_TEST_ONNX_MODEL (path to a model for the ignored ML test).
 

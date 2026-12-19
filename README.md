@@ -13,8 +13,10 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 05 | 05-rust-backtester.md | dump import, replay, fees/slippage, metrics | 03, 04, 06 | [x] |
 | 06 | 06-rust-risk-paper-exec.md | order state machine, paper exec, risk, kill switch | 03, 04 | [x] |
 | 07 | 07-rust-grpc-server.md | tonic server wiring | 03–06 | [ ] |
-| 08 | 08-go-api.md | API, goose, sqlc, gRPC client, WS fan-out | 02, 07 | [ ] |
-| 09 | 09-svelte-ui.md | dashboard, strategies, backtests, orders, kill switch | 08 | [ ] |
-| 10 | 10-live-testnet.md | LiveExecutor testnet, key encryption, reconciliation | 06–08 | [ ] |
-| 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08 | [ ] |
-| 12 | 12-deploy.md | docker-compose, env, Makefile | 07–09 | [ ] |
+| 08a | 08a-go-store-auth.md | Go module, enginepb, config, pgxpool+sqlc store, migrations, auth | 02, 07 | [ ] |
+| 08b | 08b-go-api-services.md | gRPC client, event consumer, WS hub, backtest jobs, HTTP routes, main | 08a | [ ] |
+| 09 | 09-svelte-ui.md | dashboard, strategies, backtests, orders, kill switch | 08b | [ ] |
+| 10a | 10a-rust-live-testnet.md | Binance testnet client, LiveExecutor, reconciliation, engine wiring | 07 | [ ] |
+| 10b | 10b-go-web-credentials.md | AES-GCM credential storage, push to engine, settings page | 08b, 09 | [ ] |
+| 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08b | [ ] |
+| 12 | 12-deploy.md | docker-compose, env, Makefile | 07, 08b, 09 (+10a, 10b, 11) | [ ] |

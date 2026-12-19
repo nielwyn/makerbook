@@ -4,7 +4,7 @@
 Package makerbook-web in web/: SPA for login, dashboard (engine status, positions, live chart, recent fills), strategies (CRUD, start/stop), backtests (create, progress, results), orders; kill switch on every page. Talks only to the C7 API.
 
 ## Depends on
-- Step 08 merged: `cd api && go build ./...`
+- Step 08b merged: `cd api && go build ./...`
 - contracts/C1-vocab.md, C7-http-ws.md; C2-domain.md for DTO field names (Order, Fill, Position, Candle, TopOfBook, Trade, Signal, RiskLimits, DcaParams, EmaCrossRsiParams, BacktestMetrics, EquityPoint)
 - Node ≥22, npm.
 
@@ -89,7 +89,7 @@ grep -rnE 'parseFloat|Number\(' web/src --include=*.ts --include=*.svelte | grep
 grep -rn 'window.confirm\|confirm(' web/src --include=*.svelte                                                                         # empty
 grep -rln 'KillSwitch' web/src/routes/+layout.svelte                                                                                    # found
 ```
-Manual smoke (run + report): with engine + API from step 08's smoke running, `cd web && npm run dev`, log in, create a DCA paper strategy, start it, see the chart update and an order appear; press HALT → confirm → banner shows "Trading halted"; Resume clears it.
+Manual smoke (run + report): with engine + API from step 08b's smoke running, `cd web && npm run dev`, log in, create a DCA paper strategy, start it, see the chart update and an order appear; press HALT → confirm → banner shows "Trading halted"; Resume clears it.
 
 ## Out of scope
-Credentials page (10) · Grafana/metrics (11) · serving web/build from Go or a container (12) · i18n · mobile-specific layouts · e2e browser test frameworks.
+Credentials page (10b) · Grafana/metrics (11) · serving web/build from Go or a container (12) · i18n · mobile-specific layouts · e2e browser test frameworks.
