@@ -9,6 +9,12 @@
 - docker with compose v2.
 
 ## Context
+Notes from 09/11:
+- Metrics: engine MAKERBOOK_METRICS_LISTEN=0.0.0.0:9100, api MAKERBOOK_METRICS_LISTEN=0.0.0.0:9101 (deploy/prometheus.yml already scrapes engine:9100 and api:9101). Add MAKERBOOK_METRICS_LISTEN to .env.example. Metrics ports are never published to the host.
+- Grafana: mount deploy/grafana/provisioning → /etc/grafana/provisioning and deploy/grafana/dashboards → /var/lib/grafana/dashboards (files from 11 exist).
+- Engine image: default build without the `ml` feature. The ml build is optional: `--features makerbook-strategy/ml` downloads ONNX Runtime at build time.
+- Web: TypeScript-only SPA (svelte.config.ts, adapter-static → web/build); the web Dockerfile serves web/build and proxies /api (+ WS upgrade) to the api service.
+- jq is not installed; acceptance uses python3.
 - Compose project name makerbook. All published ports bind 127.0.0.1 only: web 3000, api 8080 (debug), grafana 3001, prometheus 9090. postgres and engine not published.
 - Services:
   - postgres: postgres:17, volume pgdata, healthcheck pg_isready, POSTGRES_USER/PASSWORD/DB from .env.

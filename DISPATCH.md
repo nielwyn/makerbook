@@ -43,3 +43,4 @@ Open follow-ups (need a decision before the 48 h soak; not yet assigned to a ste
 - F5 (09): npm audit flags SvelteKit 2 / cookie (1 high, 2 low); fixes need Kit 3. Static SPA, mostly server-side advisories. Revisit when moving to Kit 3.
 - F6 (09): dashboard chart starts empty — GET /api/candles only returns DB-stored candles; nothing backfills history. Needs an API/engine backfill (e.g. API persists `candle` events, or fetches klines on first subscribe).
 - F7 (09): no real-browser click-through yet (modal focus trap, banner, chart render); smoke was API-level via Node through the Vite proxy.
+- F8 (11): the testnet (live) market feed isn't wired to WsObserver (no lag or reconnect metrics for live). ml/train.py has never been run (no numpy, sklearn or skl2onnx here). There is no Rust↔Python feature-parity test. MlStrategy can stack buys while a passive buy is still open; only max_open_orders limits it.

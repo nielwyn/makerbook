@@ -18,5 +18,5 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 09 | 09-svelte-ui.md | dashboard, strategies, backtests, orders, kill switch | 08b | [x] |
 | 10a | 10a-rust-live-testnet.md | Binance testnet client, LiveExecutor, reconciliation, engine wiring | 07 | [x] |
 | 10b | 10b-go-web-credentials.md | AES-GCM credential storage, push to engine, settings page | 08b, 09 | [ ] |
-| 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08b | [ ] |
+| 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08b | [x] |
 | 12 | 12-deploy.md | docker-compose, env, Makefile | 07, 08b, 09 (+10a, 10b, 11) | [ ] |

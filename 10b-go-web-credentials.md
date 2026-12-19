@@ -9,6 +9,10 @@
 - Engine RPC SetExchangeCredentials exists since step 07 (testnet must be true).
 
 ## Context
+Notes from 08b/09/11:
+- Register /api/credentials routes through the router's `protect` helper in httpapi/router.go, so auth and metrics wrapping apply automatically.
+- Web (09): TypeScript only (01 §7). Use the existing lib/api.ts `api` client, lib/types.ts, ConfirmModal and fmt helpers; links use `resolve()` from $app/paths; decimals are sent as JSON strings. The checks from 09 apply: find *.js/*.mjs/*.cjs → empty; every .svelte has lang="ts".
+- Test DB for this step: container makerbook-pg on port 55432 (no other agent runs in parallel).
 - crypto.Box: key = base64-decode(MAKERBOOK_KEY_ENCRYPTION_KEY), must be exactly 32 bytes; required at API startup from this step (config.Load error otherwise). Seal(plaintext, aad) = nonce(12, crypto/rand) || AES-GCM ciphertext||tag; Open reverses; aad = credential id (16 UUID bytes). api_key and api_secret sealed separately.
 - POST /api/credentials: CredentialIn validated (exchange "binance", label 1..100, api_key/api_secret 16..256 chars, [A-Za-z0-9]); insert with testnet=true, key_version 1; then push. Response Credential (no key material). Unique (user, exchange, label) → 409.
 - GET lists Credential DTOs; DELETE /{id} removes the row → 204 (engine keeps keys until restart or next push; say so in the API response docs/comment).
