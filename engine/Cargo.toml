@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain"]
+members = ["crates/domain", "crates/market"]
 
 [workspace.package]
 edition = "2021"
@@ -16,3 +16,11 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 async-trait = "0.1"
 futures-core = "0.3"
+makerbook-domain = { path = "crates/domain" }
+futures-util = "0.3"
+tokio = { version = "1", default-features = false }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
