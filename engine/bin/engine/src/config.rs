@@ -1,0 +1,154 @@
+//! Engine configuration from `MAKERBOOK_*` environment variables (C8).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::{bail, Context};
+use makerbook_domain::{Decimal, FeeSchedule};
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:50051";
+const DEFAULT_FEE_BPS: &str = "10";
+const DEFAULT_DATA_DIR: &str = "./data";
+const DEFAULT_EVENT_BUFFER: usize = 10_000;
+
+/// Runtime configuration of the engine.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// gRPC listen address (MAKERBOOK_ENGINE_LISTEN).
+    pub listen: SocketAddr,
+    /// Live gate: `--live` flag AND MAKERBOOK_LIVE_ENABLED=true.
+    pub live_enabled: bool,
+    /// Default fees (MAKERBOOK_FEE_MAKER_BPS / MAKERBOOK_FEE_TAKER_BPS).
+    pub fees: FeeSchedule,
+    /// Historical data root (MAKERBOOK_DATA_DIR).
+    pub data_dir: PathBuf,
+    /// Number of events kept for StreamEvents resume (MAKERBOOK_EVENT_BUFFER).
+    pub event_buffer: usize,
+}
+
+impl EngineConfig {
+    /// Reads the process environment. `live_flag` = whether `--live` was passed.
+    pub fn from_env(live_flag: bool) -> anyhow::Result<Self> {
+        Self::from_lookup(live_flag, |k| std::env::var(k).ok())
+    }
+
+    /// Like [`EngineConfig::from_env`] with an injectable lookup (tests).
+    pub fn from_lookup(
+        live_flag: bool,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let listen_s = get("MAKERBOOK_ENGINE_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.into());
+        let listen: SocketAddr = listen_s
+            .parse()
+            .with_context(|| format!("MAKERBOOK_ENGINE_LISTEN: invalid address {listen_s:?}"))?;
+        let live_env = match get("MAKERBOOK_LIVE_ENABLED").as_deref().map(str::trim) {
+            None | Some("") | Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            Some(other) => bail!("MAKERBOOK_LIVE_ENABLED: expected true|false, got {other:?}"),
+        };
+        let fee = |name: &str| -> anyhow::Result<Decimal> {
+            let s = get(name).unwrap_or_else(|| DEFAULT_FEE_BPS.into());
+            let d = Decimal::from_str_exact(s.trim())
+                .map_err(|_| anyhow::anyhow!("{name}: invalid decimal {s:?}"))?;
+            if d < Decimal::ZERO {
+                bail!("{name}: must be >= 0, got {d}");
+            }
+            Ok(d)
+        };
+        let fees = FeeSchedule {
+            maker_bps: fee("MAKERBOOK_FEE_MAKER_BPS")?,
+            taker_bps: fee("MAKERBOOK_FEE_TAKER_BPS")?,
+        };
+        let data_dir =
+            PathBuf::from(get("MAKERBOOK_DATA_DIR").unwrap_or_else(|| DEFAULT_DATA_DIR.into()));
+        let event_buffer = match get("MAKERBOOK_EVENT_BUFFER") {
+            None => DEFAULT_EVENT_BUFFER,
+            Some(s) => {
+                let n: usize = s
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("MAKERBOOK_EVENT_BUFFER: invalid number {s:?}"))?;
+                if n == 0 {
+                    bail!("MAKERBOOK_EVENT_BUFFER must be >= 1");
+                }
+                n
+            }
+        };
+        Ok(Self {
+            listen,
+            live_enabled: live_flag && live_env,
+            fees,
+            data_dir,
+            event_buffer,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::collections::BTreeMap;
+
+    fn cfg(live: bool, vars: &[(&str, &str)]) -> anyhow::Result<EngineConfig> {
+        let m: BTreeMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        EngineConfig::from_lookup(live, |k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults() {
+        let c = cfg(false, &[]).unwrap();
+        assert_eq!(c.listen.to_string(), "127.0.0.1:50051");
+        assert!(!c.live_enabled);
+        assert_eq!(c.fees.maker_bps, dec!(10));
+        assert_eq!(c.fees.taker_bps, dec!(10));
+        assert_eq!(c.data_dir, PathBuf::from("./data"));
+        assert_eq!(c.event_buffer, 10_000);
+    }
+
+    #[test]
+    fn live_gate_needs_flag_and_env() {
+        assert!(!cfg(true, &[]).unwrap().live_enabled);
+        assert!(
+            !cfg(false, &[("MAKERBOOK_LIVE_ENABLED", "true")])
+                .unwrap()
+                .live_enabled
+        );
+        assert!(
+            !cfg(true, &[("MAKERBOOK_LIVE_ENABLED", "false")])
+                .unwrap()
+                .live_enabled
+        );
+        assert!(
+            cfg(true, &[("MAKERBOOK_LIVE_ENABLED", "true")])
+                .unwrap()
+                .live_enabled
+        );
+        assert!(cfg(true, &[("MAKERBOOK_LIVE_ENABLED", "yes")]).is_err());
+    }
+
+    #[test]
+    fn overrides_and_errors() {
+        let c = cfg(
+            false,
+            &[
+                ("MAKERBOOK_ENGINE_LISTEN", "0.0.0.0:6000"),
+                ("MAKERBOOK_FEE_MAKER_BPS", "7.5"),
+                ("MAKERBOOK_FEE_TAKER_BPS", "10.0"),
+                ("MAKERBOOK_DATA_DIR", "/tmp/x"),
+                ("MAKERBOOK_EVENT_BUFFER", "5"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.listen.port(), 6000);
+        assert_eq!(c.fees.maker_bps, dec!(7.5));
+        assert_eq!(c.event_buffer, 5);
+        assert!(cfg(false, &[("MAKERBOOK_FEE_MAKER_BPS", "ten")]).is_err());
+        assert!(cfg(false, &[("MAKERBOOK_FEE_TAKER_BPS", "-1")]).is_err());
+        assert!(cfg(false, &[("MAKERBOOK_ENGINE_LISTEN", "nope")]).is_err());
+        assert!(cfg(false, &[("MAKERBOOK_EVENT_BUFFER", "0")]).is_err());
+    }
+}
