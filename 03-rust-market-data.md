@@ -24,7 +24,7 @@ Fixtures (use verbatim):
 Parse numbers from strings with Decimal::from_str_exact. m = buyer_is_maker; x = closed; interval via Interval::from_str.
 
 Book sync (L = local update id):
-1. open stream, buffer diffs 2. fetch snapshot; if snapshot.last_update_id < first buffered U → refetch 3. drop diffs with u ≤ last_update_id 4. first remaining must have U ≤ last_update_id+1 ≤ u else resync 5. L = last_update_id; per diff: u ≤ L ignore; U > L+1 gap → resync; else apply (qty 0 removes), L = u 6. on Err(Disconnected) → resync from 1.
+1. open stream, buffer diffs 2. fetch snapshot; if snapshot.last_update_id + 1 < first buffered U → refetch 3. drop diffs with u ≤ last_update_id 4. first remaining must have U ≤ last_update_id+1 ≤ u else resync 5. L = last_update_id; per diff: u ≤ L ignore; U > L+1 gap → resync; else apply (qty 0 removes), L = u 6. on Err(Disconnected) → resync from 1.
 
 Reconnect: backoff 250 ms ×2 → max 30 s; reset after 60 s connected. 24 h server disconnect = normal reconnect. Keep reading so pongs flush. Exactly one Err(Disconnected) per outage, before the new connection's first event.
 
