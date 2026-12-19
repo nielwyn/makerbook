@@ -21,7 +21,7 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 11 | 11-observability-ml.md | Prometheus/Grafana, optional ONNX strategy | 07, 08b | [x] |
 | 12 | 12-deploy.md | docker-compose, env, Makefile | 07, 08b, 09 (+10a, 10b, 11) | [x] |
 | 13 | 13-followups-ownership-cursor.md | F1 live-order ownership, F3 compound cursor, F4, F9 | 12 | [x] |
-| 14 | 14-followups-backfill-observability.md | F6 candle backfill, F8 live-feed metrics, Grafana health + alerts | 13 | [ ] |
+| 14 | 14-followups-backfill-observability.md | F6 candle backfill, F8 live-feed metrics, Grafana health + alerts | 13 | [x] |
 
 ## Run
 1. `make env` creates `.env` with generated secrets (gitignored; the bootstrap login is in it).

@@ -56,4 +56,4 @@ Open follow-ups:
 - D-002 (testing, FIXED): nginx's default access log recorded `/api/ws?token=<JWT>`, so session tokens leaked into the web container logs. Fixed with a no-query log_format; smoke S-07 now scans every service. Before the fix S-07 failed with 18 token hits; after it passed with 0.
 - Staging and normal stack share image tags (makerbook-*:local); building one replaces the other's images.
   D-001 fix: api.ts onTokenChange listeners plus reactive state/auth.svelte.ts; KillSwitch reads auth.loggedIn. Before: e2e 1 failed / 9 passed on the old UI; after: 10/10, smoke 8/8.
-- D-004 (testing, open → step 14): engine ignores SIGTERM while API streams are open; Docker SIGKILLs it after 30 s (exit 137 twice in staging logs).
+- D-004 (testing, FIXED in step 14, staging check pending — SIGTERM with the API connected must exit 0, not 137): engine ignores SIGTERM while API streams are open; Docker SIGKILLs it after 30 s (exit 137 twice in staging logs).
