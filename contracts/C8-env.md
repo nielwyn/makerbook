@@ -1,0 +1,23 @@
+# C8 — Environment variables (name — user — default — note)
+- MAKERBOOK_MODE — api — paper — default mode of new strategies (paper|live)
+- MAKERBOOK_LIVE_ENABLED — engine — false — live gate part 2 (part 1 = `--live` flag)
+- MAKERBOOK_ENGINE_LISTEN — engine — 127.0.0.1:50051 — gRPC listen
+- MAKERBOOK_ENGINE_ADDR — api — 127.0.0.1:50051 — gRPC dial
+- MAKERBOOK_API_LISTEN — api — 127.0.0.1:8080
+- MAKERBOOK_DATABASE_URL — api — required
+- MAKERBOOK_TEST_DATABASE_URL — tests — unset → DB tests skip
+- MAKERBOOK_JWT_SECRET — api — required, ≥32 bytes
+- MAKERBOOK_KEY_ENCRYPTION_KEY — api — required from step 10 — base64 32 bytes, AES-256-GCM
+- MAKERBOOK_CORS_ORIGIN — api — http://localhost:5173
+- MAKERBOOK_BOOTSTRAP_EMAIL / _PASSWORD — api — unset — both set + no users → create user at startup
+- MAKERBOOK_FEE_MAKER_BPS / _TAKER_BPS — engine — 10 / 10 — decimal strings
+- MAKERBOOK_BINANCE_WS_URL — engine — wss://stream.binance.com:9443 — public market data
+- MAKERBOOK_BINANCE_REST_URL — engine — https://api.binance.com — public market-data endpoints only
+- MAKERBOOK_BINANCE_TESTNET_REST_URL — engine — https://testnet.binance.vision — trading; host must be testnet.binance.vision
+- MAKERBOOK_BINANCE_TESTNET_WS_URL — engine — wss://stream.testnet.binance.vision — user-data stream (step 10 verifies path)
+- MAKERBOOK_DATA_DIR — engine — ./data — historical dumps (step 05), gitignored
+- MAKERBOOK_EVENT_BUFFER — engine — 10000 — C4 rule 3
+- MAKERBOOK_LOG — engine, api — info
+- MAKERBOOK_LOG_FORMAT — engine, api — json (json|text)
+- MAKERBOOK_METRICS_LISTEN — engine, api — unset=off — Prometheus /metrics (step 11)
+New vars only if a step file names them.
