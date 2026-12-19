@@ -10,6 +10,7 @@
 
 ## Context
 Notes from 09/11:
+- From 10b: the API refuses to start without MAKERBOOK_KEY_ENCRYPTION_KEY (base64 that decodes to exactly 32 bytes). Put it in .env.example with a placeholder and a generation hint (`openssl rand -base64 32`), and pass it to the api service only. Engine SIGTERM waits until the API closes its streams, so stop the api first or use stop_grace_period.
 - Metrics: engine MAKERBOOK_METRICS_LISTEN=0.0.0.0:9100, api MAKERBOOK_METRICS_LISTEN=0.0.0.0:9101 (deploy/prometheus.yml already scrapes engine:9100 and api:9101). Add MAKERBOOK_METRICS_LISTEN to .env.example. Metrics ports are never published to the host.
 - Grafana: mount deploy/grafana/provisioning → /etc/grafana/provisioning and deploy/grafana/dashboards → /var/lib/grafana/dashboards (files from 11 exist).
 - Engine image: default build without the `ml` feature. The ml build is optional: `--features makerbook-strategy/ml` downloads ONNX Runtime at build time.
