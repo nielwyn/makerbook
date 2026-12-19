@@ -1,9 +1,8 @@
 # DISPATCH.md — for the dispatcher only (step agents don't read this)
 
-Order: 02 → A(03‖04) → B(05‖06) → 07 → 08 → C(09‖10‖11) → 12.
+Order: 02 → A(03‖04) → 06 → 05 → 07 → 08 → C(09‖10‖11) → 12. (05 reuses 06's RiskManager/OrderState so backtest ≡ live; no group B.)
 Parallel groups: each agent in its own git worktree (`git worktree add ../mb-NN -b step-NN`), merged in listed order:
 - A: 03, 04 — conflict: engine/Cargo.toml members/deps → merge 03 first
-- B: 05, 06 — engine/Cargo.toml → 05 first
 - C: 09, 10, 11 — 10 and 11 both touch engine/bin/engine/main.rs → 10 first
 
 Per step:
