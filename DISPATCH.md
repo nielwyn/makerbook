@@ -37,7 +37,7 @@ Step file template (terse; agents are the only readers):
 
 Dispatcher gotchas: the remote uses SHA-256 objects · jq is not installed (use python3) · prepend ~/go/bin to PATH · parallel agents need separate ports and DB containers · host port 5432 is held by an unrelated chronohook-db container and 8080 may be held by the user's llama-server (never stop either) · the frontend is TypeScript only.
 
-Follow-up status (2026-12-19, user approved the F1 and F3 contract changes): F1, F3, F4 and F9 → step 13. F2 declined (per-order cancel meets the 1 s budget). F10 done by the dispatcher (images pinned, Grafana refuses an empty password, README says localhost). F5–F8 open.
+Follow-up status (2026-12-19, user approved the F1 and F3 contract changes): F1, F3, F4 and F9 done in step 13 (merged). F2 declined (per-order cancel meets the 1 s budget). F10 done by the dispatcher (images pinned, Grafana refuses an empty password, README says localhost). F5–F8 open.
 Remaining user action: testnet keys → run the `#[ignore]` testnet tests, then the 48 h soak (procedure in the step 10b report: live DCA, 6-hourly DB vs exchange diff, ≥3 restarts each, kill switch < 1 s).
 
 Open follow-ups:
@@ -51,3 +51,4 @@ Open follow-ups:
 - F8 (11): the testnet (live) market feed isn't wired to WsObserver (no lag or reconnect metrics for live). ml/train.py has never been run (no numpy, sklearn or skl2onnx here). There is no Rust↔Python feature-parity test. MlStrategy can stack buys while a passive buy is still open; only max_open_orders limits it.
 - F9 (10b): rotating the encryption key leaves old credential rows unreadable; there's no re-encryption tool. testengine.Fake lacks SetExchangeCredentials.
 - F10 (12): compose secrets use ${VAR:-}, so an empty GRAFANA_ADMIN_PASSWORD falls back to Grafana's default admin login (Grafana is bound to 127.0.0.1, and `make env` always fills the password). CORS/WS origin is http://localhost:3000, so opening the UI at 127.0.0.1:3000 likely fails the WS origin check. prom/prometheus and grafana/grafana use :latest; pin them. The API host port is now MAKERBOOK_API_HOST_PORT (default 8080).
+- F11 (13): no index on fills (ts, id), so cursor pages slow down as fills grow; needs a new migration (schema change, needs approval). On SIGTERM, paper strategies cancel their open orders (they die with the process) while live orders stay open. After a restart, each live strategy start re-reconciles the symbol (one extra round of exchange calls).
