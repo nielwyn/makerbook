@@ -1,5 +1,5 @@
 # TEST-PLAN.agent.md — binding for test agents (human copy: TEST-PLAN.md)
-Status: DRAFT — do not execute until the user approves TEST-PLAN.md. Precedence: AGENTS.md > 01-conventions.md > this file.
+Status: ENV + SMOKE approved by the user (2026-12-20). Playwright (@playwright/test, chromium only) is an approved web devDependency. QUICK/LONG need separate approval. Precedence: AGENTS.md > 01-conventions.md > this file.
 
 ## Rules
 - Testnet only. Never set mainnet hosts. Live mode only in staging, via deploy/docker-compose.staging.yml. Never touch the default compose or the default config's MAKERBOOK_LIVE_ENABLED=false.

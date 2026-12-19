@@ -1,6 +1,6 @@
 # makerbook — Test plan (for people)
 
-Status: **draft, waiting for your review.** Nothing in this plan has been built or run yet.
+Status: **approved for the environment and smoke tier (2026-12-20); Playwright approved (Chromium only).** Quick and long tiers not started.
 Agent version: [TEST-PLAN.agent.md](TEST-PLAN.agent.md). Same plan, written as commands and pass/fail checks.
 
 ## 1. What this plan proves
