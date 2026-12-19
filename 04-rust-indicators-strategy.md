@@ -14,7 +14,7 @@ Crates makerbook-indicators (incremental EMA, RSI, ATR, VWAP in Decimal) and mak
 - RSI(n) Wilder: needs n+1 closes; first avg gain/loss = mean of first n changes; then avg = (prev·(n−1) + cur)/n; RSI = 100 − 100/(1 + g/l); l = 0 → 100; g = l = 0 → 50.
 - ATR(n) Wilder: TR = max(h−l, |h−prev_c|, |l−prev_c|); first TR = h−l; first ATR = mean of first n TRs; then Wilder smoothing.
 - VWAP: tp = (h+l+c)/3; Σ(tp·vol)/Σvol; reset when open_time_ms enters a new UTC day (Interval::D1.align); None while Σvol = 0.
-- RSI(14) reference closes: `44.34 44.09 44.15 43.61 44.33 44.83 45.10 45.42 45.84 46.08 45.89 46.03 45.61 46.28 46.28 46.00 46.03 46.41 46.22 45.64` → after 15th close ≈ 70.53, then 66.32, 66.55, 69.41, 66.36, 57.97 (±0.01).
+- RSI(14) reference: StockCharts Wilder sample at 4-dp closes (44.3389 44.0902 …) → after 15th close ≈ 70.53, then 66.32, 66.55, 69.41, 66.36, 57.97 (±0.01). The 2-dp rounded closes give ≈0.07 lower values; don't use them for this check. (Done in step 04: see reference_rsi14 in rsi.rs.)
 - Strategies ignore candles with wrong symbol/interval or open_time_ms ≤ last seen (return no signals).
 - Dca (warmup 0): count closed candles from 1; buy on candles 1, 1+n, 1+2n… while buys_emitted < max_buys (if set). Skip (still count) if ctx.open_orders > 0 or ctx.quote_balance < quote_amount. Signal: buy, QuoteAmount(quote_amount), limit_price = close·(1 − limit_offset_bps/10000) unrounded, passive, reason "dca buy #<k>" (k from 1), ts_ms = candle.close_time_ms. buys_emitted counts signals.
 - EmaCrossRsi (warmup max(slow, rsi_period+1)): update EMA fast/slow + RSI with close. No signal until all ready and a previous fast/slow pair exists. Up = prev_fast ≤ prev_slow && fast > slow; down = prev_fast ≥ prev_slow && fast < slow.
