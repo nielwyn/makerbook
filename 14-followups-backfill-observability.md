@@ -1,4 +1,4 @@
-# Step 14 — Follow-ups: candle backfill (F6), live-feed metrics (F8), Grafana health row + alerts
+# Step 14 — Follow-ups: candle backfill (F6), live-feed metrics (F8), Grafana health row + alerts, clean engine shutdown (D-004)
 
 ## Goal
 The dashboard chart shows history immediately (F6). The live testnet market feed reports ws lag and reconnects like the public feed (F8). Grafana has a "Health" row and provisioned alert rules for the signals that matter.
@@ -39,6 +39,11 @@ The dashboard chart shows history immediately (F6). The live testnet market feed
     5. ws lag p99 > 2 s for 5 m
   - No contact point with real addresses. Rules only; notifications are the user's later choice.
   - Mount that folder in deploy/docker-compose.yml only if the existing provisioning mount doesn't already cover it.
+- **D-004 engine shutdown:** on SIGTERM the engine logs "shutdown signal received" but never exits: tonic's graceful shutdown waits for the open server-streaming RPCs (the API's StreamEvents/StreamMarket never end), so Docker SIGKILLs it after the grace period (exit 137, seen twice in staging).
+  - Fix: on the shutdown signal, end every open server stream: complete them with an `UNAVAILABLE` "engine shutting down" status, or drop their senders. Then run `Engine::shutdown()` and serve returns.
+  - Bound it: if anything still hangs after 5 s, exit anyway and log what was pending.
+  - Test: integration test with an open StreamEvents and StreamMarket client; trigger shutdown → the server future completes within 2 s, and the client stream ends with UNAVAILABLE.
+  - Live orders are still never cancelled on shutdown (F4).
 - Web is TypeScript only (01 §7).
 
 ## Files
@@ -57,7 +62,8 @@ The dashboard chart shows history immediately (F6). The live testnet market feed
    - `docker run -d --name mb14-grafana -p 127.0.0.1:3201:3000 -v $PWD/deploy/grafana/provisioning:/etc/grafana/provisioning:ro -v $PWD/deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro -e GF_SECURITY_ADMIN_PASSWORD=<random> grafana/grafana:13.4.0`
    - Then the provisioning API lists 5 rules, the dashboard loads, and the Grafana log has no provisioning errors. Then `docker rm -f mb14-grafana`.
    - Prometheus won't be reachable from it; that's fine.
-6. Full checks.
+6. D-004 shutdown fix + test.
+7. Full checks.
 
 ## Acceptance
 ```
