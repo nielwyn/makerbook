@@ -21,7 +21,7 @@ Replay loop (per 1m candle c, in order):
 1. Fill phase: SimFills against c for every open order (rules below). For each fill: OrderState.apply_fill, Position.apply_fill, quote balance (buy: −(notional + fee); sell: +(notional − fee)), strategy.on_fill, record fill (seq from 0).
 2. Aggregate: CandleAggregator(target interval).push(c). If it emits closed target candle k:
    a. mark = k.close; equity = quote_balance + position.qty·mark; push EquityPoint(k.close_time_ms, equity); risk.on_mark(equity, k.close_time_ms) (breach → stop emitting new buy orders; sells still allowed via RiskManager rules).
-   b. Synthetic tob: bid = ask = k.close, qty = 10^9, ts = k.close_time_ms.
+   b. Synthetic tob: bid = k.close − rules.tick_size, ask = k.close + rules.tick_size (one-tick spread so passive orders at the bid rest instead of crossing), qty = 10^9, ts = k.close_time_ms.
    c. signals = strategy.on_candle(k, ctx{position, quote_balance − reserved, tob, open_orders}).
    d. each signal → risk.check(RiskInput{.., quote_available = quote_balance − OrderState.open_buy_reserved_quote(), mark_price = mark}, ClientOrderId::deterministic(run_id, next_seq), Mode::Backtest, k.close_time_ms); Ok → OrderState.insert + transition New; Err → count rejection (no order).
 3. Lookahead guard: an order created at time T may only fill on 1m candles with open_time_ms > T.
