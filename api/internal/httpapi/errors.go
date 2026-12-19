@@ -45,6 +45,10 @@ func badRequest(w http.ResponseWriter, msg string) {
 	writeError(w, http.StatusBadRequest, codeBadRequest, msg)
 }
 
+func invalidCursor(w http.ResponseWriter) {
+	writeError(w, http.StatusBadRequest, codeBadRequest, "invalid cursor")
+}
+
 func notFound(w http.ResponseWriter, what string) {
 	writeError(w, http.StatusNotFound, codeNotFound, what+" not found")
 }

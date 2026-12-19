@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,18 +17,34 @@ const (
 	maxLimit     = 500
 )
 
-// pageParams parses ?limit (default 100, clamped to 500) and ?before_ms.
-func pageParams(q url.Values) (int, *int64, error) {
+// pageParams parses ?limit (default 100, clamped to 500) and the opaque ?cursor ("" = first
+// page). The cursor is only checked for shape here; the store rejects a wrong key type.
+func pageParams(q url.Values) (int, string, error) {
 	limit := defaultLimit
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
-			return 0, nil, fmt.Errorf("invalid limit %q", v)
+			return 0, "", fmt.Errorf("invalid limit %q", v)
 		}
 		limit = min(n, maxLimit)
 	}
-	before, err := optInt64(q, "before_ms")
-	return limit, before, err
+	cursor := q.Get("cursor")
+	if cursor != "" {
+		if _, _, err := store.DecodeCursor(cursor); err != nil {
+			return 0, "", err
+		}
+	}
+	return limit, cursor, nil
+}
+
+// pageError answers a bad page parameter with 400 bad_request (C7); an invalid cursor gets a
+// fixed message so the cursor is never echoed back.
+func pageError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrInvalidCursor) {
+		invalidCursor(w)
+		return
+	}
+	badRequest(w, err.Error())
 }
 
 func optInt64(q url.Values, name string) (*int64, error) {
@@ -56,9 +73,9 @@ func optUUID(q url.Values, name string) (*uuid.UUID, error) {
 
 func (a *api) listOrders(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, before, err := pageParams(q)
+	limit, cursor, err := pageParams(q)
 	if err != nil {
-		badRequest(w, err.Error())
+		pageError(w, err)
 		return
 	}
 	sid, err := optUUID(q, "strategy_id")
@@ -71,7 +88,11 @@ func (a *api) listOrders(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, fmt.Sprintf("invalid status %q", st))
 		return
 	}
-	out, next, err := a.Store.ListOrders(r.Context(), userID(r), store.OrderFilter{StrategyID: sid, Status: st, Limit: limit, BeforeMs: before})
+	out, next, err := a.Store.ListOrders(r.Context(), userID(r), store.OrderFilter{StrategyID: sid, Status: st, Limit: limit, Cursor: cursor})
+	if errors.Is(err, store.ErrInvalidCursor) {
+		invalidCursor(w)
+		return
+	}
 	if err != nil {
 		internal(w, a.Log, r, "list orders", err)
 		return
@@ -81,9 +102,9 @@ func (a *api) listOrders(w http.ResponseWriter, r *http.Request) {
 
 func (a *api) listFills(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, before, err := pageParams(q)
+	limit, cursor, err := pageParams(q)
 	if err != nil {
-		badRequest(w, err.Error())
+		pageError(w, err)
 		return
 	}
 	sid, err := optUUID(q, "strategy_id")
@@ -91,7 +112,11 @@ func (a *api) listFills(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err.Error())
 		return
 	}
-	out, next, err := a.Store.ListFills(r.Context(), userID(r), store.FillFilter{StrategyID: sid, Limit: limit, BeforeMs: before})
+	out, next, err := a.Store.ListFills(r.Context(), userID(r), store.FillFilter{StrategyID: sid, Limit: limit, Cursor: cursor})
+	if errors.Is(err, store.ErrInvalidCursor) {
+		invalidCursor(w)
+		return
+	}
 	if err != nil {
 		internal(w, a.Log, r, "list fills", err)
 		return

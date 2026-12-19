@@ -394,19 +394,28 @@ func (q *Queries) ListBacktestFills(ctx context.Context, arg ListBacktestFillsPa
 const listBacktests = `-- name: ListBacktests :many
 SELECT id, user_id, kind, symbol, interval, params, risk_limits, start_time, end_time, initial_quote, fee_maker_bps, fee_taker_bps, slippage_bps, status, processed_candles, total_candles, metrics, error, created_at, started_at, finished_at FROM backtest_runs
 WHERE user_id = $1
-  AND ($2::timestamptz IS NULL OR created_at < $2::timestamptz)
-ORDER BY created_at DESC, id DESC
-LIMIT $3
+  -- created_at comes from now() (microseconds); cursors carry milliseconds, so compare and
+  -- order on the millisecond value.
+  AND ($2::timestamptz IS NULL
+       OR (date_trunc('milliseconds', created_at), id) < ($2::timestamptz, $3::uuid))
+ORDER BY date_trunc('milliseconds', created_at) DESC, id DESC
+LIMIT $4
 `
 
 type ListBacktestsParams struct {
-	UserID uuid.UUID
-	Before pgtype.Timestamptz
-	Lim    int32
+	UserID   uuid.UUID
+	CursorTs pgtype.Timestamptz
+	CursorPk uuid.NullUUID
+	Lim      int32
 }
 
 func (q *Queries) ListBacktests(ctx context.Context, arg ListBacktestsParams) ([]BacktestRun, error) {
-	rows, err := q.db.Query(ctx, listBacktests, arg.UserID, arg.Before, arg.Lim)
+	rows, err := q.db.Query(ctx, listBacktests,
+		arg.UserID,
+		arg.CursorTs,
+		arg.CursorPk,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}

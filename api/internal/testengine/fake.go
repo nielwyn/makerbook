@@ -1,16 +1,19 @@
 // Package testengine is an in-process fake EngineService for tests: it listens on 127.0.0.1:0 and
-// is fully scriptable (events, status, StartStrategy results, backtest and market streams).
+// is fully scriptable (events, status, StartStrategy results, backtest and market streams) and
+// records SetExchangeCredentials calls.
 // It also offers a fresh-schema test Store helper. Never used by production code.
 package testengine
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -26,6 +29,25 @@ type EventsCall struct {
 	RunID    string
 	AfterSeq uint64
 }
+
+// CredentialsCall records one SetExchangeCredentials request. The key material is kept only so
+// tests can compare it; String (used by %v and %+v) redacts it, so it never reaches a log.
+type CredentialsCall struct {
+	Exchange  string
+	Testnet   bool
+	APIKey    string
+	APISecret string
+	// Deadline is the time left on the call's deadline when it arrived (0 = none).
+	Deadline time.Duration
+}
+
+// String prints the call with the key material redacted.
+func (c CredentialsCall) String() string {
+	return fmt.Sprintf("CredentialsCall{Exchange:%s Testnet:%t APIKey:*** APISecret:*** Deadline:%v}", c.Exchange, c.Testnet, c.Deadline)
+}
+
+// GoString redacts like String (for %#v).
+func (c CredentialsCall) GoString() string { return c.String() }
 
 // MarketKey identifies a market stream.
 type MarketKey struct {
@@ -67,6 +89,8 @@ type Fake struct {
 	markets     map[MarketKey]int
 	marketFeed  map[MarketKey]chan *enginepb.MarketUpdate
 	backtests   []*enginepb.RunBacktestRequest
+	creds       []CredentialsCall
+	credsErr    error
 }
 
 // Start launches a fake on 127.0.0.1:0, stopped on test cleanup.
@@ -191,6 +215,22 @@ func (f *Fake) Backtests() []*enginepb.RunBacktestRequest {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]*enginepb.RunBacktestRequest(nil), f.backtests...)
+}
+
+// CredentialsCalls returns every SetExchangeCredentials request (key material included, for
+// comparison only; never log it).
+func (f *Fake) CredentialsCalls() []CredentialsCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]CredentialsCall(nil), f.creds...)
+}
+
+// SetCredentialsError makes SetExchangeCredentials fail with err (nil = succeed). Calls are
+// recorded either way.
+func (f *Fake) SetCredentialsError(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.credsErr = err
 }
 
 // MarketStreams returns the number of open StreamMarket calls for (symbol, interval).
@@ -322,6 +362,23 @@ func (f *Fake) Resume(_ context.Context, r *enginepb.ResumeRequest) (*enginepb.R
 	f.resumes = append(f.resumes, r.GetReason())
 	f.halted = false
 	return &enginepb.ResumeResponse{}, nil
+}
+
+// SetExchangeCredentials records the request and answers with SetCredentialsError's error.
+func (f *Fake) SetExchangeCredentials(ctx context.Context, r *enginepb.SetExchangeCredentialsRequest) (*enginepb.SetExchangeCredentialsResponse, error) {
+	var d time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		d = time.Until(dl)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.creds = append(f.creds, CredentialsCall{
+		Exchange: r.GetExchange(), Testnet: r.GetTestnet(), APIKey: r.GetApiKey(), APISecret: r.GetApiSecret(), Deadline: d,
+	})
+	if f.credsErr != nil {
+		return nil, f.credsErr
+	}
+	return &enginepb.SetExchangeCredentialsResponse{}, nil
 }
 
 // RunBacktest answers via BacktestFunc or a short default run.

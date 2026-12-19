@@ -186,7 +186,7 @@ func TestClientRoundTrip(t *testing.T) {
 		t.Fatalf("market %v %v", u, err)
 	}
 	err = c.SetExchangeCredentials(ctx, &enginepb.SetExchangeCredentialsRequest{Exchange: "binance", Testnet: true})
-	if status.Code(err) != codes.Unimplemented {
+	if err != nil || len(f.CredentialsCalls()) != 1 {
 		t.Fatalf("credentials: %v", err)
 	}
 }

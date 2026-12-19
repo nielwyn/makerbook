@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -46,45 +47,6 @@ func (l *lockedBuf) String() string {
 	return l.b.String()
 }
 
-// credPush is one recorded SetExchangeCredentials call.
-type credPush struct {
-	exchange, key, secret string
-	testnet               bool
-	deadline              time.Duration
-}
-
-// credRecorder is the fake engine plus SetExchangeCredentials recording (the fake leaves that RPC
-// unimplemented).
-type credRecorder struct {
-	*Client
-	mu     sync.Mutex
-	pushes []credPush
-	err    error
-}
-
-func (r *credRecorder) SetExchangeCredentials(ctx context.Context, req *enginepb.SetExchangeCredentialsRequest) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var d time.Duration
-	if dl, ok := ctx.Deadline(); ok {
-		d = time.Until(dl)
-	}
-	r.pushes = append(r.pushes, credPush{exchange: req.GetExchange(), key: req.GetApiKey(), secret: req.GetApiSecret(), testnet: req.GetTestnet(), deadline: d})
-	return r.err
-}
-
-func (r *credRecorder) setErr(err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.err = err
-}
-
-func (r *credRecorder) all() []credPush {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]credPush(nil), r.pushes...)
-}
-
 func newBox(t *testing.T, fill byte) *crypto.Box {
 	t.Helper()
 	b, err := crypto.NewBox(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{fill}, crypto.KeySize)))
@@ -123,63 +85,71 @@ func noSecrets(t *testing.T, what, s string) {
 
 func TestPushCredentials(t *testing.T) {
 	s := testengine.NewStore(t)
-	_, c := dialFake(t)
-	rec := &credRecorder{Client: c}
+	f, c := dialFake(t)
 	box := newBox(t, 0x21)
 	user := testengine.SeedUser(t, s, "u@example.com", "pw-123456")
 	ctx := context.Background()
 
-	if err := PushCredentials(ctx, rec, s, box, user); !errors.Is(err, store.ErrNotFound) {
+	if err := PushCredentials(ctx, c, s, box, user); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("no credential: %v", err)
 	}
-	if err := PushCredentials(ctx, rec, s, nil, user); err == nil {
+	if err := PushCredentials(ctx, c, s, nil, user); err == nil {
 		t.Fatal("nil box accepted")
 	}
 	storeCredential(t, s, box, user, "new", fakeAPIKey, fakeAPISecret)
 
-	if err := PushCredentials(ctx, rec, s, box, user); err != nil {
+	if err := PushCredentials(ctx, c, s, box, user); err != nil {
 		t.Fatal(err)
 	}
-	got := rec.all()
+	got := f.CredentialsCalls()
 	if len(got) != 1 {
 		t.Fatalf("pushes %d", len(got))
 	}
 	p := got[0]
-	if p.exchange != "binance" || !p.testnet || p.key != fakeAPIKey || p.secret != fakeAPISecret {
-		t.Fatalf("push exchange=%q testnet=%t (key/secret match: %t/%t)", p.exchange, p.testnet, p.key == fakeAPIKey, p.secret == fakeAPISecret)
+	if p.Exchange != "binance" || !p.Testnet || p.APIKey != fakeAPIKey || p.APISecret != fakeAPISecret {
+		t.Fatalf("push %v (key/secret match: %t/%t)", p, p.APIKey == fakeAPIKey, p.APISecret == fakeAPISecret)
 	}
-	if p.deadline <= 0 || p.deadline > credentialsTimeout {
-		t.Fatalf("deadline %v", p.deadline)
+	noSecrets(t, "recorded call", fmt.Sprintf("%v %+v %#v", p, p, p))
+	if p.Deadline <= 0 || p.Deadline > credentialsTimeout {
+		t.Fatalf("deadline %v", p.Deadline)
 	}
 
 	// Another user's credentials are not pushed.
 	other := uuid.New()
-	if err := PushCredentials(ctx, rec, s, box, other); !errors.Is(err, store.ErrNotFound) {
+	if err := PushCredentials(ctx, c, s, box, other); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("other user: %v", err)
 	}
 
 	// Engine failure: wrapped, carries the status code, no key material.
-	rec.setErr(status.Error(codes.InvalidArgument, "testnet must be true"))
-	err := PushCredentials(ctx, rec, s, box, user)
+	f.SetCredentialsError(status.Error(codes.InvalidArgument, "testnet must be true"))
+	err := PushCredentials(ctx, c, s, box, user)
 	if status.Code(errors.Unwrap(err)) != codes.InvalidArgument {
 		t.Fatalf("engine error %v", err)
 	}
 	noSecrets(t, "engine error", err.Error())
 
 	// Wrong box: decrypt fails, nothing pushed, no key material.
-	rec.setErr(nil)
-	n := len(rec.all())
-	err = PushCredentials(ctx, rec, s, newBox(t, 0x22), user)
-	if !errors.Is(err, crypto.ErrOpen) || len(rec.all()) != n {
-		t.Fatalf("wrong box: %v pushes %d", err, len(rec.all()))
+	f.SetCredentialsError(nil)
+	n := len(f.CredentialsCalls())
+	err = PushCredentials(ctx, c, s, newBox(t, 0x22), user)
+	if !errors.Is(err, crypto.ErrOpen) || len(f.CredentialsCalls()) != n {
+		t.Fatalf("wrong box: %v pushes %d", err, len(f.CredentialsCalls()))
 	}
 	noSecrets(t, "decrypt error", err.Error())
 }
 
-func TestClientSetExchangeCredentialsUnimplementedOnFake(t *testing.T) {
-	_, c := dialFake(t)
-	err := c.SetExchangeCredentials(context.Background(), &enginepb.SetExchangeCredentialsRequest{Exchange: "binance", Testnet: true})
-	if status.Code(err) != codes.Unimplemented {
+func TestClientSetExchangeCredentialsRecordedByFake(t *testing.T) {
+	f, c := dialFake(t)
+	err := c.SetExchangeCredentials(context.Background(), &enginepb.SetExchangeCredentialsRequest{Exchange: "binance", Testnet: true, ApiKey: fakeAPIKey, ApiSecret: fakeAPISecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := f.CredentialsCalls(); len(calls) != 1 || calls[0].Exchange != "binance" || !calls[0].Testnet {
+		t.Fatalf("calls %v", calls)
+	}
+	f.SetCredentialsError(status.Error(codes.Unavailable, "down"))
+	err = c.SetExchangeCredentials(context.Background(), &enginepb.SetExchangeCredentialsRequest{Exchange: "binance", Testnet: true})
+	if status.Code(err) != codes.Unavailable || len(f.CredentialsCalls()) != 2 {
 		t.Fatalf("err %v", err)
 	}
 }
@@ -219,12 +189,11 @@ func TestStatusTrackerOnConnect(t *testing.T) {
 func TestCredentialPusherOnConnectAndReconnect(t *testing.T) {
 	s := testengine.NewStore(t)
 	f, c := dialFake(t)
-	rec := &credRecorder{Client: c}
 	box := newBox(t, 0x31)
 	user := testengine.SeedUser(t, s, "u@example.com", "pw-123456")
 	logs := &lockedBuf{}
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	p := NewCredentialPusher(rec, s, box, log)
+	p := NewCredentialPusher(c, s, box, log)
 
 	// Nothing stored yet: Push is a logged no-op.
 	if err := p.Push(context.Background(), uuid.Nil); !errors.Is(err, store.ErrNotFound) {
@@ -236,8 +205,8 @@ func TestCredentialPusherOnConnectAndReconnect(t *testing.T) {
 	if err := p.Push(context.Background(), user); err != nil {
 		t.Fatal(err)
 	}
-	if len(rec.all()) != 1 {
-		t.Fatalf("pushes %d", len(rec.all()))
+	if len(f.CredentialsCalls()) != 1 {
+		t.Fatalf("pushes %d", len(f.CredentialsCalls()))
 	}
 
 	tr := NewStatusTracker()
@@ -245,18 +214,18 @@ func TestCredentialPusherOnConnectAndReconnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tr.OnConnect(p.Hook(ctx))
-	go runStatusPoller(ctx, rec, tr, w.hub, 20*time.Millisecond)
-	waitFor(t, "push on connect", func() bool { return len(rec.all()) == 2 })
+	go runStatusPoller(ctx, c, tr, w.hub, 20*time.Millisecond)
+	waitFor(t, "push on connect", func() bool { return len(f.CredentialsCalls()) == 2 })
 
 	f.Restart() // new engine run id → push again
-	waitFor(t, "push on engine restart", func() bool { return len(rec.all()) == 3 })
+	waitFor(t, "push on engine restart", func() bool { return len(f.CredentialsCalls()) == 3 })
 
 	f.SetStatus(nil, status.Error(codes.Unavailable, "down"))
 	waitFor(t, "disconnect", func() bool { return !tr.Get().Connected })
 	f.SetStatus(nil, nil)
-	waitFor(t, "push on reconnect", func() bool { return len(rec.all()) == 4 })
-	for _, push := range rec.all() {
-		if push.key != fakeAPIKey || push.secret != fakeAPISecret || !push.testnet {
+	waitFor(t, "push on reconnect", func() bool { return len(f.CredentialsCalls()) == 4 })
+	for _, push := range f.CredentialsCalls() {
+		if push.APIKey != fakeAPIKey || push.APISecret != fakeAPISecret || !push.Testnet {
 			t.Fatal("wrong credential pushed")
 		}
 	}
@@ -269,19 +238,18 @@ func TestCredentialPusherOnConnectAndReconnect(t *testing.T) {
 
 func TestCredentialPusherDecryptFailureLoggedWithoutSecrets(t *testing.T) {
 	s := testengine.NewStore(t)
-	_, c := dialFake(t)
-	rec := &credRecorder{Client: c}
+	f, c := dialFake(t)
 	user := testengine.SeedUser(t, s, "u@example.com", "pw-123456")
 	storeCredential(t, s, newBox(t, 0x41), user, "main", fakeAPIKey, fakeAPISecret)
 	logs := &lockedBuf{}
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	p := NewCredentialPusher(rec, s, newBox(t, 0x42), log) // wrong key
+	p := NewCredentialPusher(c, s, newBox(t, 0x42), log) // wrong key
 
 	err := p.Push(context.Background(), uuid.Nil)
 	if !errors.Is(err, crypto.ErrOpen) {
 		t.Fatalf("err %v", err)
 	}
-	if len(rec.all()) != 0 {
+	if len(f.CredentialsCalls()) != 0 {
 		t.Fatal("pushed despite decrypt failure")
 	}
 	out := logs.String()

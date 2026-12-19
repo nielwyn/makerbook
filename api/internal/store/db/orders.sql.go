@@ -92,6 +92,37 @@ func (q *Queries) InsertOrder(ctx context.Context, arg InsertOrderParams) (int64
 	return result.RowsAffected(), nil
 }
 
+const listOpenClientOrderIDs = `-- name: ListOpenClientOrderIDs :many
+SELECT client_order_id, status FROM orders
+WHERE strategy_id = $1 AND status IN ('pending_new', 'new', 'partially_filled')
+ORDER BY client_order_id
+`
+
+type ListOpenClientOrderIDsRow struct {
+	ClientOrderID string
+	Status        string
+}
+
+func (q *Queries) ListOpenClientOrderIDs(ctx context.Context, strategyID uuid.NullUUID) ([]ListOpenClientOrderIDsRow, error) {
+	rows, err := q.db.Query(ctx, listOpenClientOrderIDs, strategyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenClientOrderIDsRow
+	for rows.Next() {
+		var i ListOpenClientOrderIDsRow
+		if err := rows.Scan(&i.ClientOrderID, &i.Status); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOpenOrderIDs = `-- name: ListOpenOrderIDs :many
 SELECT client_order_id FROM orders
 WHERE status IN ('pending_new', 'new', 'partially_filled')
@@ -124,16 +155,18 @@ JOIN strategies s ON s.id = o.strategy_id
 WHERE s.user_id = $1
   AND ($2::uuid IS NULL OR o.strategy_id = $2::uuid)
   AND ($3::text IS NULL OR o.status = $3::text)
-  AND ($4::timestamptz IS NULL OR o.created_at < $4::timestamptz)
+  AND ($4::timestamptz IS NULL
+       OR (o.created_at, o.client_order_id) < ($4::timestamptz, $5::text))
 ORDER BY o.created_at DESC, o.client_order_id DESC
-LIMIT $5
+LIMIT $6
 `
 
 type ListOrdersParams struct {
 	UserID     uuid.UUID
 	StrategyID uuid.NullUUID
 	Status     pgtype.Text
-	Before     pgtype.Timestamptz
+	CursorTs   pgtype.Timestamptz
+	CursorPk   pgtype.Text
 	Lim        int32
 }
 
@@ -142,7 +175,8 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]Order
 		arg.UserID,
 		arg.StrategyID,
 		arg.Status,
-		arg.Before,
+		arg.CursorTs,
+		arg.CursorPk,
 		arg.Lim,
 	)
 	if err != nil {

@@ -48,11 +48,11 @@ func TestListOrdersFillsPositionsPagination(t *testing.T) {
 	}
 	// page by 2: each created_ms group holds one order of a and one of b
 	items, next, err := s.ListOrders(ctx, user, OrderFilter{Limit: 2})
-	if err != nil || len(items) != 2 || next == nil || *next != 5000 || items[0].CreatedMs != 5000 {
+	if err != nil || len(items) != 2 || next == nil || *next != EncodeCursor(5000, items[1].ClientOrderID) || items[0].CreatedMs != 5000 {
 		t.Fatalf("page1 %v %v %v", items, next, err)
 	}
-	items, next, _ = s.ListOrders(ctx, user, OrderFilter{Limit: 2, BeforeMs: next})
-	if len(items) != 2 || items[0].CreatedMs != 4000 || *next != 4000 {
+	items, next, _ = s.ListOrders(ctx, user, OrderFilter{Limit: 2, Cursor: *next})
+	if len(items) != 2 || items[0].CreatedMs != 4000 || *next != EncodeCursor(4000, items[1].ClientOrderID) {
 		t.Fatalf("page2 %v", items)
 	}
 	all, next, _ := s.ListOrders(ctx, user, OrderFilter{})
@@ -78,10 +78,13 @@ func TestListOrdersFillsPositionsPagination(t *testing.T) {
 	}
 
 	fills, next, err := s.ListFills(ctx, user, FillFilter{Limit: 2})
-	if err != nil || len(fills) != 2 || fills[0].TsMs != 5001 || *next != 5001 || fills[0].Liquidity != "taker" {
+	if err != nil || len(fills) != 2 || fills[0].TsMs != 5001 || next == nil || fills[0].Liquidity != "taker" {
 		t.Fatalf("fills %v %v %v", fills, next, err)
 	}
-	fills, next, _ = s.ListFills(ctx, user, FillFilter{StrategyID: &b.ID, BeforeMs: next})
+	if ms, _, err := DecodeCursor(*next); err != nil || ms != 5001 {
+		t.Fatalf("fill cursor %v %v", ms, err)
+	}
+	fills, next, _ = s.ListFills(ctx, user, FillFilter{StrategyID: &b.ID, Cursor: *next})
 	if len(fills) != 4 || next != nil {
 		t.Fatalf("fills b %d", len(fills))
 	}

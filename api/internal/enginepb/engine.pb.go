@@ -2126,6 +2126,10 @@ type StartStrategyRequest struct {
 	RiskLimits          *RiskLimits            `protobuf:"bytes,7,opt,name=risk_limits,json=riskLimits,proto3" json:"risk_limits,omitempty"`
 	InitialQuoteBalance string                 `protobuf:"bytes,8,opt,name=initial_quote_balance,json=initialQuoteBalance,proto3" json:"initial_quote_balance,omitempty"`
 	InitialPosition     *Position              `protobuf:"bytes,9,opt,name=initial_position,json=initialPosition,proto3,oneof" json:"initial_position,omitempty"` // restored state from the DB; absent = flat
+	// client_order_ids of this strategy's orders that the DB holds as open (pending_new|new|partially_filled).
+	// MODE_LIVE: on reconcile, exchange orders with these ids are owned by this strategy and their
+	// updates/fills are emitted with its strategy_id. Ignored in MODE_PAPER. Unknown ids are ignored.
+	OwnedClientOrderIds []string `protobuf:"bytes,10,rep,name=owned_client_order_ids,json=ownedClientOrderIds,proto3" json:"owned_client_order_ids,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -2219,6 +2223,13 @@ func (x *StartStrategyRequest) GetInitialQuoteBalance() string {
 func (x *StartStrategyRequest) GetInitialPosition() *Position {
 	if x != nil {
 		return x.InitialPosition
+	}
+	return nil
+}
+
+func (x *StartStrategyRequest) GetOwnedClientOrderIds() []string {
+	if x != nil {
+		return x.OwnedClientOrderIds
 	}
 	return nil
 }
@@ -3590,7 +3601,7 @@ const file_engine_proto_rawDesc = "" +
 	"\rrisk_rejected\x18\x0f \x01(\v2!.makerbook.engine.v1.RiskRejectedH\x00R\friskRejected\x125\n" +
 	"\x06halted\x18\x10 \x01(\v2\x1b.makerbook.engine.v1.HaltedH\x00R\x06halted\x128\n" +
 	"\aresumed\x18\x11 \x01(\v2\x1c.makerbook.engine.v1.ResumedH\x00R\aresumedB\a\n" +
-	"\x05event\"\xeb\x03\n" +
+	"\x05event\"\xa0\x04\n" +
 	"\x14StartStrategyRequest\x12\x1f\n" +
 	"\vstrategy_id\x18\x01 \x01(\tR\n" +
 	"strategyId\x125\n" +
@@ -3603,7 +3614,9 @@ const file_engine_proto_rawDesc = "" +
 	"\vrisk_limits\x18\a \x01(\v2\x1f.makerbook.engine.v1.RiskLimitsR\n" +
 	"riskLimits\x122\n" +
 	"\x15initial_quote_balance\x18\b \x01(\tR\x13initialQuoteBalance\x12M\n" +
-	"\x10initial_position\x18\t \x01(\v2\x1d.makerbook.engine.v1.PositionH\x00R\x0finitialPosition\x88\x01\x01B\x13\n" +
+	"\x10initial_position\x18\t \x01(\v2\x1d.makerbook.engine.v1.PositionH\x00R\x0finitialPosition\x88\x01\x01\x123\n" +
+	"\x16owned_client_order_ids\x18\n" +
+	" \x03(\tR\x13ownedClientOrderIdsB\x13\n" +
 	"\x11_initial_position\"Q\n" +
 	"\x15StartStrategyResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".makerbook.engine.v1.StrategyStateR\x05state\"d\n" +

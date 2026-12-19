@@ -28,12 +28,16 @@ func (a *api) createBacktest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) listBacktests(w http.ResponseWriter, r *http.Request) {
-	limit, before, err := pageParams(r.URL.Query())
+	limit, cursor, err := pageParams(r.URL.Query())
 	if err != nil {
-		badRequest(w, err.Error())
+		pageError(w, err)
 		return
 	}
-	out, next, err := a.Store.ListBacktests(r.Context(), userID(r), limit, before)
+	out, next, err := a.Store.ListBacktests(r.Context(), userID(r), limit, cursor)
+	if errors.Is(err, store.ErrInvalidCursor) {
+		invalidCursor(w)
+		return
+	}
 	if err != nil {
 		internal(w, a.Log, r, "list backtests", err)
 		return

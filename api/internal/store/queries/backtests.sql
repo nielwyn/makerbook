@@ -13,8 +13,11 @@ SELECT * FROM backtest_runs WHERE id = $1;
 -- name: ListBacktests :many
 SELECT * FROM backtest_runs
 WHERE user_id = sqlc.arg(user_id)
-  AND (sqlc.narg(before)::timestamptz IS NULL OR created_at < sqlc.narg(before)::timestamptz)
-ORDER BY created_at DESC, id DESC
+  -- created_at comes from now() (microseconds); cursors carry milliseconds, so compare and
+  -- order on the millisecond value.
+  AND (sqlc.narg(cursor_ts)::timestamptz IS NULL
+       OR (date_trunc('milliseconds', created_at), id) < (sqlc.narg(cursor_ts)::timestamptz, sqlc.narg(cursor_pk)::uuid))
+ORDER BY date_trunc('milliseconds', created_at) DESC, id DESC
 LIMIT sqlc.arg(lim);
 
 -- name: ClaimQueuedBacktest :one

@@ -181,15 +181,15 @@ export const api = {
 				body: { cancel_open_orders: cancelOpenOrders }
 			})
 	},
-	orders: (q: { strategy_id?: string; status?: OrderStatus; limit?: number; before_ms?: number }) =>
+	orders: (q: { strategy_id?: string; status?: OrderStatus; limit?: number; cursor?: string }) =>
 		request<Page<Order>>('GET', '/orders', { query: q }),
-	fills: (q: { strategy_id?: string; limit?: number; before_ms?: number }) =>
+	fills: (q: { strategy_id?: string; limit?: number; cursor?: string }) =>
 		request<Page<Fill>>('GET', '/fills', { query: q }),
 	positions: () => items(request<{ items: Position[] }>('GET', '/positions')),
 	candles: (q: { symbol: string; interval: Interval; start_ms: number; end_ms: number }) =>
 		items(request<{ items: Candle[] }>('GET', '/candles', { query: q })),
 	backtests: {
-		list: (q?: { limit?: number; before_ms?: number }) =>
+		list: (q?: { limit?: number; cursor?: string }) =>
 			request<Page<BacktestRun>>('GET', '/backtests', { query: q }),
 		get: (id: string) => request<BacktestRun>('GET', `/backtests/${enc(id)}`),
 		create: (b: BacktestIn) => request<BacktestRun>('POST', '/backtests', { body: b }),

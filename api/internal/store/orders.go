@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -64,14 +65,14 @@ type OrderFilter struct {
 	StrategyID *uuid.UUID
 	Status     string // "" = any
 	Limit      int
-	BeforeMs   *int64 // created_ms cursor, exclusive
+	Cursor     string // "" = first page; else next_cursor of the previous page
 }
 
 // FillFilter selects a page of fills. Limit ≤ 0 → 100, > 500 → 500.
 type FillFilter struct {
 	StrategyID *uuid.UUID
 	Limit      int
-	BeforeMs   *int64 // ts_ms cursor, exclusive
+	Cursor     string // "" = first page; else next_cursor of the previous page
 }
 
 // clampLimit applies the C7 pagination bounds.
@@ -158,17 +159,40 @@ func applyPosition(ctx context.Context, q *db.Queries, p Position) (bool, error)
 	return n == 1, nil
 }
 
-// ListOrders returns the user's orders, newest created first, and the next before_ms cursor (nil = last page).
-func (s *Store) ListOrders(ctx context.Context, userID uuid.UUID, f OrderFilter) ([]Order, *int64, error) {
+// OpenClientOrderIDs returns the client_order_ids of the strategy's orders with an open
+// status (IsOpenStatus), sorted. Sent as StartStrategy owned_client_order_ids for live starts.
+func (s *Store) OpenClientOrderIDs(ctx context.Context, strategyID uuid.UUID) ([]string, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	rows, err := s.q.ListOpenClientOrderIDs(ctx, uuid.NullUUID{UUID: strategyID, Valid: true})
+	if err != nil {
+		return nil, mapErr("list open client order ids", err)
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if IsOpenStatus(r.Status) {
+			ids = append(ids, r.ClientOrderID)
+		}
+	}
+	return ids, nil
+}
+
+// ListOrders returns the user's orders, newest created first (created_ms, client_order_id),
+// and the next cursor (nil = last page). A malformed cursor → ErrInvalidCursor.
+func (s *Store) ListOrders(ctx context.Context, userID uuid.UUID, f OrderFilter) ([]Order, *string, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
 	lim := clampLimit(f.Limit, 100, 500)
+	curTS, curPK, err := textCursor(f.Cursor)
+	if err != nil {
+		return nil, nil, err
+	}
 	status := ptrText(nil)
 	if f.Status != "" {
 		status = ptrText(&f.Status)
 	}
 	rows, err := s.q.ListOrders(ctx, db.ListOrdersParams{
-		UserID: userID, StrategyID: ptrNullUUID(f.StrategyID), Status: status, Before: optMsToTS(f.BeforeMs), Lim: lim,
+		UserID: userID, StrategyID: ptrNullUUID(f.StrategyID), Status: status, CursorTs: curTS, CursorPk: curPK, Lim: lim,
 	})
 	if err != nil {
 		return nil, nil, mapErr("list orders", err)
@@ -177,21 +201,27 @@ func (s *Store) ListOrders(ctx context.Context, userID uuid.UUID, f OrderFilter)
 	for _, r := range rows {
 		items = append(items, orderFromDB(r))
 	}
-	var next *int64
+	var next *string
 	if len(items) == int(lim) {
-		v := items[len(items)-1].CreatedMs
+		last := items[len(items)-1]
+		v := EncodeCursor(last.CreatedMs, last.ClientOrderID)
 		next = &v
 	}
 	return items, next, nil
 }
 
-// ListFills returns the user's fills, newest ts first, and the next before_ms cursor (nil = last page).
-func (s *Store) ListFills(ctx context.Context, userID uuid.UUID, f FillFilter) ([]Fill, *int64, error) {
+// ListFills returns the user's fills, newest first (ts_ms, fills.id row id), and the next
+// cursor (nil = last page). A malformed cursor → ErrInvalidCursor.
+func (s *Store) ListFills(ctx context.Context, userID uuid.UUID, f FillFilter) ([]Fill, *string, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
 	lim := clampLimit(f.Limit, 100, 500)
+	curTS, curPK, err := int8Cursor(f.Cursor)
+	if err != nil {
+		return nil, nil, err
+	}
 	rows, err := s.q.ListFills(ctx, db.ListFillsParams{
-		UserID: userID, StrategyID: ptrNullUUID(f.StrategyID), Before: optMsToTS(f.BeforeMs), Lim: lim,
+		UserID: userID, StrategyID: ptrNullUUID(f.StrategyID), CursorTs: curTS, CursorPk: curPK, Lim: lim,
 	})
 	if err != nil {
 		return nil, nil, mapErr("list fills", err)
@@ -200,9 +230,10 @@ func (s *Store) ListFills(ctx context.Context, userID uuid.UUID, f FillFilter) (
 	for _, r := range rows {
 		items = append(items, fillFromDB(r))
 	}
-	var next *int64
+	var next *string
 	if len(items) == int(lim) {
-		v := items[len(items)-1].TsMs
+		last := rows[len(rows)-1]
+		v := EncodeCursor(tsToMs(last.Ts), strconv.FormatInt(last.ID, 10))
 		next = &v
 	}
 	return items, next, nil

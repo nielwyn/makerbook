@@ -8,7 +8,8 @@ SELECT f.* FROM fills f
 JOIN strategies s ON s.id = f.strategy_id
 WHERE s.user_id = sqlc.arg(user_id)
   AND (sqlc.narg(strategy_id)::uuid IS NULL OR f.strategy_id = sqlc.narg(strategy_id)::uuid)
-  AND (sqlc.narg(before)::timestamptz IS NULL OR f.ts < sqlc.narg(before)::timestamptz)
+  AND (sqlc.narg(cursor_ts)::timestamptz IS NULL
+       OR (f.ts, f.id) < (sqlc.narg(cursor_ts)::timestamptz, sqlc.narg(cursor_pk)::bigint))
 ORDER BY f.ts DESC, f.id DESC
 LIMIT sqlc.arg(lim);
 

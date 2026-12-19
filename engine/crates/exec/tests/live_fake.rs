@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use makerbook_domain::{
     Balance, BookSnapshot, Candle, ClientOrderId, Exchange, ExchangeError, Fill, Interval,
     Liquidity, MarketData, MarketStream, Mode, Order, OrderRequest, OrderStatus, OrderType, Side,
-    StreamKind, Symbol, SymbolRules, TimeInForce, TsMs,
+    StrategyId, StreamKind, Symbol, SymbolRules, TimeInForce, TsMs,
 };
 use makerbook_exec::{ExecError, ExecEvent, Executor, LiveExecutor, ManualClock};
 use makerbook_risk::KillSwitch;
@@ -350,4 +350,118 @@ async fn cancel_and_cancel_all() {
     assert!(live.open_orders().await.unwrap().is_empty());
     assert_eq!(ex.order(&first).status, OrderStatus::Canceled);
     assert!(live.cancel_all().await.unwrap().is_empty());
+}
+
+fn strategy(n: u32) -> StrategyId {
+    format!("0190a1b2-c3d4-7e5f-8a9b-{n:012x}").parse().unwrap()
+}
+
+fn owner_of(e: &ExecEvent) -> Option<StrategyId> {
+    match e {
+        ExecEvent::OrderUpdate(o) => o.strategy_id,
+        ExecEvent::Fill(f) => f.strategy_id,
+    }
+}
+
+/// Engine restart: orders placed by a strategy before the restart are only known to the
+/// exchange (strategy_id None). Once the strategy registers them, every event carries it.
+#[tokio::test]
+async fn owned_orders_after_restart_carry_their_strategy_once() {
+    let ex = Arc::new(FakeExchange::default());
+    let s1 = strategy(1);
+    let (open_a, part_b, gone_c, other_u) = (
+        req(20, dec!(40000)),
+        req(21, dec!(40000)),
+        req(22, dec!(40000)),
+        req(23, dec!(40000)),
+    );
+    for r in [&open_a, &part_b, &gone_c, &other_u] {
+        ex.place_order(r).await.unwrap();
+    }
+    // While the engine was down: B partially filled, C canceled.
+    ex.fill(&part_b.client_order_id, 500, dec!(0.001), T0 + 1);
+    ex.s.lock()
+        .unwrap()
+        .orders
+        .get_mut(&gone_c.client_order_id)
+        .unwrap()
+        .status = OrderStatus::Canceled;
+
+    // Restart: the first reconcile sees A, B, U as unowned.
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+    assert!(live
+        .open_orders()
+        .await
+        .unwrap()
+        .iter()
+        .all(|o| o.strategy_id.is_none()));
+
+    let mut rx = live.subscribe();
+    let unknown = ClientOrderId::parse("never-placed").unwrap();
+    live.set_owned(
+        s1,
+        vec![
+            open_a.client_order_id.clone(),
+            part_b.client_order_id.clone(),
+            gone_c.client_order_id.clone(),
+            unknown.clone(),
+        ],
+    );
+    // Replay of what was seen while unowned: A's state; B's fill, then B's state.
+    let replay = drain(&mut rx);
+    assert_eq!(
+        shape(&replay),
+        vec!["order:new", "fill:500", "order:partially_filled"]
+    );
+    assert!(replay.iter().all(|e| owner_of(e) == Some(s1)));
+
+    // Reconcile looks up C (never seen) and drops the unknown id; nothing is repeated.
+    assert_eq!(live.reconcile().await.unwrap(), 1);
+    let evs = drain(&mut rx);
+    assert_eq!(shape(&evs), vec!["order:canceled"]);
+    assert_eq!(owner_of(&evs[0]), Some(s1));
+    assert_eq!(live.reconcile().await.unwrap(), 0);
+    assert!(drain(&mut rx).is_empty());
+
+    // Registering again (same or another strategy) changes nothing.
+    live.set_owned(s1, vec![open_a.client_order_id.clone()]);
+    live.set_owned(strategy(2), vec![open_a.client_order_id.clone()]);
+    assert!(drain(&mut rx).is_empty());
+
+    // Later changes carry the owner; the unowned order keeps today's behaviour.
+    let (remote, fill) = ex.fill(&open_a.client_order_id, 501, dec!(0.002), T0 + 2);
+    live.on_execution(&remote, Some(&fill));
+    let (remote_u, fill_u) = ex.fill(&other_u.client_order_id, 502, dec!(0.002), T0 + 3);
+    live.on_execution(&remote_u, Some(&fill_u));
+    let evs = drain(&mut rx);
+    assert_eq!(
+        shape(&evs),
+        vec!["fill:501", "order:filled", "fill:502", "order:filled"]
+    );
+    assert_eq!(
+        evs.iter().map(owner_of).collect::<Vec<_>>(),
+        vec![Some(s1), Some(s1), None, None]
+    );
+    let open = live.open_orders().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].client_order_id, part_b.client_order_id);
+    assert_eq!(open[0].strategy_id, Some(s1));
+    live.shutdown().await;
+}
+
+#[tokio::test]
+async fn owned_before_first_sight_is_attributed_on_arrival() {
+    let ex = Arc::new(FakeExchange::default());
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+    let mut rx = live.subscribe();
+    let r = req(30, dec!(40000));
+    live.set_owned(strategy(3), vec![r.client_order_id.clone()]);
+    assert!(drain(&mut rx).is_empty());
+    // Placed elsewhere (e.g. by the previous engine run) and first seen on reconcile.
+    ex.place_order(&r).await.unwrap();
+    assert_eq!(live.reconcile().await.unwrap(), 1);
+    let evs = drain(&mut rx);
+    assert_eq!(shape(&evs), vec!["order:new"]);
+    assert_eq!(owner_of(&evs[0]), Some(strategy(3)));
+    live.stop_background();
 }

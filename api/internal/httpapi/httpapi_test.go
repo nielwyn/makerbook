@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -383,6 +384,43 @@ func TestStartStopStrategy(t *testing.T) {
 	}
 }
 
+// F1: a live start sends the strategy's DB-open client_order_ids; paper sends none.
+func TestStartLiveSendsOwnedClientOrderIDs(t *testing.T) {
+	e := newEnv(t)
+	live := strings.Replace(strategyBody("live"), `"interval":"1m"`, `"interval":"1m","mode":"live"`, 1)
+	var st store.Strategy
+	e.api("POST", "/api/strategies", live, http.StatusCreated, &st)
+	paper := e.createStrategy("paper")
+	ctx := context.Background()
+	var seq uint64
+	put := func(sid, coid string, status enginepb.OrderStatus) {
+		seq++
+		ev := orderEvent(sid, coid, int64(seq))
+		ev.Seq = seq
+		ev.GetOrderUpdate().Status = status
+		if _, _, _, err := e.s.ApplyEvent(ctx, "run-x", ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(st.ID.String(), "live-open-b", enginepb.OrderStatus_ORDER_STATUS_NEW)
+	put(st.ID.String(), "live-open-a", enginepb.OrderStatus_ORDER_STATUS_PENDING_NEW)
+	put(st.ID.String(), "live-done", enginepb.OrderStatus_ORDER_STATUS_CANCELED)
+	put(paper.ID.String(), "paper-open", enginepb.OrderStatus_ORDER_STATUS_NEW)
+
+	e.api("POST", "/api/strategies/"+st.ID.String()+"/start", "", http.StatusOK, nil)
+	e.api("POST", "/api/strategies/"+paper.ID.String()+"/start", "", http.StatusOK, nil)
+	starts := e.f.Starts()
+	if len(starts) != 2 {
+		t.Fatalf("starts %d", len(starts))
+	}
+	if r := starts[0]; r.GetMode() != enginepb.Mode_MODE_LIVE || !slices.Equal(r.GetOwnedClientOrderIds(), []string{"live-open-a", "live-open-b"}) {
+		t.Fatalf("live start %v", r)
+	}
+	if r := starts[1]; r.GetMode() != enginepb.Mode_MODE_PAPER || len(r.GetOwnedClientOrderIds()) != 0 {
+		t.Fatalf("paper start %v", r)
+	}
+}
+
 func TestEngineDown503(t *testing.T) {
 	s := testengine.NewStore(t)
 	c, err := grpcclient.Dial("127.0.0.1:1") // nothing listens
@@ -438,14 +476,14 @@ func TestOrdersFillsPositions(t *testing.T) {
 
 	var p pageOut[store.Order]
 	raw := e.api("GET", "/api/orders?limit=2", "", http.StatusOK, &p)
-	if len(p.Items) != 2 || p.Items[0].CreatedMs != 3000 || p.NextBeforeMs == nil || *p.NextBeforeMs != 2000 {
+	if len(p.Items) != 2 || p.Items[0].CreatedMs != 3000 || p.NextCursor == nil || *p.NextCursor != store.EncodeCursor(2000, "c2") {
 		t.Fatalf("page 1 %s", raw)
 	}
 	if !strings.Contains(raw, `"qty":"0.001"`) || !strings.Contains(raw, `"price":"50000"`) {
 		t.Fatalf("decimals not strings: %s", raw)
 	}
-	raw = e.api("GET", "/api/orders?limit=2&before_ms=2000", "", http.StatusOK, &p)
-	if len(p.Items) != 1 || p.Items[0].CreatedMs != 1000 || p.NextBeforeMs != nil || !strings.Contains(raw, `"next_before_ms":null`) {
+	raw = e.api("GET", "/api/orders?limit=2&cursor="+*p.NextCursor, "", http.StatusOK, &p)
+	if len(p.Items) != 1 || p.Items[0].CreatedMs != 1000 || p.NextCursor != nil || !strings.Contains(raw, `"next_cursor":null`) {
 		t.Fatalf("page 2 %s", raw)
 	}
 	e.api("GET", "/api/orders?status=new&strategy_id="+sid, "", http.StatusOK, &p)
@@ -456,13 +494,27 @@ func TestOrdersFillsPositions(t *testing.T) {
 	if len(p.Items) != 0 || p.Items == nil {
 		t.Fatalf("filled %+v", p)
 	}
-	for _, q := range []string{"limit=0", "limit=x", "before_ms=x", "status=open", "strategy_id=nope"} {
+	for _, q := range []string{"limit=0", "limit=x", "status=open", "strategy_id=nope"} {
 		e.api("GET", "/api/orders?"+q, "", http.StatusBadRequest, nil)
+	}
+	// Invalid cursors → 400 bad_request (C7), for every paginated list.
+	for _, path := range []string{
+		"/api/orders?cursor=%25%25", "/api/orders?cursor=" + store.EncodeCursor(1, ""),
+		"/api/fills?cursor=x", "/api/fills?cursor=" + store.EncodeCursor(1, "not-a-row-id"),
+		"/api/backtests?cursor=x", "/api/backtests?cursor=" + store.EncodeCursor(1, "not-a-uuid"),
+	} {
+		if c := errCode(t, e.api("GET", path, "", http.StatusBadRequest, nil)); c != "bad_request" {
+			t.Errorf("%s: %s", path, c)
+		}
 	}
 	var fp pageOut[store.Fill]
 	e.api("GET", "/api/fills?limit=2", "", http.StatusOK, &fp)
-	if len(fp.Items) != 2 || fp.Items[0].TsMs != 3001 || fp.NextBeforeMs == nil || *fp.NextBeforeMs != 2001 {
+	if len(fp.Items) != 2 || fp.Items[0].TsMs != 3001 || fp.NextCursor == nil {
 		t.Fatalf("fills %+v", fp)
+	}
+	e.api("GET", "/api/fills?limit=2&cursor="+*fp.NextCursor, "", http.StatusOK, &fp)
+	if len(fp.Items) != 1 || fp.Items[0].TsMs != 1001 || fp.NextCursor != nil {
+		t.Fatalf("fills page 2 %+v", fp)
 	}
 	e.api("GET", "/api/fills?limit=9999", "", http.StatusOK, &fp)
 	if len(fp.Items) != 3 {
@@ -539,8 +591,12 @@ func TestBacktests(t *testing.T) {
 	}
 	var list pageOut[store.BacktestRun]
 	e.api("GET", "/api/backtests?limit=1", "", http.StatusOK, &list)
-	if len(list.Items) != 1 || list.Items[0].ID != run.ID {
+	if len(list.Items) != 1 || list.Items[0].ID != run.ID || list.NextCursor == nil {
 		t.Fatalf("list %+v", list)
+	}
+	e.api("GET", "/api/backtests?limit=1&cursor="+*list.NextCursor, "", http.StatusOK, &list)
+	if len(list.Items) != 0 || list.NextCursor != nil {
+		t.Fatalf("list page 2 %+v", list)
 	}
 	if c := errCode(t, e.api("POST", "/api/backtests/"+run.ID.String()+"/cancel", "", http.StatusConflict, nil)); c != "conflict" {
 		t.Fatal(c)
