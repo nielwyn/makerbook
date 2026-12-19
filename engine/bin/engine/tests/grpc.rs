@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use makerbook_domain::{
-    BookLevel, BookSnapshot, Candle, DepthUpdate, ExchangeError, FeeSchedule, Interval, MarketData,
-    MarketEvent, MarketStream, StreamKind, Symbol, SymbolRules, Trade, TsMs,
+    Balance, BookLevel, BookSnapshot, Candle, ClientOrderId, DepthUpdate, Exchange, ExchangeError,
+    FeeSchedule, Fill, Interval, Liquidity, MarketData, MarketEvent, MarketStream, Mode, Order,
+    OrderRequest, OrderStatus, StreamKind, Symbol, SymbolRules, Trade, TsMs,
 };
 use makerbook_engine::pb::engine_event::Event;
 use makerbook_engine::pb::engine_service_client::EngineServiceClient;
-use makerbook_engine::{pb, Engine, EngineConfig};
+use makerbook_engine::{pb, Engine, EngineConfig, ExchangeFactory, LiveExchange};
 use makerbook_exec::ManualClock;
+use makerbook_market::{TestnetCredentials, UserDataSource, UserStream, UserStreamEvent};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tokio::sync::{mpsc, oneshot};
@@ -184,6 +186,10 @@ struct Harness {
 }
 
 async fn harness(live_enabled: bool) -> Harness {
+    harness_with(live_enabled, None).await
+}
+
+async fn harness_with(live_enabled: bool, factory: Option<ExchangeFactory>) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -198,7 +204,11 @@ async fn harness(live_enabled: bool) -> Harness {
         event_buffer: 10_000,
     };
     let md = Arc::new(FakeMarketData::default());
-    let engine = Engine::new(config, md.clone(), Arc::new(ManualClock::new(T0)));
+    let clock = Arc::new(ManualClock::new(T0));
+    let engine = match factory {
+        Some(f) => Engine::new_with(config, md.clone(), clock, f),
+        None => Engine::new(config, md.clone(), clock),
+    };
     let (stop, stop_rx) = oneshot::channel::<()>();
     tokio::spawn(makerbook_engine::serve_with_listener(
         Arc::clone(&engine),
@@ -488,14 +498,19 @@ async fn start_strategy_validation_and_live_gate() {
         Code::InvalidArgument
     );
 
-    // Gate on: live is still not implemented in this step.
+    // Gate on but no credentials → FAILED_PRECONDITION.
     let mut h = harness(true).await;
     let err = h
         .client
         .start_strategy(start_req(&sid(2), pb::Mode::Live))
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::Unimplemented);
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        err.message().contains("no testnet credentials"),
+        "{}",
+        err.message()
+    );
     let st = h
         .client
         .get_status(pb::GetStatusRequest {})
@@ -843,4 +858,323 @@ async fn stream_market_forwards_tob_trades_candles() {
     bad.interval = pb::Interval::Interval1m.into();
     bad.symbol = "x".into();
     assert!(h.client.stream_market(bad).await.is_err());
+}
+
+// ---------------------------------------------------------------- live (fake testnet)
+
+/// Scripted testnet venue: market data from the shared FakeMarketData, in-memory orders, a
+/// user stream the test pushes execution reports into.
+struct FakeLive {
+    md: Arc<FakeMarketData>,
+    orders: Mutex<Vec<Order>>,
+    cancels: AtomicU64,
+    streams: Mutex<Vec<mpsc::UnboundedSender<UserStreamEvent>>>,
+}
+
+impl FakeLive {
+    fn new(md: Arc<FakeMarketData>) -> Arc<Self> {
+        Arc::new(Self {
+            md,
+            orders: Mutex::new(Vec::new()),
+            cancels: AtomicU64::new(0),
+            streams: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn push(&self, ev: UserStreamEvent) {
+        for tx in self.streams.lock().unwrap().iter() {
+            let _ = tx.send(ev.clone());
+        }
+    }
+
+    /// Fully fills the first order on the "exchange" and reports it on the user stream.
+    fn fill_first(&self) {
+        let mut orders = self.orders.lock().unwrap();
+        let o = &mut orders[0];
+        o.filled_qty = o.qty;
+        o.status = OrderStatus::Filled;
+        o.avg_fill_price = o.price;
+        let fill = Fill {
+            fill_id: "9001".into(),
+            client_order_id: o.client_order_id.clone(),
+            strategy_id: None,
+            symbol: o.symbol.clone(),
+            side: o.side,
+            price: o.price.unwrap(),
+            qty: o.qty,
+            fee: dec!(0.01),
+            fee_asset: "USDT".into(),
+            liquidity: Liquidity::Maker,
+            mode: Mode::Live,
+            ts_ms: T0 + 1,
+        };
+        let order = o.clone();
+        drop(orders);
+        self.push(UserStreamEvent::Execution {
+            order,
+            fill: Some(fill),
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl MarketData for FakeLive {
+    fn exchange(&self) -> &'static str {
+        "binance"
+    }
+    async fn subscribe(&self, s: &Symbol, k: &[StreamKind]) -> Result<MarketStream, ExchangeError> {
+        self.md.subscribe(s, k).await
+    }
+    async fn depth_snapshot(&self, s: &Symbol, l: u16) -> Result<BookSnapshot, ExchangeError> {
+        self.md.depth_snapshot(s, l).await
+    }
+    async fn klines(
+        &self,
+        s: &Symbol,
+        i: Interval,
+        a: TsMs,
+        b: TsMs,
+        l: u16,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.md.klines(s, i, a, b, l).await
+    }
+    async fn symbol_rules(&self, s: &Symbol) -> Result<SymbolRules, ExchangeError> {
+        self.md.symbol_rules(s).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Exchange for FakeLive {
+    async fn place_order(&self, req: &OrderRequest) -> Result<Order, ExchangeError> {
+        let mut orders = self.orders.lock().unwrap();
+        let o = Order {
+            client_order_id: req.client_order_id.clone(),
+            exchange_order_id: Some(format!("{}", orders.len() + 1)),
+            strategy_id: None,
+            symbol: req.symbol.clone(),
+            side: req.side,
+            order_type: req.order_type,
+            time_in_force: req.time_in_force,
+            price: req.price,
+            qty: req.qty,
+            filled_qty: Decimal::ZERO,
+            avg_fill_price: None,
+            status: OrderStatus::New,
+            mode: Mode::Live,
+            reject_reason: None,
+            created_ms: req.ts_ms,
+            updated_ms: req.ts_ms,
+        };
+        orders.push(o.clone());
+        Ok(o)
+    }
+    async fn cancel_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        let mut orders = self.orders.lock().unwrap();
+        match orders.iter_mut().find(|o| &o.client_order_id == id) {
+            Some(o) if o.status.is_open() => {
+                o.status = OrderStatus::Canceled;
+                Ok(o.clone())
+            }
+            _ => Err(ExchangeError::Rejected {
+                code: -2011,
+                message: "Unknown order sent.".into(),
+            }),
+        }
+    }
+    async fn get_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
+        self.orders
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| &o.client_order_id == id)
+            .cloned()
+            .ok_or_else(|| ExchangeError::NotFound(id.as_str().into()))
+    }
+    async fn open_orders(&self, _: &Symbol) -> Result<Vec<Order>, ExchangeError> {
+        Ok(self
+            .orders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| o.status.is_open())
+            .cloned()
+            .collect())
+    }
+    async fn my_fills(&self, _: &Symbol, _: TsMs) -> Result<Vec<Fill>, ExchangeError> {
+        Ok(vec![])
+    }
+    async fn balances(&self) -> Result<Vec<Balance>, ExchangeError> {
+        Ok(vec![Balance {
+            asset: "USDT".into(),
+            free: dec!(10000),
+            locked: dec!(0),
+        }])
+    }
+}
+
+#[async_trait::async_trait]
+impl UserDataSource for FakeLive {
+    async fn user_stream(&self) -> Result<UserStream, ExchangeError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(UserStreamEvent::Subscribed);
+        self.streams.lock().unwrap().push(tx);
+        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+    }
+}
+
+struct LiveHarness {
+    h: Harness,
+    venue: Arc<FakeLive>,
+    keys: Arc<Mutex<Vec<String>>>,
+}
+
+async fn live_harness() -> LiveHarness {
+    let md = Arc::new(FakeMarketData::default());
+    let venue = FakeLive::new(Arc::clone(&md));
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let (v, k) = (Arc::clone(&venue), Arc::clone(&keys));
+    let factory: ExchangeFactory = Arc::new(move |c: &TestnetCredentials| {
+        k.lock().unwrap().push(c.api_key.clone());
+        let ex: Arc<dyn LiveExchange> = v.clone();
+        Ok(ex)
+    });
+    let mut h = harness_with(true, Some(factory)).await;
+    // The engine's paper market data and the fake venue share one scripted feed.
+    h.md = md;
+    LiveHarness { h, venue, keys }
+}
+
+fn creds_req(key: &str, testnet: bool) -> pb::SetExchangeCredentialsRequest {
+    pb::SetExchangeCredentialsRequest {
+        exchange: "binance".into(),
+        testnet,
+        api_key: key.into(),
+        api_secret: "fake-test-secret".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_strategy_places_order_and_events_flow() {
+    let LiveHarness { mut h, venue, keys } = live_harness().await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let err = h
+        .client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("no testnet credentials"));
+    let err = h
+        .client
+        .set_exchange_credentials(creds_req("fake-key-1", false))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+
+    let resp = h
+        .client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.state, pb::StrategyState::Running as i32);
+    assert_eq!(keys.lock().unwrap().clone(), vec!["fake-key-1".to_string()]);
+
+    h.md.set_tob(dec!(50000), dec!(50001));
+    h.md.candle(0, dec!(50000));
+    let mut got = read_until(&mut ev, |e| order_status(e) == Some(pb::OrderStatus::New)).await;
+    match &got.last().unwrap().event {
+        Some(Event::OrderUpdate(o)) => {
+            assert_eq!(o.mode, pb::Mode::Live as i32);
+            assert_eq!(o.exchange_order_id.as_deref(), Some("1"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(venue.orders.lock().unwrap().len(), 1);
+
+    venue.fill_first();
+    got.extend(read_until(&mut ev, |e| kind(e) == "position").await);
+    let kinds: Vec<&str> = got.iter().map(kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "strategy_status",
+            "strategy_status",
+            "signal",
+            "order_update",
+            "fill",
+            "order_update",
+            "position"
+        ]
+    );
+    assert_eq!(order_status(&got[5]), Some(pb::OrderStatus::Filled));
+    match &got[4].event {
+        Some(Event::Fill(f)) => {
+            assert_eq!(f.fill_id, "9001");
+            assert_eq!(f.strategy_id.as_deref(), Some(sid(1).as_str()));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // New credentials → the venue is rebuilt with them.
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-2", true))
+        .await
+        .unwrap();
+    assert_eq!(
+        keys.lock().unwrap().clone(),
+        vec!["fake-key-1".to_string(), "fake-key-2".to_string()]
+    );
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(st.strategies[0].mode, pb::Mode::Live as i32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halt_cancels_live_orders_under_one_second() {
+    let LiveHarness { mut h, venue, .. } = live_harness().await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    h.client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap();
+    h.md.set_tob(dec!(50000), dec!(50001));
+    h.md.candle(0, dec!(50000));
+    read_until(&mut ev, |e| order_status(e) == Some(pb::OrderStatus::New)).await;
+
+    let t = Instant::now();
+    let resp = h
+        .client
+        .halt(pb::HaltRequest {
+            reason: "test".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let elapsed = t.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "halt took {elapsed:?}");
+    assert_eq!(resp.canceled_orders, 1);
+    assert_eq!(resp.stopped_strategies, 1);
+    assert!(venue.cancels.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        venue.orders.lock().unwrap()[0].status,
+        OrderStatus::Canceled
+    );
+    let tail = read_until(&mut ev, |e| kind(e) == "halted").await;
+    assert!(tail
+        .iter()
+        .any(|e| order_status(e) == Some(pb::OrderStatus::Canceled)));
 }

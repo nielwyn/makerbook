@@ -1,5 +1,5 @@
 //! makerbook engine core: the tonic gRPC server that wires market data, strategies, risk,
-//! paper execution and backtests together. `main.rs` only parses CLI/env, sets up tracing
+//! paper and live (testnet) execution and backtests together. `main.rs` only parses CLI/env, sets up tracing
 //! and calls [`serve`].
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -23,7 +23,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub use config::EngineConfig;
-pub use credentials::{ApiCredentials, Credentials};
+pub use credentials::{
+    default_factory, ApiCredentials, Credentials, ExchangeFactory, LiveExchange, SwitchableExchange,
+};
 pub use events::EventBus;
 pub use makerbook_domain::{FeeSchedule, MarketData};
 pub use makerbook_exec::{Clock, SystemClock};

@@ -1,6 +1,10 @@
-//! Binance public market-data adapter (mainnet public endpoints are fine; no signed calls).
+//! Binance adapters: public market data ([`BinanceMarketData`], mainnet public endpoints are
+//! fine; no signed calls) and the spot **testnet** trading client ([`trade::BinanceTestnet`]).
 
 pub mod parse;
+pub mod sign;
+pub mod trade;
+pub mod user_stream;
 mod ws;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

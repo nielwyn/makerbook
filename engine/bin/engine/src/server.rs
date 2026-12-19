@@ -220,7 +220,7 @@ impl pb::engine_service_server::EngineService for EngineGrpc {
         &self,
         request: Request<pb::SetExchangeCredentialsRequest>,
     ) -> Result<Response<pb::SetExchangeCredentialsResponse>, Status> {
-        self.engine.credentials.set_from_pb(request.get_ref())?;
+        self.engine.set_credentials(request.get_ref()).await?;
         Ok(Response::new(pb::SetExchangeCredentialsResponse {}))
     }
 }

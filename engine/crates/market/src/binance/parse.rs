@@ -1,10 +1,11 @@
-//! Pure parsers for Binance public market-data payloads. No I/O, no clock.
+//! Pure parsers for Binance payloads (public market data and testnet trading). No I/O, no clock.
 
 use std::str::FromStr;
 
 use makerbook_domain::{
-    BookLevel, BookSnapshot, Candle, Decimal, DepthUpdate, ExchangeError, Interval, MarketEvent,
-    Symbol, SymbolRules, Trade, TsMs,
+    Balance, BookLevel, BookSnapshot, Candle, ClientOrderId, Decimal, DepthUpdate, ExchangeError,
+    Fill, Interval, Liquidity, MarketEvent, Mode, Order, OrderStatus, OrderType, Price, Qty, Side,
+    Symbol, SymbolRules, TimeInForce, Trade, TsMs,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -307,6 +308,432 @@ pub fn map_http_error(status: u16, retry_after_s: Option<u64>, body: &str) -> Ex
     }
 }
 
+// ---------------------------------------------------------------- trading (testnet)
+
+fn order_status(s: &str, executed: Decimal) -> Result<OrderStatus, ExchangeError> {
+    Ok(match s {
+        "PENDING_NEW" => OrderStatus::PendingNew,
+        "NEW" => OrderStatus::New,
+        "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
+        "FILLED" => OrderStatus::Filled,
+        "CANCELED" => OrderStatus::Canceled,
+        "REJECTED" => OrderStatus::Rejected,
+        "EXPIRED" | "EXPIRED_IN_MATCH" => OrderStatus::Expired,
+        // Still open on the exchange: keep the previous (open) status.
+        "PENDING_CANCEL" if executed > Decimal::ZERO => OrderStatus::PartiallyFilled,
+        "PENDING_CANCEL" => OrderStatus::New,
+        other => return Err(ExchangeError::Decode(format!("order status {other:?}"))),
+    })
+}
+
+fn side(s: &str) -> Result<Side, ExchangeError> {
+    match s {
+        "BUY" => Ok(Side::Buy),
+        "SELL" => Ok(Side::Sell),
+        other => Err(ExchangeError::Decode(format!("side {other:?}"))),
+    }
+}
+
+fn order_type(s: &str) -> Result<OrderType, ExchangeError> {
+    match s {
+        "LIMIT" => Ok(OrderType::Limit),
+        "LIMIT_MAKER" => Ok(OrderType::LimitMaker),
+        "MARKET" => Ok(OrderType::Market),
+        other => Err(ExchangeError::Decode(format!("order type {other:?}"))),
+    }
+}
+
+fn time_in_force(s: Option<&str>) -> Result<TimeInForce, ExchangeError> {
+    match s {
+        None | Some("GTC") | Some("") => Ok(TimeInForce::Gtc),
+        Some("IOC") => Ok(TimeInForce::Ioc),
+        Some("FOK") => Ok(TimeInForce::Fok),
+        Some(other) => Err(ExchangeError::Decode(format!("time in force {other:?}"))),
+    }
+}
+
+fn client_order_id(s: &str) -> Result<ClientOrderId, ExchangeError> {
+    ClientOrderId::parse(s).map_err(decode("client order id"))
+}
+
+/// cumulative quote / executed qty, 18 dp; None when nothing executed.
+fn avg_price(executed: Decimal, cum_quote: Decimal) -> Option<Price> {
+    (executed > Decimal::ZERO).then(|| {
+        (cum_quote / executed)
+            .round_dp_with_strategy(18, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+    })
+}
+
+/// REST order object (GET/POST/DELETE /api/v3/order, /api/v3/openOrders).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestOrder {
+    symbol: String,
+    order_id: u64,
+    client_order_id: String,
+    #[serde(default)]
+    orig_client_order_id: Option<String>,
+    price: String,
+    orig_qty: String,
+    executed_qty: String,
+    cummulative_quote_qty: String,
+    status: String,
+    #[serde(default)]
+    time_in_force: Option<String>,
+    #[serde(rename = "type")]
+    kind: String,
+    side: String,
+    #[serde(default)]
+    time: Option<i64>,
+    #[serde(default)]
+    update_time: Option<i64>,
+    #[serde(default)]
+    transact_time: Option<i64>,
+    #[serde(default)]
+    working_time: Option<i64>,
+    #[serde(default)]
+    fills: Vec<RestOrderFill>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestOrderFill {
+    price: String,
+    qty: String,
+    commission: String,
+    commission_asset: String,
+    trade_id: u64,
+}
+
+/// A parsed REST order plus Binance's numeric order id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExchangeOrder {
+    /// Binance orderId.
+    pub order_id: u64,
+    /// The order (mode live, strategy_id None).
+    pub order: Order,
+    /// Fills included in a FULL POST response (immediate matches are taker).
+    pub fills: Vec<Fill>,
+}
+
+impl RestOrder {
+    fn into_domain(self) -> Result<ExchangeOrder, ExchangeError> {
+        let symbol = symbol(&self.symbol)?;
+        // On DELETE responses clientOrderId is the cancel request's id; ours is the original.
+        let coid = match self.orig_client_order_id.as_deref() {
+            Some(c) if !c.is_empty() => c,
+            _ => self.client_order_id.as_str(),
+        };
+        let client_order_id = client_order_id(coid)?;
+        let executed = dec("executedQty", &self.executed_qty)?;
+        let cum_quote = dec("cummulativeQuoteQty", &self.cummulative_quote_qty)?;
+        let order_type = order_type(&self.kind)?;
+        let side = side(&self.side)?;
+        let price = match order_type {
+            OrderType::Market => None,
+            _ => Some(dec("price", &self.price)?.normalize()),
+        };
+        let created_ms = self
+            .time
+            .or(self.transact_time)
+            .or(self.working_time)
+            .unwrap_or(0);
+        let updated_ms = self
+            .update_time
+            .or(self.transact_time)
+            .unwrap_or(created_ms);
+        let order = Order {
+            client_order_id: client_order_id.clone(),
+            exchange_order_id: Some(self.order_id.to_string()),
+            strategy_id: None,
+            symbol: symbol.clone(),
+            side,
+            order_type,
+            time_in_force: time_in_force(self.time_in_force.as_deref())?,
+            price,
+            qty: dec("origQty", &self.orig_qty)?.normalize(),
+            filled_qty: executed.normalize(),
+            avg_fill_price: avg_price(executed, cum_quote),
+            status: order_status(&self.status, executed)?,
+            mode: Mode::Live,
+            reject_reason: None,
+            created_ms,
+            updated_ms,
+        };
+        let fills = self
+            .fills
+            .iter()
+            .map(|f| {
+                Ok(Fill {
+                    fill_id: f.trade_id.to_string(),
+                    client_order_id: client_order_id.clone(),
+                    strategy_id: None,
+                    symbol: symbol.clone(),
+                    side,
+                    price: dec("fills.price", &f.price)?.normalize(),
+                    qty: dec("fills.qty", &f.qty)?.normalize(),
+                    fee: dec("fills.commission", &f.commission)?.normalize(),
+                    fee_asset: f.commission_asset.clone(),
+                    liquidity: Liquidity::Taker,
+                    mode: Mode::Live,
+                    ts_ms: updated_ms,
+                })
+            })
+            .collect::<Result<Vec<_>, ExchangeError>>()?;
+        Ok(ExchangeOrder {
+            order_id: self.order_id,
+            order,
+            fills,
+        })
+    }
+}
+
+/// One REST order object (GET/POST FULL/DELETE /api/v3/order).
+pub fn parse_order(body: &str) -> Result<ExchangeOrder, ExchangeError> {
+    serde_json::from_str::<RestOrder>(body)
+        .map_err(decode("order"))?
+        .into_domain()
+}
+
+/// GET /api/v3/openOrders.
+pub fn parse_open_orders(body: &str) -> Result<Vec<ExchangeOrder>, ExchangeError> {
+    serde_json::from_str::<Vec<RestOrder>>(body)
+        .map_err(decode("open orders"))?
+        .into_iter()
+        .map(RestOrder::into_domain)
+        .collect()
+}
+
+/// One row of GET /api/v3/myTrades. myTrades has no clientOrderId, only orderId.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MyTrade {
+    /// Binance orderId of the order this trade belongs to.
+    pub order_id: u64,
+    /// Binance trade id.
+    pub trade_id: u64,
+    /// Symbol.
+    pub symbol: Symbol,
+    /// Own side.
+    pub side: Side,
+    /// Price.
+    pub price: Price,
+    /// Base quantity.
+    pub qty: Qty,
+    /// Commission.
+    pub fee: Decimal,
+    /// Commission asset.
+    pub fee_asset: String,
+    /// Maker or taker.
+    pub liquidity: Liquidity,
+    /// Trade time.
+    pub ts_ms: TsMs,
+}
+
+impl MyTrade {
+    /// The domain fill, given the order's client order id.
+    pub fn to_fill(&self, client_order_id: ClientOrderId) -> Fill {
+        Fill {
+            fill_id: self.trade_id.to_string(),
+            client_order_id,
+            strategy_id: None,
+            symbol: self.symbol.clone(),
+            side: self.side,
+            price: self.price,
+            qty: self.qty,
+            fee: self.fee,
+            fee_asset: self.fee_asset.clone(),
+            liquidity: self.liquidity,
+            mode: Mode::Live,
+            ts_ms: self.ts_ms,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestTrade {
+    symbol: String,
+    id: u64,
+    order_id: u64,
+    price: String,
+    qty: String,
+    commission: String,
+    commission_asset: String,
+    time: i64,
+    is_buyer: bool,
+    is_maker: bool,
+}
+
+/// GET /api/v3/myTrades.
+pub fn parse_my_trades(body: &str) -> Result<Vec<MyTrade>, ExchangeError> {
+    serde_json::from_str::<Vec<RestTrade>>(body)
+        .map_err(decode("my trades"))?
+        .into_iter()
+        .map(|t| {
+            Ok(MyTrade {
+                order_id: t.order_id,
+                trade_id: t.id,
+                symbol: symbol(&t.symbol)?,
+                side: if t.is_buyer { Side::Buy } else { Side::Sell },
+                price: dec("price", &t.price)?.normalize(),
+                qty: dec("qty", &t.qty)?.normalize(),
+                fee: dec("commission", &t.commission)?.normalize(),
+                fee_asset: t.commission_asset,
+                liquidity: if t.is_maker {
+                    Liquidity::Maker
+                } else {
+                    Liquidity::Taker
+                },
+                ts_ms: t.time,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct RestAccount {
+    balances: Vec<RestBalance>,
+}
+
+#[derive(Deserialize)]
+struct RestBalance {
+    asset: String,
+    free: String,
+    locked: String,
+}
+
+/// GET /api/v3/account → balances.
+pub fn parse_account(body: &str) -> Result<Vec<Balance>, ExchangeError> {
+    serde_json::from_str::<RestAccount>(body)
+        .map_err(decode("account"))?
+        .balances
+        .into_iter()
+        .map(|b| {
+            Ok(Balance {
+                free: dec("free", &b.free)?.normalize(),
+                locked: dec("locked", &b.locked)?.normalize(),
+                asset: b.asset,
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct ExecReport {
+    s: String,
+    c: String,
+    #[serde(rename = "C", default)]
+    orig_c: Option<String>,
+    #[serde(rename = "S")]
+    side: String,
+    o: String,
+    #[serde(default)]
+    f: Option<String>,
+    q: String,
+    p: String,
+    x: String,
+    #[serde(rename = "X")]
+    status: String,
+    #[serde(default)]
+    r: Option<String>,
+    i: u64,
+    l: String,
+    z: String,
+    #[serde(rename = "L")]
+    last_price: String,
+    n: Option<String>,
+    #[serde(rename = "N")]
+    fee_asset: Option<String>,
+    #[serde(rename = "T")]
+    tx_time: i64,
+    t: i64,
+    m: bool,
+    #[serde(rename = "O")]
+    created: i64,
+    #[serde(rename = "Z")]
+    cum_quote: String,
+}
+
+/// Parses one user-data-stream message. Accepts the WS API envelope
+/// `{"subscriptionId":0,"event":{…}}` and the bare event. Returns `Ok(None)` for anything that
+/// is not an `executionReport` (account updates, WS API responses, …). The fill is present only
+/// for `x == "TRADE"`.
+pub fn parse_execution_report(text: &str) -> Result<Option<(Order, Option<Fill>)>, ExchangeError> {
+    let v: Value = serde_json::from_str(text).map_err(decode("user data"))?;
+    let ev = v.get("event").unwrap_or(&v);
+    if ev.get("e").and_then(Value::as_str) != Some("executionReport") {
+        return Ok(None);
+    }
+    let r: ExecReport = serde_json::from_value(ev.clone()).map_err(decode("executionReport"))?;
+    let symbol = symbol(&r.s)?;
+    // On cancels `c` is the cancel request's id and `C` the original client order id.
+    let coid = match r.orig_c.as_deref() {
+        Some(c) if !c.is_empty() => c,
+        _ => r.c.as_str(),
+    };
+    let client_order_id = client_order_id(coid)?;
+    let executed = dec("z", &r.z)?;
+    let order_type = order_type(&r.o)?;
+    let side = side(&r.side)?;
+    let status = order_status(&r.status, executed)?;
+    let reject_reason = match (status, r.r.as_deref()) {
+        (OrderStatus::Rejected, Some(reason)) if reason != "NONE" => Some(reason.to_string()),
+        _ => None,
+    };
+    let order = Order {
+        client_order_id: client_order_id.clone(),
+        exchange_order_id: Some(r.i.to_string()),
+        strategy_id: None,
+        symbol: symbol.clone(),
+        side,
+        order_type,
+        time_in_force: time_in_force(r.f.as_deref())?,
+        price: match order_type {
+            OrderType::Market => None,
+            _ => Some(dec("p", &r.p)?.normalize()),
+        },
+        qty: dec("q", &r.q)?.normalize(),
+        filled_qty: executed.normalize(),
+        avg_fill_price: avg_price(executed, dec("Z", &r.cum_quote)?),
+        status,
+        mode: Mode::Live,
+        reject_reason,
+        created_ms: r.created,
+        updated_ms: r.tx_time,
+    };
+    let fill = if r.x == "TRADE" {
+        if r.t < 0 {
+            return Err(ExchangeError::Decode(
+                "TRADE report without trade id".into(),
+            ));
+        }
+        Some(Fill {
+            fill_id: r.t.to_string(),
+            client_order_id,
+            strategy_id: None,
+            symbol: symbol.clone(),
+            side,
+            price: dec("L", &r.last_price)?.normalize(),
+            qty: dec("l", &r.l)?.normalize(),
+            fee: match r.n.as_deref() {
+                Some(n) => dec("n", n)?.normalize(),
+                None => Decimal::ZERO,
+            },
+            fee_asset: r.fee_asset.unwrap_or_else(|| symbol.quote().to_string()),
+            liquidity: if r.m {
+                Liquidity::Maker
+            } else {
+                Liquidity::Taker
+            },
+            mode: Mode::Live,
+            ts_ms: r.tx_time,
+        })
+    } else {
+        None
+    };
+    Ok(Some((order, fill)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +950,176 @@ mod tests {
             map_http_error(302, None, ""),
             ExchangeError::Network(_)
         ));
+    }
+
+    const ORDER_FULL: &str = include_str!("../../tests/fixtures/order_full.json");
+    const OPEN_ORDERS: &str = include_str!("../../tests/fixtures/open_orders.json");
+    const MY_TRADES: &str = include_str!("../../tests/fixtures/my_trades.json");
+    const ACCOUNT: &str = include_str!("../../tests/fixtures/account.json");
+    const ER_NEW: &str = include_str!("../../tests/fixtures/exec_report_new.json");
+    const ER_TRADE: &str = include_str!("../../tests/fixtures/exec_report_trade.json");
+    const ER_CANCELED: &str = include_str!("../../tests/fixtures/exec_report_canceled.json");
+
+    #[test]
+    fn order_full_with_fills() {
+        let o = parse_order(ORDER_FULL).unwrap();
+        assert_eq!(o.order_id, 28);
+        let ord = &o.order;
+        assert_eq!(
+            ord.client_order_id.as_str(),
+            "mb0190a1b2c3d47e5f8a9b000000000001"
+        );
+        assert_eq!(ord.exchange_order_id.as_deref(), Some("28"));
+        assert_eq!(ord.status, OrderStatus::PartiallyFilled);
+        assert_eq!(ord.order_type, OrderType::Limit);
+        assert_eq!(ord.side, Side::Buy);
+        assert_eq!(ord.price, Some(dec!(42000)));
+        assert_eq!(ord.qty, dec!(0.002));
+        assert_eq!(ord.filled_qty, dec!(0.001));
+        assert_eq!(ord.avg_fill_price, Some(dec!(42000)));
+        assert_eq!(ord.mode, Mode::Live);
+        assert_eq!(
+            (ord.created_ms, ord.updated_ms),
+            (1704067200123, 1704067200123)
+        );
+        assert_eq!(o.fills.len(), 1);
+        let f = &o.fills[0];
+        assert_eq!(f.fill_id, "501");
+        assert_eq!(
+            (f.price, f.qty, f.fee),
+            (dec!(42000), dec!(0.001), dec!(0.000001))
+        );
+        assert_eq!(f.fee_asset, "BTC");
+        assert_eq!(f.liquidity, Liquidity::Taker);
+    }
+
+    #[test]
+    fn open_orders_and_pending_cancel() {
+        let v = parse_open_orders(OPEN_ORDERS).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].order.order_type, OrderType::LimitMaker);
+        assert_eq!(v[0].order.status, OrderStatus::New);
+        assert_eq!(v[0].order.avg_fill_price, None);
+        assert_eq!(
+            (v[0].order.created_ms, v[0].order.updated_ms),
+            (1704067200000, 1704067200500)
+        );
+        // PENDING_CANCEL keeps the open status implied by the executed qty.
+        assert_eq!(v[1].order.status, OrderStatus::PartiallyFilled);
+        assert_eq!(v[1].order.avg_fill_price, Some(dec!(45000)));
+        assert!(parse_open_orders("{}").is_err());
+    }
+
+    #[test]
+    fn status_map() {
+        for (s, want) in [
+            ("NEW", OrderStatus::New),
+            ("PARTIALLY_FILLED", OrderStatus::PartiallyFilled),
+            ("FILLED", OrderStatus::Filled),
+            ("CANCELED", OrderStatus::Canceled),
+            ("REJECTED", OrderStatus::Rejected),
+            ("EXPIRED", OrderStatus::Expired),
+            ("EXPIRED_IN_MATCH", OrderStatus::Expired),
+            ("PENDING_CANCEL", OrderStatus::New),
+        ] {
+            assert_eq!(order_status(s, Decimal::ZERO).unwrap(), want, "{s}");
+        }
+        assert!(order_status("WEIRD", Decimal::ZERO).is_err());
+    }
+
+    #[test]
+    fn cancel_response_uses_orig_client_order_id() {
+        let body = r#"{"symbol":"BTCUSDT","origClientOrderId":"mbabc","orderId":5,"orderListId":-1,
+            "clientOrderId":"cancelReq1","transactTime":10,"price":"1.0","origQty":"2.0",
+            "executedQty":"0","cummulativeQuoteQty":"0","status":"CANCELED","timeInForce":"GTC",
+            "type":"LIMIT","side":"SELL"}"#;
+        let o = parse_order(body).unwrap().order;
+        assert_eq!(o.client_order_id.as_str(), "mbabc");
+        assert_eq!(o.status, OrderStatus::Canceled);
+        assert_eq!(o.side, Side::Sell);
+        let market = body.replace("\"LIMIT\"", "\"MARKET\"");
+        assert_eq!(parse_order(&market).unwrap().order.price, None);
+        assert!(parse_order(&body.replace("\"2.0\"", "\"x\"")).is_err());
+    }
+
+    #[test]
+    fn my_trades() {
+        let v = parse_my_trades(MY_TRADES).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].order_id, v[0].trade_id), (28, 501));
+        assert_eq!(v[0].side, Side::Buy);
+        assert_eq!(v[0].liquidity, Liquidity::Taker);
+        assert_eq!(v[1].side, Side::Sell);
+        assert_eq!(v[1].liquidity, Liquidity::Maker);
+        assert_eq!(v[1].fee, dec!(0.0225));
+        let f = v[1].to_fill(ClientOrderId::parse("mbx").unwrap());
+        assert_eq!(f.fill_id, "502");
+        assert_eq!(f.client_order_id.as_str(), "mbx");
+        assert_eq!(f.mode, Mode::Live);
+        assert_eq!(f.ts_ms, 1704067201500);
+    }
+
+    #[test]
+    fn account_balances() {
+        let b = parse_account(ACCOUNT).unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[1].asset, "USDT");
+        assert_eq!((b[1].free, b[1].locked), (dec!(10000), dec!(40)));
+        assert!(parse_account("[]").is_err());
+    }
+
+    #[test]
+    fn execution_report_new() {
+        let (o, f) = parse_execution_report(ER_NEW).unwrap().unwrap();
+        assert!(f.is_none());
+        assert_eq!(o.status, OrderStatus::New);
+        assert_eq!(
+            o.client_order_id.as_str(),
+            "mb0190a1b2c3d47e5f8a9b000000000002"
+        );
+        assert_eq!(o.order_type, OrderType::LimitMaker);
+        assert_eq!(o.price, Some(dec!(40000)));
+        assert_eq!(o.exchange_order_id.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn execution_report_trade() {
+        let (o, f) = parse_execution_report(ER_TRADE).unwrap().unwrap();
+        assert_eq!(o.status, OrderStatus::Filled);
+        assert_eq!(o.filled_qty, dec!(0.001));
+        assert_eq!(o.avg_fill_price, Some(dec!(40000)));
+        let f = f.unwrap();
+        assert_eq!(f.fill_id, "777");
+        assert_eq!(
+            (f.price, f.qty, f.fee),
+            (dec!(40000), dec!(0.001), dec!(0.04))
+        );
+        assert_eq!(f.fee_asset, "USDT");
+        assert_eq!(f.liquidity, Liquidity::Maker);
+        assert_eq!(f.ts_ms, 1704067260099);
+    }
+
+    #[test]
+    fn execution_report_canceled_bare_event() {
+        let (o, f) = parse_execution_report(ER_CANCELED).unwrap().unwrap();
+        assert!(f.is_none());
+        assert_eq!(
+            o.client_order_id.as_str(),
+            "mb0190a1b2c3d47e5f8a9b000000000003"
+        );
+        assert_eq!(o.status, OrderStatus::Canceled);
+        assert_eq!(o.filled_qty, dec!(0.0005));
+    }
+
+    #[test]
+    fn execution_report_ignores_other_messages() {
+        let acct =
+            r#"{"subscriptionId":0,"event":{"e":"outboundAccountPosition","E":1,"u":1,"B":[]}}"#;
+        assert_eq!(parse_execution_report(acct).unwrap(), None);
+        let resp = r#"{"id":"x","status":200,"result":{"subscriptionId":0}}"#;
+        assert_eq!(parse_execution_report(resp).unwrap(), None);
+        assert!(parse_execution_report("not json").is_err());
+        let bad = ER_NEW.replace("\"X\":\"NEW\"", "\"X\":\"???\"");
+        assert!(parse_execution_report(&bad).is_err());
     }
 }

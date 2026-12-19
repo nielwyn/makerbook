@@ -1,0 +1,555 @@
+//! Live executor for one symbol on an [`Exchange`] (Binance spot testnet only).
+//!
+//! The exchange is the source of truth. Local state ([`OrderState`]) is advanced from three
+//! inputs, all deduplicated so each change is emitted once:
+//! - submit / cancel responses,
+//! - user-data-stream execution reports ([`LiveExecutor::on_execution`]),
+//! - [`LiveExecutor::reconcile`] (at start, after every stream reconnect and every 60 s):
+//!   own fills since the last seen fill, open orders, and a lookup of every locally open order
+//!   the exchange no longer lists.
+//!
+//! Fill-driven statuses (partially_filled, filled) only come from fills, so the C4 order
+//! `order_update → fill → order_update` holds. A terminal status reported while fills are still
+//! missing locally waits until the fills arrive.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use makerbook_domain::{
+    ClientOrderId, Exchange, ExchangeError, Fill, Mode, Order, OrderRequest, OrderStatus,
+    OrderType, Symbol, SymbolRules, TsMs,
+};
+use makerbook_risk::KillSwitch;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+
+use crate::{Clock, ExecError, ExecEvent, Executor, OrderState};
+
+const EVENT_CAPACITY: usize = 16_384;
+/// Periodic reconcile.
+const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+/// cancel_all waits this long (inside the C4 1 s halt budget); later confirmations still apply.
+const CANCEL_ALL_TIMEOUT: Duration = Duration::from_millis(800);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug)]
+struct Book {
+    state: OrderState,
+    /// Newest own fill seen; the next reconcile asks for fills since then.
+    since_ms: TsMs,
+}
+
+struct Core {
+    ex: Arc<dyn Exchange>,
+    symbol: Symbol,
+    rules: SymbolRules,
+    clock: Arc<dyn Clock>,
+    events: broadcast::Sender<ExecEvent>,
+    book: Mutex<Book>,
+    /// Serialises submits and reconciles so reconcile never judges an in-flight order.
+    op: tokio::sync::Mutex<()>,
+}
+
+impl Core {
+    fn lock(&self) -> MutexGuard<'_, Book> {
+        lock(&self.book)
+    }
+
+    fn emit(&self, ev: ExecEvent) {
+        let _ = self.events.send(ev);
+    }
+
+    fn transition(
+        &self,
+        book: &mut Book,
+        id: &ClientOrderId,
+        next: OrderStatus,
+        ts_ms: TsMs,
+        reason: Option<String>,
+    ) -> Option<Order> {
+        match book.state.transition(id, next, ts_ms, reason) {
+            Ok(o) => {
+                self.emit(ExecEvent::OrderUpdate(o.clone()));
+                Some(o)
+            }
+            Err(e) => {
+                tracing::warn!(client_order_id = id.as_str(), error = %e, "live order transition skipped");
+                None
+            }
+        }
+    }
+
+    /// Inserts an order first seen on the exchange (no event; its first status change emits).
+    fn ensure_known(book: &mut Book, remote: &Order) {
+        if book.state.get(&remote.client_order_id).is_none() {
+            book.state.insert(&OrderRequest {
+                client_order_id: remote.client_order_id.clone(),
+                strategy_id: remote.strategy_id,
+                symbol: remote.symbol.clone(),
+                side: remote.side,
+                order_type: remote.order_type,
+                time_in_force: remote.time_in_force,
+                qty: remote.qty,
+                price: remote.price,
+                mode: Mode::Live,
+                ts_ms: remote.created_ms,
+            });
+        }
+    }
+
+    /// Applies the exchange's view of an order. Returns the order when its status changed.
+    fn apply_order(&self, book: &mut Book, remote: &Order) -> Option<Order> {
+        if remote.symbol != self.symbol {
+            return None;
+        }
+        Self::ensure_known(book, remote);
+        let id = &remote.client_order_id;
+        if let Some(eid) = &remote.exchange_order_id {
+            if book
+                .state
+                .get(id)
+                .is_some_and(|o| o.exchange_order_id.is_none())
+            {
+                let _ = book.state.set_exchange_order_id(id, eid.clone());
+            }
+        }
+        let local = book.state.get(id)?.clone();
+        let ts = remote.updated_ms.max(local.updated_ms);
+        match remote.status {
+            OrderStatus::PendingNew => None,
+            OrderStatus::New | OrderStatus::PartiallyFilled | OrderStatus::Filled => (local.status
+                == OrderStatus::PendingNew)
+                .then(|| self.transition(book, id, OrderStatus::New, ts, None))
+                .flatten(),
+            terminal @ (OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected) => {
+                if !local.status.is_open() || remote.filled_qty > local.filled_qty {
+                    // Already final, or fills still missing (they arrive first).
+                    return None;
+                }
+                if !local.status.can_transition_to(terminal) {
+                    tracing::warn!(client_order_id = id.as_str(), from = %local.status, to = %terminal, "exchange status not allowed by C1; ignored");
+                    return None;
+                }
+                self.transition(book, id, terminal, ts, remote.reject_reason.clone())
+            }
+        }
+    }
+
+    /// Applies one own fill (order must be known). Returns whether it was new.
+    fn apply_fill(&self, book: &mut Book, fill: &Fill) -> bool {
+        if fill.symbol != self.symbol {
+            return false;
+        }
+        let Some(local) = book.state.get(&fill.client_order_id).cloned() else {
+            return false;
+        };
+        let mut fill = fill.clone();
+        fill.strategy_id = local.strategy_id;
+        fill.mode = Mode::Live;
+        if local.status == OrderStatus::PendingNew {
+            // C4 rule 2: an order_update precedes any fill.
+            self.transition(
+                book,
+                &fill.client_order_id,
+                OrderStatus::New,
+                fill.ts_ms,
+                None,
+            );
+        }
+        match book.state.apply_fill(&fill) {
+            Ok(Some(updated)) => {
+                book.since_ms = book.since_ms.max(fill.ts_ms);
+                self.emit(ExecEvent::Fill(fill));
+                self.emit(ExecEvent::OrderUpdate(updated));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(client_order_id = fill.client_order_id.as_str(), fill_id = %fill.fill_id, error = %e, "live fill not applied");
+                false
+            }
+        }
+    }
+
+    fn on_execution(&self, order: &Order, fill: Option<&Fill>) {
+        let mut book = self.lock();
+        self.apply_order(&mut book, order);
+        if let Some(f) = fill {
+            if self.apply_fill(&mut book, f) {
+                // A terminal status in the same report could only apply after the fill.
+                self.apply_order(&mut book, order);
+            }
+        }
+    }
+
+    /// Reason to reject before sending, if any.
+    fn precheck(&self, req: &OrderRequest) -> Option<String> {
+        if req.symbol != self.symbol {
+            return Some(format!(
+                "symbol {} does not match executor symbol {}",
+                req.symbol, self.symbol
+            ));
+        }
+        if req.mode != Mode::Live {
+            return Some(format!("mode {} is not live", req.mode));
+        }
+        match (req.order_type, req.price) {
+            (OrderType::Market, _) => {
+                if req.qty <= makerbook_domain::Decimal::ZERO
+                    || self.rules.round_qty(req.qty) != req.qty
+                    || req.qty < self.rules.min_qty
+                {
+                    return Some(format!("invalid market order qty {}", req.qty));
+                }
+                None
+            }
+            (_, None) => Some("limit order requires a price".to_string()),
+            (_, Some(p)) => self.rules.validate(p, req.qty).err().map(|e| e.to_string()),
+        }
+    }
+
+    async fn submit(&self, req: OrderRequest) -> Result<Order, ExecError> {
+        let _op = self.op.lock().await;
+        let id = req.client_order_id.clone();
+        {
+            let mut book = self.lock();
+            if let Some(existing) = book.state.get(&id) {
+                return Ok(existing.clone());
+            }
+            book.state.insert(&req);
+            if let Some(reason) = self.precheck(&req) {
+                let now = self.clock.now_ms();
+                return self
+                    .transition(&mut book, &id, OrderStatus::Rejected, now, Some(reason))
+                    .ok_or_else(|| ExecError::UnknownOrder(id.as_str().to_string()));
+            }
+        }
+        match self.ex.place_order(&req).await {
+            Ok(remote) => {
+                let needs_fills = {
+                    let mut book = self.lock();
+                    self.apply_order(&mut book, &remote);
+                    book.state
+                        .get(&id)
+                        .is_some_and(|o| remote.filled_qty > o.filled_qty)
+                };
+                if needs_fills {
+                    // Matched on arrival: pull the fills now (the stream may also deliver them).
+                    if let Err(e) = self.reconcile_fills(req.ts_ms.min(remote.created_ms)).await {
+                        tracing::warn!(client_order_id = id.as_str(), error = %e, "fetching submit fills failed");
+                    }
+                }
+            }
+            Err(e @ (ExchangeError::Rejected { .. } | ExchangeError::RateLimited { .. })) => {
+                // Definitely not placed.
+                let now = self.clock.now_ms();
+                let mut book = self.lock();
+                self.transition(
+                    &mut book,
+                    &id,
+                    OrderStatus::Rejected,
+                    now,
+                    Some(format!("exchange: {e}")),
+                );
+            }
+            Err(e) => {
+                // Outcome unknown: stays pending_new; reconcile settles it.
+                tracing::warn!(client_order_id = id.as_str(), error = %e, "live submit outcome unknown");
+                return Err(ExecError::Exchange(e));
+            }
+        }
+        self.lock()
+            .state
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ExecError::UnknownOrder(id.as_str().to_string()))
+    }
+
+    async fn cancel(&self, symbol: &Symbol, id: &ClientOrderId) -> Result<Order, ExecError> {
+        match self.lock().state.get(id) {
+            Some(o) if &o.symbol == symbol && o.status.is_open() => {}
+            Some(o) if &o.symbol == symbol => {
+                return Err(ExecError::NotOpen(id.as_str().to_string()))
+            }
+            _ => return Err(ExecError::UnknownOrder(id.as_str().to_string())),
+        }
+        match self.ex.cancel_order(symbol, id).await {
+            Ok(remote) => {
+                let mut book = self.lock();
+                self.apply_order(&mut book, &remote);
+                book.state
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| ExecError::UnknownOrder(id.as_str().to_string()))
+            }
+            Err(ExchangeError::Rejected { .. } | ExchangeError::NotFound(_)) => {
+                // Already gone (filled, canceled elsewhere, or by a concurrent cancel).
+                if let Ok(remote) = self.ex.get_order(symbol, id).await {
+                    let mut book = self.lock();
+                    self.apply_order(&mut book, &remote);
+                }
+                Err(ExecError::NotOpen(id.as_str().to_string()))
+            }
+            Err(e) => Err(ExecError::Exchange(e)),
+        }
+    }
+
+    async fn reconcile_fills(&self, since_ms: TsMs) -> Result<usize, ExecError> {
+        let fills = self.ex.my_fills(&self.symbol, since_ms).await?;
+        let mut n = 0;
+        for f in fills {
+            let known = self.lock().state.get(&f.client_order_id).is_some();
+            if !known {
+                match self.ex.get_order(&self.symbol, &f.client_order_id).await {
+                    Ok(remote) => {
+                        let mut book = self.lock();
+                        Self::ensure_known(&mut book, &remote);
+                    }
+                    Err(e) => {
+                        tracing::warn!(client_order_id = f.client_order_id.as_str(), error = %e, "unknown order of fill");
+                        continue;
+                    }
+                }
+            }
+            if self.apply_fill(&mut self.lock(), &f) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    async fn reconcile(&self) -> Result<usize, ExecError> {
+        let _op = self.op.lock().await;
+        let since = self.lock().since_ms;
+        let mut changes = self.reconcile_fills(since).await?;
+        let remote_open = self.ex.open_orders(&self.symbol).await?;
+        let listed: BTreeSet<ClientOrderId> = remote_open
+            .iter()
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        {
+            let mut book = self.lock();
+            for o in &remote_open {
+                if self.apply_order(&mut book, o).is_some() {
+                    changes += 1;
+                }
+            }
+        }
+        let missing: Vec<ClientOrderId> = self
+            .lock()
+            .state
+            .open_orders()
+            .into_iter()
+            .map(|o| o.client_order_id)
+            .filter(|id| !listed.contains(id))
+            .collect();
+        for id in missing {
+            match self.ex.get_order(&self.symbol, &id).await {
+                Ok(remote) => {
+                    if self.apply_order(&mut self.lock(), &remote).is_some() {
+                        changes += 1;
+                    }
+                }
+                Err(ExchangeError::NotFound(_)) => {
+                    let now = self.clock.now_ms();
+                    let mut book = self.lock();
+                    if book
+                        .state
+                        .get(&id)
+                        .is_some_and(|o| o.status == OrderStatus::PendingNew)
+                        && self
+                            .transition(
+                                &mut book,
+                                &id,
+                                OrderStatus::Rejected,
+                                now,
+                                Some("not found on exchange".into()),
+                            )
+                            .is_some()
+                    {
+                        changes += 1;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(client_order_id = id.as_str(), error = %e, "reconcile lookup failed")
+                }
+            }
+        }
+        if changes > 0 {
+            tracing::info!(symbol = %self.symbol, changes, "live reconcile applied changes");
+        }
+        Ok(changes)
+    }
+}
+
+async fn periodic(core: Weak<Core>, mut shutdown: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(RECONCILE_EVERY);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tick.tick() => {}
+        }
+        let Some(core) = core.upgrade() else { return };
+        if let Err(e) = core.reconcile().await {
+            tracing::warn!(symbol = %core.symbol, error = %e, "periodic reconcile failed");
+        }
+    }
+}
+
+/// Live executor for one symbol. Shared by every live strategy on that symbol.
+pub struct LiveExecutor {
+    core: Arc<Core>,
+    kill: KillSwitch,
+    shutdown_tx: watch::Sender<bool>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for LiveExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveExecutor")
+            .field("symbol", &self.core.symbol)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveExecutor {
+    /// Reconciles once (own fills since `since_ms`, open orders), then reconciles every 60 s
+    /// in the background. Must be called inside a tokio runtime.
+    pub async fn start(
+        ex: Arc<dyn Exchange>,
+        symbol: Symbol,
+        rules: SymbolRules,
+        kill: KillSwitch,
+        clock: Arc<dyn Clock>,
+        since_ms: TsMs,
+    ) -> Result<Arc<Self>, ExecError> {
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let core = Arc::new(Core {
+            ex,
+            symbol,
+            rules,
+            clock,
+            events,
+            book: Mutex::new(Book {
+                state: OrderState::new(),
+                since_ms,
+            }),
+            op: tokio::sync::Mutex::new(()),
+        });
+        core.reconcile().await?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(periodic(Arc::downgrade(&core), shutdown_rx));
+        Ok(Arc::new(Self {
+            core,
+            kill,
+            shutdown_tx,
+            task: Mutex::new(Some(task)),
+        }))
+    }
+
+    /// Brings local state in line with the exchange; returns the number of changes emitted.
+    pub async fn reconcile(&self) -> Result<usize, ExecError> {
+        self.core.reconcile().await
+    }
+
+    /// Applies one user-data-stream execution report (other symbols are ignored).
+    pub fn on_execution(&self, order: &Order, fill: Option<&Fill>) {
+        self.core.on_execution(order, fill);
+    }
+
+    /// The executor's symbol.
+    pub fn symbol(&self) -> &Symbol {
+        &self.core.symbol
+    }
+
+    /// Stops the periodic reconcile.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handle = lock(&self.task).take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for LiveExecutor {
+    fn drop(&mut self) {
+        if let Some(h) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            h.abort();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Executor for LiveExecutor {
+    fn mode(&self) -> Mode {
+        Mode::Live
+    }
+
+    async fn submit(&self, req: OrderRequest) -> Result<Order, ExecError> {
+        if self.kill.is_halted() {
+            return Err(ExecError::Halted);
+        }
+        self.core.submit(req).await
+    }
+
+    async fn cancel(&self, symbol: &Symbol, id: &ClientOrderId) -> Result<Order, ExecError> {
+        self.core.cancel(symbol, id).await
+    }
+
+    /// Cancels every open order concurrently. Waits up to 800 ms; orders whose cancel is not
+    /// confirmed by then are still returned (counted) and their cancels keep running.
+    async fn cancel_all(&self) -> Result<Vec<Order>, ExecError> {
+        let open = self.core.lock().state.open_orders();
+        let handles: Vec<(Order, JoinHandle<Result<Order, ExecError>>)> = open
+            .into_iter()
+            .map(|o| {
+                let core = Arc::clone(&self.core);
+                let id = o.client_order_id.clone();
+                let symbol = o.symbol.clone();
+                (
+                    o,
+                    tokio::spawn(async move { core.cancel(&symbol, &id).await }),
+                )
+            })
+            .collect();
+        let deadline = tokio::time::Instant::now() + CANCEL_ALL_TIMEOUT;
+        let mut out = Vec::new();
+        for (snapshot, mut h) in handles {
+            match tokio::time::timeout_at(deadline, &mut h).await {
+                Ok(Ok(Ok(order))) => out.push(order),
+                Ok(Ok(Err(ExecError::NotOpen(_) | ExecError::UnknownOrder(_)))) => {}
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(client_order_id = snapshot.client_order_id.as_str(), error = %e, "live cancel failed");
+                }
+                Ok(Err(e)) => tracing::warn!(error = %e, "live cancel task failed"),
+                Err(_) => {
+                    tracing::warn!(
+                        client_order_id = snapshot.client_order_id.as_str(),
+                        "live cancel unconfirmed after 800 ms; counted"
+                    );
+                    out.push(snapshot);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn open_orders(&self) -> Result<Vec<Order>, ExecError> {
+        Ok(self.core.lock().state.open_orders())
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<ExecEvent> {
+        self.core.events.subscribe()
+    }
+}

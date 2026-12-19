@@ -1,0 +1,20 @@
+{
+  "makerCommission": 0,
+  "takerCommission": 0,
+  "buyerCommission": 0,
+  "sellerCommission": 0,
+  "canTrade": true,
+  "canWithdraw": false,
+  "canDeposit": false,
+  "brokered": false,
+  "requireSelfTradePrevention": false,
+  "preventSor": false,
+  "updateTime": 1704067200000,
+  "accountType": "SPOT",
+  "balances": [
+    { "asset": "BTC", "free": "1.00000000", "locked": "0.00100000" },
+    { "asset": "USDT", "free": "10000.00000000", "locked": "40.00000000" }
+  ],
+  "permissions": ["SPOT"],
+  "uid": 1
+}
