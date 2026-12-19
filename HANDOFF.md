@@ -1,7 +1,7 @@
 # HANDOFF — 2026-12-19
 
 ## State
-- main @ 7932d5e (pushed). Steps done and ticked in README.md: 00–11 (10b merged after verification).
+- main @ dc1e024 (pushed). Steps done and ticked in README.md: 00–11 (10b merged after verification).
 - Remaining: 12 (deploy) only. 10b notes are already in 12-deploy.md.
 
 ## Next session (dispatcher)
