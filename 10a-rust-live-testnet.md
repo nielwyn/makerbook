@@ -9,6 +9,7 @@ MODE_LIVE in the engine works against testnet.binance.vision only: BinanceTestne
 - Test-only env vars introduced here (never committed/logged): MAKERBOOK_TESTNET_API_KEY, MAKERBOOK_TESTNET_API_SECRET.
 
 ## Context
+Notes from step 07 (read engine/bin/engine/src/{runtime,server,credentials}.rs before wiring): feeds + paper executors are keyed per (symbol, interval); Credentials (binance+testnet only, redacted Debug) is already stored by SetExchangeCredentials; MODE_LIVE with gate on currently returns UNIMPLEMENTED — replace that branch; tests use serve_with_listener + FakeMarketData in tests/grpc.rs; on halt each strategy task cancels its own orders while cancel_all runs on every executor; executor submit errors surface as risk_rejected.
 Safety (hard):
 - Trading/stream hosts allow-list: testnet.binance.vision, stream.testnet.binance.vision, ws-api.testnet.binance.vision. BinanceTestnet::new rejects others (MarketError::Config). No mainnet trading path.
 - Endpoints allowed: GET /api/v3/time, /api/v3/exchangeInfo, /api/v3/depth, /api/v3/klines; signed POST/DELETE/GET /api/v3/order, GET /api/v3/openOrders, DELETE /api/v3/openOrders, GET /api/v3/myTrades, GET /api/v3/account; user-data stream. Nothing else (no /sapi, withdraw, transfer, convert, margin, futures).

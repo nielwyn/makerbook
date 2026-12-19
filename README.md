@@ -12,7 +12,7 @@ Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 | 04 | 04-rust-indicators-strategy.md | EMA/RSI/ATR/VWAP, Strategy, DCA, EMA×RSI | 02 | [x] |
 | 05 | 05-rust-backtester.md | dump import, replay, fees/slippage, metrics | 03, 04, 06 | [x] |
 | 06 | 06-rust-risk-paper-exec.md | order state machine, paper exec, risk, kill switch | 03, 04 | [x] |
-| 07 | 07-rust-grpc-server.md | tonic server wiring | 03–06 | [ ] |
+| 07 | 07-rust-grpc-server.md | tonic server wiring | 03–06 | [x] |
 | 08a | 08a-go-store-auth.md | Go module, enginepb, config, pgxpool+sqlc store, migrations, auth | 02, 07 | [ ] |
 | 08b | 08b-go-api-services.md | gRPC client, event consumer, WS hub, backtest jobs, HTTP routes, main | 08a | [ ] |
 | 09 | 09-svelte-ui.md | dashboard, strategies, backtests, orders, kill switch | 08b | [ ] |
