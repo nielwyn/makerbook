@@ -76,6 +76,25 @@ impl OrderState {
         Ok(order.clone())
     }
 
+    /// Reopens an order that was closed locally without the exchange saying so (a write-off
+    /// after repeated "not found" lookups) once the exchange shows it after all: status
+    /// back to new (partially_filled when it has fills), reject_reason cleared. This is the
+    /// only way out of a terminal status; callers use it only for their own write-offs.
+    pub fn revive(&mut self, id: &ClientOrderId, ts_ms: TsMs) -> Result<Order, ExecError> {
+        let order = self.orders.get_mut(id).ok_or_else(|| unknown(id))?;
+        if order.status.is_open() {
+            return Ok(order.clone());
+        }
+        order.status = if order.filled_qty > Decimal::ZERO {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::New
+        };
+        order.reject_reason = None;
+        order.updated_ms = order.updated_ms.max(ts_ms);
+        Ok(order.clone())
+    }
+
     /// Records the exchange's order id.
     pub fn set_exchange_order_id(
         &mut self,
@@ -262,6 +281,33 @@ mod tests {
             s.transition(&id("x"), OrderStatus::New, 1, None),
             Err(ExecError::UnknownOrder("x".into()))
         );
+    }
+
+    #[test]
+    fn revive_reopens_a_written_off_order() {
+        let mut s = OrderState::new();
+        s.insert(&req("a", Side::Buy, dec!(1), Some(dec!(10)), 0));
+        s.transition(&id("a"), OrderStatus::Rejected, 1, Some("gone".into()))
+            .unwrap();
+        let o = s.revive(&id("a"), 5).unwrap();
+        assert_eq!(
+            (o.status, o.reject_reason, o.updated_ms),
+            (OrderStatus::New, None, 5)
+        );
+        // Open already: unchanged.
+        assert_eq!(s.revive(&id("a"), 9).unwrap().updated_ms, 5);
+        s.apply_fill(&fill("a", "f1", dec!(0.5), dec!(10), 6))
+            .unwrap();
+        s.transition(&id("a"), OrderStatus::Expired, 7, None)
+            .unwrap();
+        assert_eq!(
+            s.revive(&id("a"), 8).unwrap().status,
+            OrderStatus::PartiallyFilled
+        );
+        assert!(matches!(
+            s.revive(&id("zz"), 1),
+            Err(ExecError::UnknownOrder(_))
+        ));
     }
 
     #[test]

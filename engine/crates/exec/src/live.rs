@@ -6,7 +6,10 @@
 //! - user-data-stream execution reports ([`LiveExecutor::on_execution`]),
 //! - [`LiveExecutor::reconcile`] (at start, after every stream reconnect and every 60 s):
 //!   own fills since the last seen fill, open orders, and a lookup of every locally open order
-//!   the exchange no longer lists.
+//!   the exchange no longer lists. An order the exchange keeps not knowing (3 consecutive
+//!   "not found" lookups over >= 30 s) is written off: pending → rejected, open → expired. If
+//!   the exchange shows it after all (listing, stream report or fill) it is reopened and its
+//!   fills applied.
 //!
 //! Ownership: orders this executor submits carry their strategy. Orders first seen on the
 //! exchange (e.g. after an engine restart) belong to the strategy that registered their
@@ -36,6 +39,22 @@ const EVENT_CAPACITY: usize = 16_384;
 const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 /// cancel_all waits this long (inside the C4 1 s halt budget); later confirmations still apply.
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_millis(800);
+/// An order the exchange does not know is written off only after this many consecutive
+/// "not found" lookups ...
+const WRITE_OFF_MISSES: u32 = 3;
+/// ... spanning at least this long (an unknown-outcome submit may still be in flight).
+const WRITE_OFF_AFTER_MS: i64 = 30_000;
+/// Reason of a write-off of a pending order (unknown submit outcome, never found).
+const NOT_FOUND_REASON: &str = "not found on exchange";
+/// Reason of a write-off of an open order that vanished from the exchange.
+const VANISHED_REASON: &str = "vanished from exchange";
+
+/// Consecutive "not found" lookups of one order.
+#[derive(Debug, Clone, Copy)]
+struct Misses {
+    count: u32,
+    first_ms: TsMs,
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -50,6 +69,11 @@ struct Book {
     owners: BTreeMap<ClientOrderId, StrategyId>,
     /// Fills of known orders without an owner, replayed to the owner when it registers.
     unowned_fills: BTreeMap<ClientOrderId, Vec<Fill>>,
+    /// "Not found" lookups per order since it was last seen on the exchange.
+    misses: BTreeMap<ClientOrderId, Misses>,
+    /// Orders closed locally because the exchange kept not knowing them. Reopened (and their
+    /// fills applied) if the exchange shows them after all.
+    written_off: BTreeSet<ClientOrderId>,
 }
 
 impl Book {
@@ -134,6 +158,25 @@ impl Core {
         }
     }
 
+    /// Reopens a written-off order the exchange shows after all (emits its order_update).
+    fn revive(&self, book: &mut Book, id: &ClientOrderId, ts_ms: TsMs) -> Option<Order> {
+        if !book.written_off.remove(id) {
+            return None;
+        }
+        match book.state.revive(id, ts_ms) {
+            Ok(o) => {
+                tracing::warn!(client_order_id = id.as_str(), status = %o.status, "written-off order found on exchange; reopened");
+                let o = book.attribute(o);
+                self.emit(ExecEvent::OrderUpdate(o.clone()));
+                Some(o)
+            }
+            Err(e) => {
+                tracing::warn!(client_order_id = id.as_str(), error = %e, "could not reopen order");
+                None
+            }
+        }
+    }
+
     /// Applies the exchange's view of an order. Returns the order when its status changed.
     fn apply_order(&self, book: &mut Book, remote: &Order) -> Option<Order> {
         if remote.symbol != self.symbol {
@@ -141,6 +184,11 @@ impl Core {
         }
         Self::ensure_known(book, remote);
         let id = &remote.client_order_id;
+        book.misses.remove(id);
+        let mut revived = None;
+        if remote.status != OrderStatus::PendingNew {
+            revived = self.revive(book, id, remote.updated_ms);
+        }
         if let Some(eid) = &remote.exchange_order_id {
             if book
                 .state
@@ -157,7 +205,8 @@ impl Core {
             OrderStatus::New | OrderStatus::PartiallyFilled | OrderStatus::Filled => (local.status
                 == OrderStatus::PendingNew)
                 .then(|| self.transition(book, id, OrderStatus::New, ts, None))
-                .flatten(),
+                .flatten()
+                .or(revived),
             terminal @ (OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected) => {
                 if !local.status.is_open() || remote.filled_qty > local.filled_qty {
                     // Already final, or fills still missing (they arrive first).
@@ -176,6 +225,10 @@ impl Core {
     fn apply_fill(&self, book: &mut Book, fill: &Fill) -> bool {
         if fill.symbol != self.symbol {
             return false;
+        }
+        if book.written_off.contains(&fill.client_order_id) {
+            // A fill of a written-off order: it existed after all; undo the write-off.
+            self.revive(book, &fill.client_order_id, fill.ts_ms);
         }
         let Some(local) = book.state.get(&fill.client_order_id).cloned() else {
             return false;
@@ -430,14 +483,32 @@ impl Core {
         for id in missing {
             match self.ex.get_order(&self.symbol, &id).await {
                 Ok(remote) => {
-                    if self.apply_order(&mut self.lock(), &remote).is_some() {
+                    let (changed, refetch_from) = {
+                        let mut book = self.lock();
+                        let changed = self.apply_order(&mut book, &remote).is_some();
+                        // Done on the exchange but fills missing locally (older than the
+                        // fill cursor): fetch them from the order's start.
+                        let refetch = book.state.get(&id).is_some_and(|o| {
+                            o.status.is_open()
+                                && !remote.status.is_open()
+                                && remote.filled_qty > o.filled_qty
+                        });
+                        (changed, refetch.then_some(remote.created_ms))
+                    };
+                    if changed {
                         changes += 1;
+                    }
+                    if let Some(from) = refetch_from {
+                        changes += self.reconcile_fills(from).await?;
+                        if self.apply_order(&mut self.lock(), &remote).is_some() {
+                            changes += 1;
+                        }
                     }
                 }
                 Err(ExchangeError::NotFound(_)) => {
                     let now = self.clock.now_ms();
                     let mut book = self.lock();
-                    if book.state.get(&id).is_none() {
+                    let Some(local) = book.state.get(&id).cloned() else {
                         // An owned id the exchange does not know: ignored from now on.
                         book.owners.remove(&id);
                         tracing::debug!(
@@ -445,21 +516,35 @@ impl Core {
                             "owned order not on exchange; ignored"
                         );
                         continue;
+                    };
+                    let m = *book
+                        .misses
+                        .entry(id.clone())
+                        .and_modify(|m| m.count += 1)
+                        .or_insert(Misses {
+                            count: 1,
+                            first_ms: now,
+                        });
+                    if m.count < WRITE_OFF_MISSES || now - m.first_ms < WRITE_OFF_AFTER_MS {
+                        tracing::info!(
+                            client_order_id = id.as_str(),
+                            misses = m.count,
+                            "order not found on exchange; will look again"
+                        );
+                        continue;
                     }
-                    if book
-                        .state
-                        .get(&id)
-                        .is_some_and(|o| o.status == OrderStatus::PendingNew)
-                        && self
-                            .transition(
-                                &mut book,
-                                &id,
-                                OrderStatus::Rejected,
-                                now,
-                                Some("not found on exchange".into()),
-                            )
-                            .is_some()
+                    let (next, reason) = if local.status == OrderStatus::PendingNew {
+                        (OrderStatus::Rejected, NOT_FOUND_REASON)
+                    } else {
+                        (OrderStatus::Expired, VANISHED_REASON)
+                    };
+                    if self
+                        .transition(&mut book, &id, next, now, Some(reason.into()))
+                        .is_some()
                     {
+                        tracing::warn!(client_order_id = id.as_str(), misses = m.count, status = %next, "order written off: {reason}");
+                        book.misses.remove(&id);
+                        book.written_off.insert(id.clone());
                         changes += 1;
                     }
                 }
@@ -529,6 +614,8 @@ impl LiveExecutor {
                 since_ms,
                 owners: BTreeMap::new(),
                 unowned_fills: BTreeMap::new(),
+                misses: BTreeMap::new(),
+                written_off: BTreeSet::new(),
             }),
             op: tokio::sync::Mutex::new(()),
         });

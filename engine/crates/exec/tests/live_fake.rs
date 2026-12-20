@@ -30,11 +30,21 @@ struct State {
     places: usize,
     cancels: usize,
     next_id: u64,
+    /// Orders the exchange has but does not show (get_order NotFound, not listed): an
+    /// in-flight or not-yet-visible order.
+    hidden: std::collections::BTreeSet<ClientOrderId>,
+    /// Errors returned (front first) by the next place_order calls after storing the order
+    /// (the outcome is unknown to the caller but the order exists).
+    place_errors_after_store: Vec<ExchangeError>,
+    /// Errors returned (front first) by the next cancels.
+    cancel_errors: Vec<ExchangeError>,
 }
 
 #[derive(Default)]
 struct FakeExchange {
     s: Mutex<State>,
+    /// When set, place_order waits for one notification before the order lands.
+    place_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeExchange {
@@ -109,6 +119,10 @@ impl MarketData for FakeExchange {
 #[async_trait::async_trait]
 impl Exchange for FakeExchange {
     async fn place_order(&self, req: &OrderRequest) -> Result<Order, ExchangeError> {
+        let gate = self.place_gate.lock().unwrap().clone();
+        if let Some(g) = gate {
+            g.notified().await;
+        }
         let mut s = self.s.lock().unwrap();
         s.places += 1;
         s.next_id += 1;
@@ -131,12 +145,19 @@ impl Exchange for FakeExchange {
             updated_ms: req.ts_ms,
         };
         s.orders.insert(o.client_order_id.clone(), o.clone());
+        if !s.place_errors_after_store.is_empty() {
+            return Err(s.place_errors_after_store.remove(0));
+        }
         Ok(o)
     }
     async fn cancel_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
         let mut s = self.s.lock().unwrap();
         s.cancels += 1;
-        match s.orders.get_mut(id) {
+        if !s.cancel_errors.is_empty() {
+            return Err(s.cancel_errors.remove(0));
+        }
+        let hidden = s.hidden.contains(id);
+        match s.orders.get_mut(id).filter(|_| !hidden) {
             Some(o) if o.status.is_open() => {
                 o.status = OrderStatus::Canceled;
                 Ok(o.clone())
@@ -148,22 +169,18 @@ impl Exchange for FakeExchange {
         }
     }
     async fn get_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
-        self.s
-            .lock()
-            .unwrap()
-            .orders
+        let s = self.s.lock().unwrap();
+        s.orders
             .get(id)
+            .filter(|_| !s.hidden.contains(id))
             .cloned()
             .ok_or_else(|| ExchangeError::NotFound(id.as_str().into()))
     }
     async fn open_orders(&self, _: &Symbol) -> Result<Vec<Order>, ExchangeError> {
-        Ok(self
-            .s
-            .lock()
-            .unwrap()
-            .orders
+        let s = self.s.lock().unwrap();
+        Ok(s.orders
             .values()
-            .filter(|o| o.status.is_open())
+            .filter(|o| o.status.is_open() && !s.hidden.contains(&o.client_order_id))
             .cloned()
             .collect())
     }
@@ -199,16 +216,17 @@ fn req(n: u32, price: rust_decimal::Decimal) -> OrderRequest {
 }
 
 async fn start(ex: Arc<FakeExchange>, kill: KillSwitch) -> Arc<LiveExecutor> {
-    LiveExecutor::start(
-        ex,
-        btc(),
-        rules(),
-        kill,
-        Arc::new(ManualClock::new(T0)),
-        T0 - 1,
-    )
-    .await
-    .unwrap()
+    start_with_clock(ex, kill, Arc::new(ManualClock::new(T0))).await
+}
+
+async fn start_with_clock(
+    ex: Arc<FakeExchange>,
+    kill: KillSwitch,
+    clock: Arc<ManualClock>,
+) -> Arc<LiveExecutor> {
+    LiveExecutor::start(ex, btc(), rules(), kill, clock, T0 - 1)
+        .await
+        .unwrap()
 }
 
 fn drain(rx: &mut broadcast::Receiver<ExecEvent>) -> Vec<ExecEvent> {
@@ -498,5 +516,135 @@ async fn unowned_lists_leftover_orders_with_their_fills_until_claimed() {
     let u = live.unowned();
     assert_eq!(u.len(), 1);
     assert_eq!(u[0].0.client_order_id, a.client_order_id);
+    live.shutdown().await;
+}
+
+// ------------------------------------------------- regressions (docs/review checklist #2/#6/#7/#9/#12)
+
+/// Was `bug_unknown_outcome_written_off_then_fill_dropped` (checklist #6): one NotFound
+/// after an unknown-outcome submit wrote the order off, and its later fill was dropped.
+/// Now: written off only after 3 misses over >= 30 s, and a later fill reopens it and applies.
+#[tokio::test]
+async fn unknown_outcome_written_off_only_after_misses_then_fill_applied() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(40, dec!(40000));
+    {
+        let mut s = ex.s.lock().unwrap();
+        s.hidden.insert(r.client_order_id.clone());
+        s.place_errors_after_store.push(ExchangeError::Timeout);
+    }
+    assert!(matches!(
+        live.submit(r.clone()).await,
+        Err(ExecError::Exchange(ExchangeError::Timeout))
+    ));
+    // Three quick misses: not enough time has passed.
+    for _ in 0..3 {
+        live.reconcile().await.unwrap();
+    }
+    let open = live.open_orders().await.unwrap();
+    assert_eq!(open.len(), 1, "written off before 30 s");
+    assert_eq!(open[0].status, OrderStatus::PendingNew);
+    clock.advance(31_000);
+    live.reconcile().await.unwrap();
+    assert!(
+        live.open_orders().await.unwrap().is_empty(),
+        "not written off after 4 misses / 31 s"
+    );
+
+    // The order existed after all and fills: the fill is applied, the order reopened.
+    let mut rx = live.subscribe();
+    ex.s.lock().unwrap().hidden.clear();
+    let (remote, fill) = ex.fill(&r.client_order_id, 700, dec!(0.001), T0 + 40_000);
+    live.on_execution(&remote, Some(&fill));
+    assert_eq!(
+        shape(&drain(&mut rx)),
+        vec!["order:new", "fill:700", "order:partially_filled"]
+    );
+    let open = live.open_orders().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].filled_qty, dec!(0.001));
+    live.shutdown().await;
+}
+
+/// A written-off order whose fill only shows up in myTrades is reopened by reconcile too.
+#[tokio::test]
+async fn written_off_order_fill_from_reconcile_is_applied() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(41, dec!(40000));
+    {
+        let mut s = ex.s.lock().unwrap();
+        s.hidden.insert(r.client_order_id.clone());
+        s.place_errors_after_store
+            .push(ExchangeError::Network("http 503".into()));
+    }
+    assert!(live.submit(r.clone()).await.is_err());
+    for _ in 0..3 {
+        live.reconcile().await.unwrap();
+        clock.advance(15_000);
+    }
+    assert!(live.open_orders().await.unwrap().is_empty());
+    ex.s.lock().unwrap().hidden.clear();
+    let mut rx = live.subscribe();
+    ex.fill(&r.client_order_id, 701, dec!(0.002), T0 + 50_000);
+    live.reconcile().await.unwrap();
+    assert_eq!(
+        shape(&drain(&mut rx)),
+        vec!["order:new", "fill:701", "order:filled"]
+    );
+    live.shutdown().await;
+}
+
+/// Was `bug_vanished_order_stays_open_forever` (checklist #6): a New order the exchange no
+/// longer knows (e.g. testnet reset) stayed open locally forever, freezing its strategy.
+#[tokio::test]
+async fn vanished_order_is_closed_after_repeated_misses() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(42, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    ex.s.lock().unwrap().orders.remove(&r.client_order_id);
+    let mut rx = live.subscribe();
+    for _ in 0..5 {
+        live.reconcile().await.unwrap();
+        clock.advance(20_000);
+    }
+    assert!(live.open_orders().await.unwrap().is_empty());
+    let evs = drain(&mut rx);
+    assert_eq!(shape(&evs), vec!["order:expired"]);
+    match &evs[0] {
+        ExecEvent::OrderUpdate(o) => {
+            assert_eq!(o.reject_reason.as_deref(), Some("vanished from exchange"))
+        }
+        other => panic!("{other:?}"),
+    }
+    live.shutdown().await;
+}
+
+/// A sighting resets the miss count (an order that is listed again is never written off).
+#[tokio::test]
+async fn sighting_resets_misses() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(43, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    for i in 0..6 {
+        let hide = i % 3 != 2;
+        let mut s = ex.s.lock().unwrap();
+        if hide {
+            s.hidden.insert(r.client_order_id.clone());
+        } else {
+            s.hidden.clear();
+        }
+        drop(s);
+        live.reconcile().await.unwrap();
+        clock.advance(20_000);
+    }
+    assert_eq!(live.open_orders().await.unwrap().len(), 1);
     live.shutdown().await;
 }
