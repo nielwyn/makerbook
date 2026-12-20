@@ -365,6 +365,15 @@ func PositionFromProto(p *enginepb.Position) (Position, error) {
 	if o.FeesPaidQuote, err = parseDec("position.fees_paid_quote", p.GetFeesPaidQuote()); err != nil {
 		return Position{}, err
 	}
+	o.OtherFees = make(map[string]decimal.Decimal, len(p.GetOtherFees()))
+	for asset, v := range p.GetOtherFees() {
+		if !assetRE.MatchString(asset) {
+			return Position{}, fmt.Errorf("convert position.other_fees: invalid asset %q", asset)
+		}
+		if o.OtherFees[asset], err = parseDec("position.other_fees", v); err != nil {
+			return Position{}, err
+		}
+	}
 	o.UpdatedMs = p.GetUpdatedMs()
 	return o, nil
 }

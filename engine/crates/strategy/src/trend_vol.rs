@@ -1,0 +1,465 @@
+//! Trend filter × volatility target (`trend_vol`, approved 2026-12-20).
+//!
+//! Port of the researched rule `w_trendvol` (testing/research/trend/signals.py: `sig_sma`,
+//! `realized_vol`, `volscale`, `band`), evaluated on each closed candle of the strategy's
+//! interval. The research ran it on daily bars (1h data resampled to UTC days, signal taken at
+//! the daily close); a `1d` candle stream is the same thing, so the strategy simply runs on
+//! `interval = 1d` candles. All math is Decimal (`rust_decimal` maths for ln/sqrt).
+//!
+//! Per candle j (closes c):
+//! - trend = 1 if SMA exists and c[j] > SMA(sma_period) else 0. SMA uses the last
+//!   min(n, j+1) closes once at least max(5, n/5) exist (research warm-up rule).
+//! - realized_vol = sqrt(var × per_year) of the log returns ln(c[i]/c[i-1]) for
+//!   i in max(1, j−vlb+1)..=j (sample variance, divisor max(1, len−1)); None while fewer than
+//!   max(5, vlb/5) returns exist. per_year = 365.25 days / interval.
+//! - volscale = 0 if no vol yet, 1 if vol <= 0, else min(1, target_vol / vol).
+//! - target = trend × volscale; held (banded) target changes only when
+//!   |target − held| >= band or the target hits 0 or 1 (and differs from held).
+//!
+//! Execution: the held target is a fraction of strategy equity (free quote + base × close).
+//! The strategy rebalances with urgent market orders (filled at the next price, like the
+//! research's next-open execution) when the held target changed this candle, or when the
+//! actual exposure is at least `band` away from it (a rejected/expired order or price drift).
+//! Long-only spot; nothing is emitted while an order of this strategy is open.
+
+use std::collections::VecDeque;
+
+use makerbook_domain::{
+    Candle, Decimal, Interval, Side, Signal, SignalSize, StrategyId, StrategyKind, Symbol,
+    TrendVolParams, TsMs, Urgency,
+};
+use rust_decimal::{MathematicalOps, RoundingStrategy};
+
+use crate::{accept_candle, Strategy, StrategyContext, StrategyError};
+
+/// Share of the free quote kept back on buys so the taker fee and slippage of a full-size
+/// market buy still fit the balance (not a fee rate: fees come from config).
+pub const QUOTE_RESERVE: Decimal = Decimal::from_parts(5, 0, 0, false, 3); // 0.005
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Research warm-up: an N-bar indicator needs at least max(5, N/5) bars.
+fn min_bars(n: usize) -> usize {
+    (n / 5).max(5)
+}
+
+/// The exposure computation alone (no orders): feed closes, read targets.
+#[derive(Debug, Clone)]
+pub struct TrendVolSignal {
+    sma_period: usize,
+    vol_lookback: usize,
+    target_vol: Decimal,
+    band: Decimal,
+    per_year: Decimal,
+    closes: VecDeque<Decimal>,
+    returns: VecDeque<Decimal>,
+    count: usize,
+    raw: Decimal,
+    held: Decimal,
+}
+
+impl TrendVolSignal {
+    /// Validates `params`; `interval` sets the annualization (365.25 days per year).
+    pub fn new(params: &TrendVolParams, interval: Interval) -> Result<Self, StrategyError> {
+        params
+            .validate()
+            .map_err(|e| StrategyError::InvalidParams(e.to_string()))?;
+        let to_usize = |p: u32| {
+            usize::try_from(p).map_err(|_| StrategyError::InvalidParams(format!("period {p}")))
+        };
+        // 365.25 × day / interval, exact in Decimal for every C1 interval.
+        let per_year =
+            Decimal::new(36525, 2) * Decimal::from(DAY_MS) / Decimal::from(interval.duration_ms());
+        Ok(Self {
+            sma_period: to_usize(params.sma_period)?,
+            vol_lookback: to_usize(params.vol_lookback)?,
+            target_vol: params.target_vol,
+            band: params.band,
+            per_year,
+            closes: VecDeque::new(),
+            returns: VecDeque::new(),
+            count: 0,
+            raw: Decimal::ZERO,
+            held: Decimal::ZERO,
+        })
+    }
+
+    /// Candles after which both the SMA and the vol window are full.
+    pub fn warmup(&self) -> usize {
+        self.sma_period.max(self.vol_lookback + 1)
+    }
+
+    /// Feeds one close; returns (raw target, held target). A close <= 0 is ignored.
+    pub fn update(&mut self, close: Decimal) -> (Decimal, Decimal) {
+        if close <= Decimal::ZERO {
+            return (self.raw, self.held);
+        }
+        if let Some(prev) = self.closes.back() {
+            // close and prev are > 0, so the ratio is > 0 and ln is defined.
+            let r = (close / *prev).checked_ln().unwrap_or(Decimal::ZERO);
+            self.returns.push_back(r);
+            if self.returns.len() > self.vol_lookback {
+                self.returns.pop_front();
+            }
+        }
+        self.closes.push_back(close);
+        if self.closes.len() > self.sma_period {
+            self.closes.pop_front();
+        }
+        self.count += 1;
+
+        let trend = match self.sma() {
+            Some(m) if close > m => Decimal::ONE,
+            _ => Decimal::ZERO,
+        };
+        let scale = match self.realized_vol() {
+            None => Decimal::ZERO,
+            Some(v) if v <= Decimal::ZERO => Decimal::ONE,
+            Some(v) => Decimal::ONE.min(self.target_vol / v),
+        };
+        let target = trend * scale;
+        self.raw = target;
+        let hits_edge = target != self.held && (target.is_zero() || target == Decimal::ONE);
+        if (target - self.held).abs() >= self.band || hits_edge {
+            self.held = target;
+        }
+        (self.raw, self.held)
+    }
+
+    /// Unbanded target of the last close.
+    pub fn raw_target(&self) -> Decimal {
+        self.raw
+    }
+
+    /// Banded (held) target exposure in [0, 1].
+    pub fn held_target(&self) -> Decimal {
+        self.held
+    }
+
+    fn sma(&self) -> Option<Decimal> {
+        let m = self.closes.len();
+        if m < min_bars(self.sma_period) {
+            return None;
+        }
+        let sum: Decimal = self.closes.iter().copied().sum();
+        Some(sum / Decimal::from(m))
+    }
+
+    fn realized_vol(&self) -> Option<Decimal> {
+        let k = self.returns.len();
+        if k < min_bars(self.vol_lookback) {
+            return None;
+        }
+        let n = Decimal::from(k);
+        let mu = self.returns.iter().copied().sum::<Decimal>() / n;
+        let ss: Decimal = self.returns.iter().map(|r| (*r - mu) * (*r - mu)).sum();
+        let var = ss / Decimal::from(k.saturating_sub(1).max(1));
+        (var * self.per_year).sqrt()
+    }
+}
+
+/// The `trend_vol` strategy (see the module docs).
+#[derive(Debug)]
+pub struct TrendVol {
+    id: StrategyId,
+    symbol: Symbol,
+    interval: Interval,
+    params: TrendVolParams,
+    signal: TrendVolSignal,
+    last_open_ms: Option<TsMs>,
+}
+
+impl TrendVol {
+    /// Validates `params` and builds the strategy.
+    pub fn new(
+        id: StrategyId,
+        symbol: Symbol,
+        interval: Interval,
+        params: TrendVolParams,
+    ) -> Result<Self, StrategyError> {
+        let signal = TrendVolSignal::new(&params, interval)?;
+        Ok(Self {
+            id,
+            symbol,
+            interval,
+            params,
+            signal,
+            last_open_ms: None,
+        })
+    }
+
+    /// Current held target exposure.
+    pub fn held_target(&self) -> Decimal {
+        self.signal.held_target()
+    }
+
+    fn signal(&self, candle: &Candle, side: Side, size: SignalSize, reason: String) -> Signal {
+        Signal {
+            strategy_id: self.id,
+            symbol: self.symbol.clone(),
+            side,
+            size,
+            limit_price: None,
+            urgency: Urgency::Urgent,
+            reason,
+            ts_ms: candle.close_time_ms,
+        }
+    }
+}
+
+fn floor8(d: Decimal) -> Decimal {
+    d.round_dp_with_strategy(8, RoundingStrategy::ToZero)
+}
+
+impl Strategy for TrendVol {
+    fn id(&self) -> StrategyId {
+        self.id
+    }
+
+    fn kind(&self) -> StrategyKind {
+        StrategyKind::TrendVol
+    }
+
+    fn symbol(&self) -> &Symbol {
+        &self.symbol
+    }
+
+    fn interval(&self) -> Interval {
+        self.interval
+    }
+
+    fn warmup_candles(&self) -> usize {
+        self.signal.warmup()
+    }
+
+    fn on_candle(&mut self, candle: &Candle, ctx: &StrategyContext<'_>) -> Vec<Signal> {
+        if !accept_candle(candle, &self.symbol, self.interval, &mut self.last_open_ms) {
+            return Vec::new();
+        }
+        let before = self.signal.held_target();
+        let (raw, held) = self.signal.update(candle.close);
+        if ctx.open_orders > 0 || candle.close <= Decimal::ZERO {
+            return Vec::new();
+        }
+        let close = candle.close;
+        let qty = ctx.position.qty.max(Decimal::ZERO);
+        let quote = ctx.quote_balance.max(Decimal::ZERO);
+        let value = qty * close;
+        let equity = quote + value;
+        if equity <= Decimal::ZERO {
+            return Vec::new();
+        }
+        let current = value / equity;
+        let diff = held - current;
+        let changed = held != before;
+        if diff.is_zero() || !(changed || diff.abs() >= self.params.band) {
+            return Vec::new();
+        }
+        let r2 = |d: Decimal| d.round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+        let reason = format!(
+            "trend_vol target {} (raw {}, exposure {}, sma {})",
+            r2(held).normalize(),
+            r2(raw).normalize(),
+            r2(current).normalize(),
+            self.params.sma_period
+        );
+        if held.is_zero() {
+            if qty.is_zero() {
+                return Vec::new();
+            }
+            return vec![self.signal(candle, Side::Sell, SignalSize::ClosePosition, reason)];
+        }
+        if diff > Decimal::ZERO {
+            let spendable = quote * (Decimal::ONE - QUOTE_RESERVE);
+            let amount = floor8((diff * equity).min(spendable));
+            if amount <= Decimal::ZERO {
+                return Vec::new();
+            }
+            vec![self.signal(candle, Side::Buy, SignalSize::QuoteAmount(amount), reason)]
+        } else {
+            let sell = floor8(((-diff) * equity / close).min(qty));
+            if sell <= Decimal::ZERO {
+                return Vec::new();
+            }
+            vec![self.signal(candle, Side::Sell, SignalSize::BaseQty(sell), reason)]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{btc, flat, sid};
+    use makerbook_domain::Position;
+    use rust_decimal_macros::dec;
+
+    fn params() -> TrendVolParams {
+        TrendVolParams {
+            sma_period: 20,
+            target_vol: dec!(0.4),
+            vol_lookback: 10,
+            band: dec!(0.1),
+        }
+    }
+
+    fn day(i: i64, close: Decimal) -> Candle {
+        let d = Interval::D1.duration_ms();
+        Candle {
+            symbol: btc(),
+            interval: Interval::D1,
+            open_time_ms: i * d,
+            close_time_ms: i * d + d - 1,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: Decimal::ONE,
+            quote_volume: close,
+            trades: 1,
+            closed: true,
+        }
+    }
+
+    fn strat() -> TrendVol {
+        TrendVol::new(sid(), btc(), Interval::D1, params()).unwrap()
+    }
+
+    fn ctx<'a>(pos: &'a Position, quote: Decimal, open: usize) -> StrategyContext<'a> {
+        StrategyContext {
+            position: pos,
+            quote_balance: quote,
+            top_of_book: None,
+            open_orders: open,
+        }
+    }
+
+    #[test]
+    fn new_validates_and_reports_metadata() {
+        let s = strat();
+        assert_eq!(s.kind(), StrategyKind::TrendVol);
+        assert_eq!(s.id(), sid());
+        assert_eq!(s.symbol(), &btc());
+        assert_eq!(s.interval(), Interval::D1);
+        assert_eq!(s.warmup_candles(), 20);
+        let bad = TrendVolParams {
+            sma_period: 5,
+            ..params()
+        };
+        assert!(matches!(
+            TrendVol::new(sid(), btc(), Interval::D1, bad),
+            Err(StrategyError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn signal_warmup_and_flat_series() {
+        let mut s = TrendVolSignal::new(&params(), Interval::D1).unwrap();
+        assert_eq!(s.warmup(), 20);
+        // Constant price: close == sma → trend 0 → target 0.
+        for _ in 0..30 {
+            assert_eq!(s.update(dec!(100)), (dec!(0), dec!(0)));
+        }
+        assert_eq!(s.raw_target(), dec!(0));
+        assert_eq!(s.held_target(), dec!(0));
+    }
+
+    #[test]
+    fn steady_uptrend_low_vol_is_fully_invested() {
+        let mut s = TrendVolSignal::new(&params(), Interval::D1).unwrap();
+        let mut p = dec!(100);
+        for _ in 0..40 {
+            p *= dec!(1.001);
+            s.update(p);
+        }
+        // Constant log return → vol 0 → scale 1; close > SMA → target 1.
+        assert_eq!(s.held_target(), dec!(1));
+    }
+
+    #[test]
+    fn rebalances_buy_then_closes() {
+        let mut s = strat();
+        let pos = flat();
+        let mut p = dec!(100);
+        let mut first = None;
+        for i in 0..40 {
+            p *= dec!(1.01);
+            let sigs = s.on_candle(&day(i, p), &ctx(&pos, dec!(1000), 0));
+            if first.is_none() && !sigs.is_empty() {
+                first = Some(sigs);
+            }
+        }
+        let sigs = first.expect("a buy");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].side, Side::Buy);
+        assert_eq!(sigs[0].urgency, Urgency::Urgent);
+        assert_eq!(sigs[0].limit_price, None);
+        // Full target: all quote minus the reserve.
+        assert_eq!(sigs[0].size, SignalSize::QuoteAmount(dec!(995)));
+
+        // Holding, price collapses below the SMA → close.
+        let mut held = flat();
+        held.qty = dec!(5);
+        held.avg_entry_price = p;
+        let mut sell = None;
+        for i in 40..60 {
+            p *= dec!(0.97);
+            let sigs = s.on_candle(&day(i, p), &ctx(&held, dec!(5), 0));
+            if !sigs.is_empty() {
+                sell = Some(sigs);
+                break;
+            }
+        }
+        let sigs = sell.expect("a close");
+        assert_eq!(sigs[0].side, Side::Sell);
+        assert_eq!(sigs[0].size, SignalSize::ClosePosition);
+    }
+
+    #[test]
+    fn no_signal_with_open_orders_or_inside_band() {
+        let mut s = strat();
+        let pos = flat();
+        let mut p = dec!(100);
+        for i in 0..40 {
+            p *= dec!(1.01);
+            assert!(s
+                .on_candle(&day(i, p), &ctx(&pos, dec!(1000), 1))
+                .is_empty());
+        }
+        assert_eq!(s.held_target(), dec!(1));
+        // Already ~fully invested: no order.
+        let mut full = flat();
+        full.qty = dec!(9.9);
+        p *= dec!(1.01);
+        let sigs = s.on_candle(&day(40, p), &ctx(&full, dec!(1), 0));
+        assert!(sigs.is_empty(), "{sigs:?}");
+        // Exposure far below the held target (e.g. a rejected buy): buy again.
+        p *= dec!(1.01);
+        let sigs = s.on_candle(&day(41, p), &ctx(&pos, dec!(1000), 0));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].side, Side::Buy);
+    }
+
+    #[test]
+    fn partial_sell_is_base_qty() {
+        let mut s = strat();
+        // Drive held to a fraction: alternate big moves on an uptrend → high vol.
+        let mut p = dec!(100);
+        let flat_pos = flat();
+        for i in 0..60 {
+            p *= if i % 2 == 0 { dec!(1.08) } else { dec!(0.95) };
+            s.on_candle(&day(i, p), &ctx(&flat_pos, dec!(1000), 1));
+        }
+        let held = s.held_target();
+        assert!(held > dec!(0) && held < dec!(1), "held {held}");
+        // Fully invested → sell down to the target.
+        let mut full = flat();
+        full.qty = dec!(10);
+        p *= dec!(1.08);
+        let sigs = s.on_candle(&day(60, p), &ctx(&full, dec!(0), 0));
+        if s.held_target() > dec!(0) && s.held_target() < dec!(1) {
+            assert_eq!(sigs.len(), 1);
+            assert_eq!(sigs[0].side, Side::Sell);
+            assert!(matches!(sigs[0].size, SignalSize::BaseQty(q) if q > dec!(0) && q < dec!(10)));
+        }
+    }
+}

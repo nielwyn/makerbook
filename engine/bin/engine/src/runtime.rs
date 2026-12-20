@@ -23,7 +23,7 @@ use makerbook_market::{
     Backoff, MarketFeed, MarketFeedHandle, UserDataSource, UserStreamEvent, WsObserver,
 };
 use makerbook_risk::{
-    strategy_view, KillSwitch, RejectCode, RiskCarry, RiskGuards, RiskInput, RiskManager,
+    strategy_view, KillSwitch, RejectCode, RiskCarry, RiskGuards, RiskInput, RiskManager, RiskSeed,
 };
 use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
 use tokio::sync::broadcast::error::RecvError;
@@ -508,6 +508,23 @@ impl Engine {
                 "initial_quote_balance must be >= 0",
             ));
         }
+        // Restart-safe risk state from the API's DB (approved 2026-12-20).
+        let seed_field = |name: &str, v: &Option<String>| -> Result<Option<Decimal>, Status> {
+            match v {
+                None => Ok(None),
+                Some(s) => {
+                    let d = convert::decimal_from_pb(name, s)?;
+                    if d < Decimal::ZERO {
+                        return Err(Status::invalid_argument(format!("{name} must be >= 0")));
+                    }
+                    Ok(Some(d))
+                }
+            }
+        };
+        let risk_seed = RiskSeed {
+            day_start_equity: seed_field("day_start_equity", &req.day_start_equity)?,
+            peak_equity: seed_field("peak_equity", &req.peak_equity)?,
+        };
         let now = self.clock.now_ms();
         let position = match &req.initial_position {
             Some(p) => {
@@ -616,6 +633,7 @@ impl Engine {
                 strategy,
                 limits,
                 risk_carry,
+                risk_seed,
                 position,
                 quote_balance,
                 &shared,
@@ -651,6 +669,7 @@ impl Engine {
         mut strategy: Box<dyn Strategy>,
         limits: RiskLimits,
         risk_carry: Option<RiskCarry>,
+        risk_seed: RiskSeed,
         position: Position,
         quote_balance: Decimal,
         shared: &Arc<Mutex<Shared>>,
@@ -736,8 +755,11 @@ impl Engine {
         .map_err(|e| fail(Status::invalid_argument(e.to_string())))?
         // Same guards as backtests (backtest_svc.rs).
         .with_guards(RiskGuards::default());
-        if let Some(c) = &risk_carry {
-            risk.restore(c, risk_now);
+        // Same engine process: the in-memory carry is exact. After an engine restart: the
+        // API's DB-derived seed.
+        match &risk_carry {
+            Some(c) => risk.restore(c, risk_now),
+            None => risk.seed(&risk_seed),
         }
         if let Some(close) = last_close {
             risk.on_close(close);
@@ -2028,6 +2050,8 @@ mod tests {
             initial_quote_balance: "1000".into(),
             initial_position: None,
             owned_client_order_ids: vec![],
+            day_start_equity: None,
+            peak_equity: None,
         }
     }
 
@@ -2106,6 +2130,8 @@ mod tests {
             initial_quote_balance: "1000".into(),
             initial_position: None,
             owned_client_order_ids: vec![],
+            day_start_equity: None,
+            peak_equity: None,
         };
         assert_eq!(
             engine.start_strategy(req).await.unwrap(),
@@ -2368,6 +2394,7 @@ mod tests {
             realized_pnl: "0".into(),
             fees_paid_quote: "0".into(),
             updated_ms: T0,
+            other_fees: Default::default(),
         });
         engine.start_strategy(req.clone()).await.unwrap();
         md.candle(0, dec!(39960)); // equity 4996: lost 4 of 5
@@ -2406,5 +2433,71 @@ mod tests {
         };
         assert_eq!(reason, "strategy tripped by risk breach");
         assert!(engine.is_running(sid));
+    }
+
+    /// Approved 2026-12-20: after an engine restart (no in-process carry) the API's
+    /// day_start_equity and peak_equity restore today's loss and the drawdown peak.
+    #[tokio::test]
+    async fn start_seeds_day_loss_and_peak_from_request() {
+        let id = "0190a1b2-c3d4-7e5f-8a9b-000000000011";
+        let holding = || pb::Position {
+            strategy_id: id.into(),
+            symbol: "BTCUSDT".into(),
+            qty: "0.1".into(),
+            avg_entry_price: "40000".into(),
+            realized_pnl: "0".into(),
+            fees_paid_quote: "0".into(),
+            updated_ms: T0,
+            other_fees: Default::default(),
+        };
+        let breach_msg = |p: &EventPayload| match p {
+            EventPayload::StrategyStatus {
+                message: Some(m), ..
+            } => Some(m.clone()),
+            _ => None,
+        };
+
+        // Day loss: 5004 at day start (DB), equity 4998 now → 6 lost today > 5.
+        let md = Arc::new(FakeMd::default());
+        let engine = engine_with(md.clone(), 0, T0);
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        let mut req = paper_dca_req(id);
+        req.risk_limits.as_mut().unwrap().max_daily_loss_quote = "5".into();
+        req.initial_position = Some(holding());
+        req.day_start_equity = Some("5004".into());
+        req.peak_equity = Some("5004".into());
+        engine.start_strategy(req).await.unwrap();
+        md.candle(0, dec!(39980));
+        let p = wait_for(&mut events, |p| breach_msg(p).is_some() || rejected(p)).await;
+        let msg = breach_msg(&p).expect("breach before any rejection");
+        assert!(
+            msg.contains("daily loss 6.0 > max_daily_loss_quote 5"),
+            "{msg}"
+        );
+
+        // Peak: 6500 (DB) → 4998 is a 23% drawdown > 20%.
+        let md = Arc::new(FakeMd::default());
+        let engine = engine_with(md.clone(), 0, T0);
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        let mut req = paper_dca_req(id);
+        req.risk_limits.as_mut().unwrap().max_drawdown_pct = "20".into();
+        req.initial_position = Some(holding());
+        req.peak_equity = Some("6500".into());
+        engine.start_strategy(req).await.unwrap();
+        md.candle(0, dec!(39980));
+        let p = wait_for(&mut events, |p| breach_msg(p).is_some() || rejected(p)).await;
+        let msg = breach_msg(&p).expect("breach before any rejection");
+        assert!(msg.contains("drawdown"), "{msg}");
+
+        // Invalid values are INVALID_ARGUMENT.
+        let md = Arc::new(FakeMd::default());
+        let engine = engine_with(md, 0, T0);
+        for (d, pk) in [(Some("x"), None), (None, Some("-1"))] {
+            let mut req = paper_dca_req(id);
+            req.day_start_equity = d.map(Into::into);
+            req.peak_equity = pk.map(Into::into);
+            let err = engine.start_strategy(req).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 }

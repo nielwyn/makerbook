@@ -144,12 +144,46 @@ impl FeeSchedule {
     pub fn fee(&self, notional: Decimal, liquidity: Liquidity) -> Decimal {
         notional * self.bps(liquidity) / Decimal::from(10_000)
     }
+
+    /// Fee of one spot fill in the asset Binance charges by default (no BNB discount;
+    /// approved 2026-12-20): buy → `fee(qty)` in the base asset (the asset received),
+    /// sell → `fee(price * qty)` in the quote asset. Returns (fee, fee_asset), unrounded.
+    pub fn spot_fee(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        price: Price,
+        qty: Qty,
+        liquidity: Liquidity,
+    ) -> (Decimal, String) {
+        match side {
+            Side::Buy => (self.fee(qty, liquidity), symbol.base().to_string()),
+            Side::Sell => (self.fee(price * qty, liquidity), symbol.quote().to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn spot_fee_asset_follows_side() {
+        let f = FeeSchedule {
+            maker_bps: dec!(7.5),
+            taker_bps: dec!(10),
+        };
+        let s = Symbol::parse("BTCUSDT").unwrap();
+        assert_eq!(
+            f.spot_fee(&s, Side::Buy, dec!(100000), dec!(0.01), Liquidity::Taker),
+            (dec!(0.00001), "BTC".to_string())
+        );
+        assert_eq!(
+            f.spot_fee(&s, Side::Sell, dec!(100000), dec!(0.01), Liquidity::Maker),
+            (dec!(0.75), "USDT".to_string())
+        );
+    }
 
     fn rules() -> SymbolRules {
         SymbolRules::new(

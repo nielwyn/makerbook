@@ -19,3 +19,9 @@ SELECT
     COALESCE(SUM(fee) FILTER (WHERE fee_asset = sqlc.arg(quote_asset)::text), 0)::numeric AS quote_fees
 FROM fills
 WHERE strategy_id = sqlc.arg(strategy_id);
+
+-- name: ListStrategyFillFlows :many
+-- Every fill of a strategy, oldest first (restart-safe risk seed, approved 2026-12-20).
+SELECT side, price, qty, fee, fee_asset, ts FROM fills
+WHERE strategy_id = sqlc.arg(strategy_id)
+ORDER BY ts, id;

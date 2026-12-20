@@ -160,8 +160,9 @@ fn dca_replay() {
     for f in &rep.fills {
         assert_eq!(f.side, Side::Buy);
         assert_eq!(f.liquidity, Liquidity::Maker);
-        assert_eq!(f.fee, f.price * f.qty * dec!(7.5) / dec!(10000));
-        assert_eq!(f.fee_asset, "USDT");
+        // Buy fee in the base asset, like live Binance spot without BNB.
+        assert_eq!(f.fee, f.qty * dec!(7.5) / dec!(10000));
+        assert_eq!(f.fee_asset, "BTC");
     }
 
     // One equity point per 1h candle.
@@ -169,8 +170,8 @@ fn dca_replay() {
     assert_eq!(rep.data_gaps, 0);
 
     // Position and balance consistent with the fills.
-    let qty: Decimal = rep.fills.iter().map(|f| f.qty).sum();
-    let spent: Decimal = rep.fills.iter().map(|f| f.price * f.qty + f.fee).sum();
+    let qty: Decimal = rep.fills.iter().map(|f| f.qty - f.fee).sum();
+    let spent: Decimal = rep.fills.iter().map(|f| f.price * f.qty).sum();
     let last_close = candles.last().expect("candles").close;
     let final_equity = req.initial_quote - spent + qty * last_close;
     assert_eq!(rep.equity.last().expect("equity").equity, final_equity);

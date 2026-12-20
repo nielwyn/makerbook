@@ -316,6 +316,9 @@ func TestStrategyValidation400(t *testing.T) {
 	ema := strings.Replace(strings.Replace(good, `"kind":"dca"`, `"kind":"ema_cross_rsi"`, 1), dcaJSON,
 		`{"fast_period":9,"slow_period":21,"rsi_period":14,"rsi_buy_max":"70","rsi_sell_min":"80","quote_amount":"100"}`, 1)
 	e.api("POST", "/api/strategies", ema, http.StatusCreated, nil)
+	tv := strings.Replace(strings.Replace(strings.Replace(good, `"kind":"dca"`, `"kind":"trend_vol"`, 1), dcaJSON,
+		`{"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}`, 1), `"name":"`, `"name":"tv-`, 1)
+	e.api("POST", "/api/strategies", tv, http.StatusCreated, nil)
 }
 
 func TestStartStopStrategy(t *testing.T) {
@@ -343,6 +346,10 @@ func TestStartStopStrategy(t *testing.T) {
 		r.GetInitialPosition().GetQty() != "0.001" || r.GetRiskLimits().GetMaxOrderQuote() != "100" ||
 		!json.Valid([]byte(r.GetParamsJson())) || !strings.Contains(r.GetParamsJson(), `"every_n_candles": 1`) {
 		t.Fatalf("start request %v", r)
+	}
+	// Restart-safe risk seed (approved 2026-12-20): no fills → both equal the initial quote.
+	if r.DayStartEquity == nil || r.PeakEquity == nil || r.GetDayStartEquity() != "1000" || r.GetPeakEquity() != "1000" {
+		t.Fatalf("risk seed day %v peak %v", r.DayStartEquity, r.PeakEquity)
 	}
 	if c := errCode(t, e.api("POST", "/api/strategies/"+st.ID.String()+"/start", "", http.StatusConflict, nil)); c != "conflict" {
 		t.Fatal(c)

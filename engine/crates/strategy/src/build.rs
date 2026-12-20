@@ -1,8 +1,10 @@
 //! Building a strategy from its kind and params_json.
 
-use makerbook_domain::{DcaParams, EmaCrossRsiParams, Interval, StrategyId, StrategyKind, Symbol};
+use makerbook_domain::{
+    DcaParams, EmaCrossRsiParams, Interval, StrategyId, StrategyKind, Symbol, TrendVolParams,
+};
 
-use crate::{Dca, EmaCrossRsi, Strategy, StrategyError};
+use crate::{Dca, EmaCrossRsi, Strategy, StrategyError, TrendVol};
 
 /// Parses and validates params_json for `kind`, then builds the strategy.
 pub fn build_strategy(
@@ -20,6 +22,10 @@ pub fn build_strategy(
         StrategyKind::EmaCrossRsi => {
             let p: EmaCrossRsiParams = serde_json::from_str(params_json).map_err(invalid)?;
             Ok(Box::new(EmaCrossRsi::new(id, symbol, interval, p)?))
+        }
+        StrategyKind::TrendVol => {
+            let p: TrendVolParams = serde_json::from_str(params_json).map_err(invalid)?;
+            Ok(Box::new(TrendVol::new(id, symbol, interval, p)?))
         }
         #[cfg(feature = "ml")]
         StrategyKind::Ml => {
@@ -69,6 +75,33 @@ mod tests {
         .unwrap();
         assert_eq!(s.kind(), StrategyKind::EmaCrossRsi);
         assert_eq!(s.warmup_candles(), 21);
+    }
+
+    #[test]
+    fn builds_trend_vol() {
+        let s = build_strategy(
+            sid(),
+            StrategyKind::TrendVol,
+            btc(),
+            Interval::D1,
+            r#"{"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.kind(), StrategyKind::TrendVol);
+        assert_eq!(s.interval(), Interval::D1);
+        assert_eq!(s.warmup_candles(), 50);
+        for json in [
+            r#"{"sma_period":10,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}"#,
+            r#"{"sma_period":50,"target_vol":"3","vol_lookback":30,"band":"0.1"}"#,
+            r#"{"sma_period":50,"target_vol":"0.4","vol_lookback":30}"#,
+        ] {
+            let err =
+                build_strategy(sid(), StrategyKind::TrendVol, btc(), Interval::D1, json).err();
+            assert!(
+                matches!(err, Some(StrategyError::InvalidParams(_))),
+                "{json}: {err:?}"
+            );
+        }
     }
 
     #[test]

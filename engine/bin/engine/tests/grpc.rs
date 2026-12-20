@@ -276,6 +276,8 @@ fn start_req(id: &str, mode: pb::Mode) -> pb::StartStrategyRequest {
         initial_quote_balance: "1000".into(),
         initial_position: None,
         owned_client_order_ids: vec![],
+        day_start_equity: None,
+        peak_equity: None,
     }
 }
 
@@ -404,8 +406,18 @@ async fn dca_paper_flow_events_status_and_resume() {
         }
         other => panic!("expected fill, got {other:?}"),
     }
+    // Paper charges the buy fee in the base asset (like live Binance spot): net qty.
+    let base_fee = match &got[4].event {
+        Some(Event::Fill(f)) => {
+            assert_eq!(f.fee_asset, "BTC");
+            f.fee.parse::<Decimal>().unwrap()
+        }
+        _ => unreachable!(),
+    };
     match &got[6].event {
-        Some(Event::Position(p)) => assert_eq!(p.qty.parse::<Decimal>().unwrap(), dec!(0.002)),
+        Some(Event::Position(p)) => {
+            assert_eq!(p.qty.parse::<Decimal>().unwrap(), dec!(0.002) - base_fee)
+        }
         other => panic!("expected position, got {other:?}"),
     }
 
@@ -428,7 +440,7 @@ async fn dca_paper_flow_events_status_and_resume() {
     assert_eq!(s.kind, pb::StrategyKind::Dca as i32);
     assert_eq!(s.mode, pb::Mode::Paper as i32);
     let pos = s.position.as_ref().unwrap();
-    assert_eq!(pos.qty.parse::<Decimal>().unwrap(), dec!(0.002));
+    assert_eq!(pos.qty.parse::<Decimal>().unwrap(), dec!(0.002) - base_fee);
     assert!(s.open_orders.is_empty());
 
     // Resume from seq 3 replays 4..=7.
@@ -1315,6 +1327,7 @@ async fn claimed_fill_already_in_position_is_not_applied_twice() {
         realized_pnl: "0".into(),
         fees_paid_quote: "0.01".into(),
         updated_ms: T0 + 1,
+        other_fees: Default::default(),
     });
     h.client.start_strategy(req).await.unwrap();
     // The replay (fill, then filled order_update) arrives with the strategy...

@@ -38,12 +38,16 @@ pub enum StrategyKind {
     EmaCrossRsi,
     /// Machine-learning model (step 11).
     Ml,
+    /// Trend filter (close > SMA) × volatility target, fractional exposure
+    /// (approved 2026-12-20).
+    TrendVol,
 }
 
 vocab_enum!(StrategyKind, "strategy_kind", {
     Dca => "dca",
     EmaCrossRsi => "ema_cross_rsi",
     Ml => "ml",
+    TrendVol => "trend_vol",
 });
 
 /// Strategy runtime state.
@@ -261,6 +265,44 @@ impl EmaCrossRsiParams {
     }
 }
 
+/// Trend × vol target (approved 2026-12-20): target exposure (fraction of strategy equity
+/// in base) = (close > SMA(sma_period) ? 1 : 0) × min(1, target_vol / realized_vol), where
+/// realized_vol = annualized stdev of the last `vol_lookback` log close-to-close returns.
+/// The held target changes only when |target − held| >= band or the target hits 0 / 1.
+/// JSON example: {"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrendVolParams {
+    /// SMA length in candles (trend filter).
+    pub sma_period: u32,
+    /// Target annualized volatility, decimal (0.4 = 40%).
+    pub target_vol: Decimal,
+    /// Realized-volatility lookback in candles.
+    pub vol_lookback: u32,
+    /// Rebalance band on the target exposure (0.1 = 10 percentage points).
+    pub band: Decimal,
+}
+
+impl TrendVolParams {
+    /// 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365;
+    /// 0 < band <= 0.5.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if !(20..=400).contains(&self.sma_period) {
+            return invalid("sma_period must be in [20, 400]");
+        }
+        if self.target_vol < Decimal::new(5, 2) || self.target_vol > Decimal::TWO {
+            return invalid("target_vol must be in [0.05, 2]");
+        }
+        if !(5..=365).contains(&self.vol_lookback) {
+            return invalid("vol_lookback must be in [5, 365]");
+        }
+        if self.band <= Decimal::ZERO || self.band > Decimal::new(5, 1) {
+            return invalid("band must be in (0, 0.5]");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +507,88 @@ mod tests {
             r#"{"quote_amount":"25","every_n_candles":24,"max_buys":null,"limit_offset_bps":"5","x":0}"#
         )
         .is_err());
+    }
+
+    fn tv() -> TrendVolParams {
+        serde_json::from_str(
+            r#"{"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn trend_vol_params_validate() {
+        assert!(tv().validate().is_ok());
+        for ok in [
+            TrendVolParams {
+                sma_period: 20,
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 400,
+                ..tv()
+            },
+            TrendVolParams {
+                target_vol: dec!(0.05),
+                ..tv()
+            },
+            TrendVolParams {
+                target_vol: dec!(2),
+                ..tv()
+            },
+            TrendVolParams {
+                band: dec!(0.5),
+                ..tv()
+            },
+        ] {
+            assert!(ok.validate().is_ok(), "{ok:?}");
+        }
+        let bad = [
+            TrendVolParams {
+                sma_period: 19,
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 401,
+                ..tv()
+            },
+            TrendVolParams {
+                target_vol: dec!(0.04),
+                ..tv()
+            },
+            TrendVolParams {
+                target_vol: dec!(2.01),
+                ..tv()
+            },
+            TrendVolParams {
+                vol_lookback: 4,
+                ..tv()
+            },
+            TrendVolParams {
+                vol_lookback: 366,
+                ..tv()
+            },
+            TrendVolParams {
+                band: dec!(0),
+                ..tv()
+            },
+            TrendVolParams {
+                band: dec!(0.51),
+                ..tv()
+            },
+        ];
+        for b in bad {
+            assert!(b.validate().is_err(), "{b:?}");
+        }
+        assert!(serde_json::from_str::<TrendVolParams>(
+            r#"{"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1","x":1}"#
+        )
+        .is_err());
+        assert_eq!(StrategyKind::TrendVol.as_str(), "trend_vol");
+        assert_eq!(
+            "trend_vol".parse::<StrategyKind>(),
+            Ok(StrategyKind::TrendVol)
+        );
     }
 
     fn ema() -> EmaCrossRsiParams {

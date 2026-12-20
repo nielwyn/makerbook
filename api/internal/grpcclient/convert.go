@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 
 	"github.com/nielwyn/makerbook/api/internal/dto"
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
@@ -18,7 +19,7 @@ var intervals = map[string]enginepb.Interval{
 
 var kinds = map[string]enginepb.StrategyKind{
 	"dca": enginepb.StrategyKind_STRATEGY_KIND_DCA, "ema_cross_rsi": enginepb.StrategyKind_STRATEGY_KIND_EMA_CROSS_RSI,
-	"ml": enginepb.StrategyKind_STRATEGY_KIND_ML,
+	"ml": enginepb.StrategyKind_STRATEGY_KIND_ML, "trend_vol": enginepb.StrategyKind_STRATEGY_KIND_TREND_VOL,
 }
 
 var modes = map[string]enginepb.Mode{
@@ -63,8 +64,19 @@ func PositionToProto(p store.Position) *enginepb.Position {
 	return &enginepb.Position{
 		StrategyId: p.StrategyID.String(), Symbol: p.Symbol, Qty: p.Qty.String(),
 		AvgEntryPrice: p.AvgEntryPrice.String(), RealizedPnl: p.RealizedPnl.String(),
-		FeesPaidQuote: p.FeesPaidQuote.String(), UpdatedMs: p.UpdatedMs,
+		FeesPaidQuote: p.FeesPaidQuote.String(), UpdatedMs: p.UpdatedMs, OtherFees: otherFeesToProto(p.OtherFees),
 	}
+}
+
+func otherFeesToProto(m map[string]decimal.Decimal) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v.String()
+	}
+	return out
 }
 
 // StatusFromProto builds a connected EngineStatus from a GetStatus response.

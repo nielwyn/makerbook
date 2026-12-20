@@ -1,9 +1,9 @@
 -- name: UpsertPosition :execrows
-INSERT INTO positions (strategy_id, symbol, qty, avg_entry_price, realized_pnl, fees_paid_quote, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO positions (strategy_id, symbol, qty, avg_entry_price, realized_pnl, fees_paid_quote, updated_at, other_fees)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (strategy_id, symbol) DO UPDATE
 SET qty = EXCLUDED.qty, avg_entry_price = EXCLUDED.avg_entry_price, realized_pnl = EXCLUDED.realized_pnl,
-    fees_paid_quote = EXCLUDED.fees_paid_quote, updated_at = EXCLUDED.updated_at
+    fees_paid_quote = EXCLUDED.fees_paid_quote, updated_at = EXCLUDED.updated_at, other_fees = EXCLUDED.other_fees
 WHERE positions.updated_at <= EXCLUDED.updated_at;
 
 -- name: GetPosition :one

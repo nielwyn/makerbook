@@ -141,6 +141,7 @@ type Position struct {
 	RealizedPnl   decimal.Decimal
 	FeesPaidQuote decimal.Decimal
 	UpdatedAt     pgtype.Timestamptz
+	OtherFees     []byte
 }
 
 type Strategy struct {

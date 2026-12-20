@@ -111,7 +111,17 @@ pub fn compute_metrics(
         sharpe_ratio: r8(sharpe(equity, interval)),
         num_trades: u32::try_from(fills.len()).unwrap_or(u32::MAX),
         win_rate_pct: r8(share_pct(wins as u64, sell_pnl_deltas.len() as u64)),
-        fees_paid: r8(fills.iter().map(|f| f.fee).sum()),
+        // Valued in quote: a base-asset fee at its fill price.
+        fees_paid: r8(fills
+            .iter()
+            .map(|f| {
+                if f.fee_asset == f.symbol.base() {
+                    f.fee * f.price
+                } else {
+                    f.fee
+                }
+            })
+            .sum()),
         exposure_pct: r8(share_pct(
             u64::from(exposed_candles),
             target_candles.len() as u64,

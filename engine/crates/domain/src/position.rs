@@ -1,5 +1,7 @@
 //! Spot position accounting.
 
+use std::collections::BTreeMap;
+
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,10 @@ pub struct Position {
     pub realized_pnl: Decimal,
     /// Total fees paid, valued in the quote asset.
     pub fees_paid_quote: Decimal,
+    /// Fees paid in a third asset (neither base nor quote, e.g. BNB) that were not converted
+    /// to quote, by asset (approved 2026-12-20). Absent in JSON = empty.
+    #[serde(default)]
+    pub other_fees: BTreeMap<String, Decimal>,
     /// Time of the last applied fill.
     pub updated_ms: TsMs,
 }
@@ -42,6 +48,7 @@ impl Position {
             avg_entry_price: Decimal::ZERO,
             realized_pnl: Decimal::ZERO,
             fees_paid_quote: Decimal::ZERO,
+            other_fees: BTreeMap::new(),
             updated_ms: ts_ms,
         }
     }
@@ -51,15 +58,30 @@ impl Position {
         self.qty.is_zero()
     }
 
-    /// Rules (all-or-nothing: on Err the position is unchanged):
+    /// Rules (all-or-nothing: on Err the position is unchanged; amended 2026-12-20):
     /// - fill.symbol != self.symbol → SymbolMismatch
-    /// - buy:  avg = (qty*avg + fq*fp) / (qty + fq); qty += fq
-    /// - sell: fq > qty → Oversell; realized += (fp - avg) * fq; qty -= fq; if qty == 0 { avg = 0 }
+    /// - buy:  cost = qty*avg + fq*fp; qty += fq − base_fee (below 0 → Oversell);
+    ///   avg = cost / qty (a base-asset fee stays in the cost basis)
+    /// - sell: fq > qty → Oversell; realized += (fp - avg) * fq; qty -= fq
     /// - fee in quote asset: realized -= fee; fees_paid_quote += fee
-    /// - fee in base asset:  qty -= fee (below 0 → Oversell); fees_paid_quote += fee * fp
-    /// - fee in any other asset: no change
-    /// - updated_ms = fill.ts_ms; round stored fields to 18 dp, half away from zero
+    /// - fee in base asset:  buy → see above; sell → qty -= fee (below 0 → Oversell),
+    ///   realized -= fee * avg; both: fees_paid_quote += fee * fp
+    /// - fee in any other asset: other_fees[asset] += fee (unconverted; see
+    ///   [`Position::apply_fill_converted`] for a quote conversion)
+    /// - qty == 0 → avg = 0; updated_ms = fill.ts_ms; round stored fields to 18 dp, half away
+    ///   from zero
     pub fn apply_fill(&mut self, fill: &Fill) -> Result<(), DomainError> {
+        self.apply_fill_converted(fill, None)
+    }
+
+    /// Like [`Position::apply_fill`], but a fee in a third asset is converted to quote at
+    /// `fee_asset_price` (quote per 1 fee asset) when given: realized -= fee * price;
+    /// fees_paid_quote += fee * price. Without a price it goes to `other_fees`.
+    pub fn apply_fill_converted(
+        &mut self,
+        fill: &Fill,
+        fee_asset_price: Option<Price>,
+    ) -> Result<(), DomainError> {
         if fill.symbol != self.symbol {
             return Err(DomainError::SymbolMismatch {
                 position: self.symbol.to_string(),
@@ -71,18 +93,33 @@ impl Position {
         let mut avg = self.avg_entry_price;
         let mut realized = self.realized_pnl;
         let mut fees = self.fees_paid_quote;
+        let mut other = self.other_fees.clone();
+        let base_fee = if fill.fee_asset == self.symbol.base() {
+            fill.fee
+        } else {
+            Decimal::ZERO
+        };
 
         match fill.side {
             Side::Buy => {
-                let new_qty = qty.checked_add(fq).ok_or_else(overflow)?;
-                if !new_qty.is_zero() {
-                    let cost = qty
-                        .checked_mul(avg)
-                        .and_then(|a| fq.checked_mul(fp).and_then(|b| a.checked_add(b)))
-                        .ok_or_else(overflow)?;
-                    avg = cost.checked_div(new_qty).ok_or_else(overflow)?;
+                let gross = qty.checked_add(fq).ok_or_else(overflow)?;
+                if base_fee > gross {
+                    return Err(DomainError::Oversell {
+                        held: gross,
+                        sell: base_fee,
+                    });
                 }
-                qty = new_qty;
+                let cost = qty
+                    .checked_mul(avg)
+                    .and_then(|a| fq.checked_mul(fp).and_then(|b| a.checked_add(b)))
+                    .ok_or_else(overflow)?;
+                qty = gross - base_fee;
+                if qty.is_zero() {
+                    // The fee ate the whole position: its cost is lost.
+                    realized = realized.checked_sub(cost).ok_or_else(overflow)?;
+                } else {
+                    avg = cost.checked_div(qty).ok_or_else(overflow)?;
+                }
             }
             Side::Sell => {
                 if fq > qty {
@@ -97,6 +134,15 @@ impl Position {
                     .ok_or_else(overflow)?;
                 realized = realized.checked_add(pnl).ok_or_else(overflow)?;
                 qty -= fq;
+                if base_fee > qty {
+                    return Err(DomainError::Oversell {
+                        held: qty,
+                        sell: base_fee,
+                    });
+                }
+                qty -= base_fee;
+                let consumed = base_fee.checked_mul(avg).ok_or_else(overflow)?;
+                realized = realized.checked_sub(consumed).ok_or_else(overflow)?;
             }
         }
 
@@ -104,15 +150,20 @@ impl Position {
             realized = realized.checked_sub(fill.fee).ok_or_else(overflow)?;
             fees = fees.checked_add(fill.fee).ok_or_else(overflow)?;
         } else if fill.fee_asset == self.symbol.base() {
-            if fill.fee > qty {
-                return Err(DomainError::Oversell {
-                    held: qty,
-                    sell: fill.fee,
-                });
-            }
-            qty -= fill.fee;
             let fee_quote = fill.fee.checked_mul(fp).ok_or_else(overflow)?;
             fees = fees.checked_add(fee_quote).ok_or_else(overflow)?;
+        } else if !fill.fee.is_zero() {
+            match fee_asset_price {
+                Some(p) => {
+                    let fee_quote = fill.fee.checked_mul(p).ok_or_else(overflow)?;
+                    realized = realized.checked_sub(fee_quote).ok_or_else(overflow)?;
+                    fees = fees.checked_add(fee_quote).ok_or_else(overflow)?;
+                }
+                None => {
+                    let e = other.entry(fill.fee_asset.clone()).or_insert(Decimal::ZERO);
+                    *e = round18(e.checked_add(fill.fee).ok_or_else(overflow)?);
+                }
+            }
         }
 
         if qty.is_zero() {
@@ -123,6 +174,7 @@ impl Position {
         self.avg_entry_price = round18(avg);
         self.realized_pnl = round18(realized);
         self.fees_paid_quote = round18(fees);
+        self.other_fees = other;
         self.updated_ms = fill.ts_ms;
         Ok(())
     }
@@ -244,12 +296,15 @@ mod tests {
         assert_eq!(p.fees_paid_quote, dec!(0.1));
         assert_eq!(p.qty, dec!(1));
 
+        // Base fee: net qty 1.999, cost basis 200 stays → avg = 200 / 1.999.
         p.apply_fill(&fill(Side::Buy, dec!(100), dec!(1), dec!(0.001), "BTC"))
             .unwrap();
         assert_eq!(p.qty, dec!(1.999));
         assert_eq!(p.fees_paid_quote, dec!(0.2));
         assert_eq!(p.realized_pnl, dec!(-0.1));
+        assert_eq!(p.avg_entry_price, dec!(100.050025012506253127));
 
+        // Third asset without a price: recorded, not converted.
         let before = p.clone();
         p.apply_fill(&fill(Side::Buy, dec!(100), dec!(0), dec!(5), "BNB"))
             .unwrap();
@@ -257,6 +312,66 @@ mod tests {
         assert_eq!(p.realized_pnl, before.realized_pnl);
         assert_eq!(p.fees_paid_quote, before.fees_paid_quote);
         assert_eq!(p.avg_entry_price, before.avg_entry_price);
+        p.apply_fill(&fill(Side::Buy, dec!(100), dec!(0), dec!(0.5), "BNB"))
+            .unwrap();
+        assert_eq!(p.other_fees.get("BNB"), Some(&dec!(5.5)));
+
+        // Third asset with a conversion price: realized and fees in quote.
+        p.apply_fill_converted(
+            &fill(Side::Buy, dec!(100), dec!(0), dec!(0.01), "BNB"),
+            Some(dec!(600)),
+        )
+        .unwrap();
+        assert_eq!(p.realized_pnl, dec!(-6.1));
+        assert_eq!(p.fees_paid_quote, dec!(6.2));
+        assert_eq!(p.other_fees.get("BNB"), Some(&dec!(5.5)));
+    }
+
+    #[test]
+    fn base_fee_round_trip_realizes_the_fee() {
+        // Buy 1 @ 100 with 0.001 BTC fee, sell everything @ 100 with a quote fee of 0.0999:
+        // the whole loss is the two fees (0.1 + 0.0999).
+        let mut p = pos();
+        p.apply_fill(&fill(Side::Buy, dec!(100), dec!(1), dec!(0.001), "BTC"))
+            .unwrap();
+        assert_eq!(p.qty, dec!(0.999));
+        p.apply_fill(&fill(
+            Side::Sell,
+            dec!(100),
+            dec!(0.999),
+            dec!(0.0999),
+            "USDT",
+        ))
+        .unwrap();
+        assert!(p.is_flat());
+        assert_eq!(p.avg_entry_price, dec!(0));
+        assert_eq!(p.realized_pnl, dec!(-0.1999));
+        assert_eq!(p.fees_paid_quote, dec!(0.1999));
+    }
+
+    #[test]
+    fn base_fee_on_sell_uses_cost_basis() {
+        let mut p = pos();
+        p.apply_fill(&fill(Side::Buy, dec!(100), dec!(2), dec!(0), "USDT"))
+            .unwrap();
+        p.apply_fill(&fill(Side::Sell, dec!(150), dec!(1), dec!(0.01), "BTC"))
+            .unwrap();
+        assert_eq!(p.qty, dec!(0.99));
+        assert_eq!(p.avg_entry_price, dec!(100));
+        // +50 from the sale, −1 for the 0.01 BTC consumed at cost 100.
+        assert_eq!(p.realized_pnl, dec!(49));
+        assert_eq!(p.fees_paid_quote, dec!(1.5));
+    }
+
+    #[test]
+    fn other_fees_default_in_json() {
+        let j = serde_json::json!({
+            "strategy_id": "00000000-0000-0000-0000-000000000000", "symbol": "BTCUSDT",
+            "qty": "1", "avg_entry_price": "1", "realized_pnl": "0", "fees_paid_quote": "0",
+            "updated_ms": 1
+        });
+        let p: Position = serde_json::from_value(j).unwrap();
+        assert!(p.other_fees.is_empty());
     }
 
     #[test]

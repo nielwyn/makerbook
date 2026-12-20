@@ -78,6 +78,17 @@ pub struct RiskCarry {
     pub below_peak: Decimal,
 }
 
+/// Absolute loss/drawdown state from the API's DB (StartStrategyRequest.day_start_equity /
+/// peak_equity, approved 2026-12-20), for a start after an engine restart when no in-process
+/// [`RiskCarry`] exists. Same accounting as the start equity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RiskSeed {
+    /// Strategy equity at the start of the current UTC day.
+    pub day_start_equity: Option<Decimal>,
+    /// Peak strategy equity over its history.
+    pub peak_equity: Option<Decimal>,
+}
+
 /// A rejected signal: machine code plus a short deterministic reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RiskRejection {
@@ -246,6 +257,18 @@ impl RiskManager {
         }
         if carry.below_peak > Decimal::ZERO {
             self.peak_equity = self.peak_equity.max(equity + carry.below_peak);
+        }
+    }
+
+    /// Seeds the baseline of the current UTC day (the one of `new`'s `ts_ms`) and the equity
+    /// peak from absolute values (engine restart). Called right after [`RiskManager::new`];
+    /// a peak below the current equity is ignored, negative values are ignored.
+    pub fn seed(&mut self, seed: &RiskSeed) {
+        if let Some(d) = seed.day_start_equity.filter(|d| *d >= Decimal::ZERO) {
+            self.day_start_equity = d;
+        }
+        if let Some(p) = seed.peak_equity.filter(|p| *p >= Decimal::ZERO) {
+            self.peak_equity = self.peak_equity.max(p);
         }
     }
 
@@ -1114,5 +1137,42 @@ mod tests {
         assert_eq!(m3.carry().day_loss, dec!(0));
         assert_eq!(m3.carry().day_start_ms, DAY);
         assert_eq!(m3.carry().below_peak, dec!(220));
+    }
+
+    #[test]
+    fn seed_sets_day_baseline_and_peak() {
+        // Engine restart: current equity 1000, the DB says 1040 at day start, peak 1300.
+        let mut m = mgr();
+        m.seed(&RiskSeed {
+            day_start_equity: Some(dec!(1040)),
+            peak_equity: Some(dec!(1200)),
+        });
+        let c = m.carry();
+        assert_eq!(c.day_loss, dec!(40));
+        assert_eq!(c.below_peak, dec!(200));
+        // 11 more lost today: 51 > 50.
+        assert_eq!(
+            m.on_mark(dec!(989), 1).map(|b| b.kind),
+            Some(BreachKind::DailyLoss)
+        );
+        // Peak alone: 1300 → 1000 is a 23% drawdown > 20%.
+        let mut m = mgr();
+        m.seed(&RiskSeed {
+            day_start_equity: None,
+            peak_equity: Some(dec!(1300)),
+        });
+        assert_eq!(
+            m.on_mark(dec!(1000), 1).map(|b| b.kind),
+            Some(BreachKind::Drawdown)
+        );
+        // A peak below the current equity and negative values are ignored.
+        let mut m = mgr();
+        m.seed(&RiskSeed {
+            day_start_equity: Some(dec!(-1)),
+            peak_equity: Some(dec!(900)),
+        });
+        assert_eq!(m.carry(), mgr().carry());
+        m.seed(&RiskSeed::default());
+        assert_eq!(m.carry(), mgr().carry());
     }
 }

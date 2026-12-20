@@ -17,5 +17,5 @@ pub use error::RiskError;
 pub use kill_switch::KillSwitch;
 pub use manager::{
     BreachKind, RejectCode, RiskBreach, RiskCarry, RiskGuards, RiskInput, RiskManager,
-    RiskRejection, DEFAULT_MAX_ORDERS_PER_MINUTE,
+    RiskRejection, RiskSeed, DEFAULT_MAX_ORDERS_PER_MINUTE,
 };
