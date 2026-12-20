@@ -4,7 +4,7 @@ BTC/USDT trading bot: Rust engine (market data, indicators, strategies, risk, ex
 ## Overview
 <img src="docs/overview.svg" alt="makerbook overview" width="100%">
 
-Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
+Agents: start at AGENTS.md. Dispatcher: DISPATCH.md. Operating the bot (health, alerts, kill switch, backups): RUNBOOK.md.
 
 | # | Step file | Area | Depends on | Done |
 |---|---|---|---|---|
