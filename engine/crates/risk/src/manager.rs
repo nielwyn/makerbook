@@ -1,5 +1,7 @@
 //! Per-strategy pre-trade checks and loss/drawdown breach tracking.
 
+use std::collections::VecDeque;
+
 use makerbook_domain::{
     ClientOrderId, Decimal, FeeSchedule, Interval, Mode, OrderRequest, OrderType, Position, Price,
     Qty, RiskLimits, Side, Signal, SignalSize, SymbolRules, TimeInForce, TopOfBook, TsMs, Urgency,
@@ -34,6 +36,46 @@ pub enum RejectCode {
     InsufficientBalance,
     /// Any other exchange-rule violation.
     RuleViolation,
+    /// More orders in the last minute than [`RiskGuards::max_orders_per_minute`].
+    OrderRate,
+    /// Entry refused: the price moved more than [`RiskGuards::price_band_pct`] from the
+    /// reference (previous candle close), or the order price is that far from the mark.
+    PriceBand,
+}
+
+/// Engine-side guards that are not part of [`RiskLimits`] (C2). Same defaults in
+/// backtest, paper and live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskGuards {
+    /// Max orders accepted per strategy in any rolling 60 s window (0 = off).
+    pub max_orders_per_minute: u32,
+    /// Max % deviation for entries (buys) of the mark from the previous candle close, and
+    /// of the order price from the mark (0 = off).
+    pub price_band_pct: Decimal,
+}
+
+/// Default [`RiskGuards::max_orders_per_minute`].
+pub const DEFAULT_MAX_ORDERS_PER_MINUTE: u32 = 10;
+
+impl Default for RiskGuards {
+    fn default() -> Self {
+        Self {
+            max_orders_per_minute: DEFAULT_MAX_ORDERS_PER_MINUTE,
+            price_band_pct: Decimal::TEN,
+        }
+    }
+}
+
+/// Loss/drawdown state carried from one [`RiskManager`] to the next one of the same
+/// strategy (restart), relative to the last marked equity so a new allocation still works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiskCarry {
+    /// UTC day start of the day the loss belongs to.
+    pub day_start_ms: TsMs,
+    /// Loss since the UTC day start, at the last mark (negative = gain).
+    pub day_loss: Decimal,
+    /// Peak equity minus the last marked equity (>= 0).
+    pub below_peak: Decimal,
 }
 
 /// A rejected signal: machine code plus a short deterministic reason.
@@ -90,10 +132,30 @@ pub struct RiskManager {
     limits: RiskLimits,
     fees: FeeSchedule,
     kill: KillSwitch,
+    guards: RiskGuards,
     tripped: bool,
     day_start_ms: TsMs,
     day_start_equity: Decimal,
     peak_equity: Decimal,
+    last_equity: Decimal,
+    /// Accept times of recent orders (rolling 60 s window).
+    recent_orders: VecDeque<TsMs>,
+    /// Close of the candle before the last one seen by [`RiskManager::on_close`].
+    prev_close: Option<Price>,
+    last_close: Option<Price>,
+}
+
+const MINUTE_MS: TsMs = 60_000;
+
+/// |a - b| / b * 100; None when b <= 0.
+fn deviation_pct(a: Decimal, b: Decimal) -> Option<Decimal> {
+    if b <= Decimal::ZERO {
+        return None;
+    }
+    (a - b)
+        .abs()
+        .checked_div(b)
+        .and_then(|r| r.checked_mul(Decimal::ONE_HUNDRED))
 }
 
 fn reject(code: RejectCode, reason: String) -> RiskRejection {
@@ -154,17 +216,57 @@ impl RiskManager {
             limits,
             fees,
             kill,
+            guards: RiskGuards::default(),
             tripped: false,
             day_start_ms: Interval::D1.align(ts_ms),
             day_start_equity: initial_equity,
             peak_equity: initial_equity,
+            last_equity: initial_equity,
+            recent_orders: VecDeque::new(),
+            prev_close: None,
+            last_close: None,
         })
     }
 
-    /// Checks a signal and, if it passes, returns the sized and rounded order request.
-    /// The first failing rule (in the documented order) decides the rejection.
+    /// Replaces the default [`RiskGuards`].
+    pub fn with_guards(mut self, guards: RiskGuards) -> Self {
+        self.guards = guards;
+        self
+    }
+
+    /// Continues the loss/drawdown state of an earlier manager of the same strategy. Called
+    /// right after [`RiskManager::new`] (whose `initial_equity` is the restart equity): a loss
+    /// from the same UTC day (by `ts_ms`) still counts, and the peak stays above the current
+    /// equity by the same amount. A carry from an earlier UTC day only keeps the peak.
+    pub fn restore(&mut self, carry: &RiskCarry, ts_ms: TsMs) {
+        let equity = self.last_equity;
+        if Interval::D1.align(ts_ms) == carry.day_start_ms {
+            self.day_start_ms = carry.day_start_ms;
+            self.day_start_equity = equity + carry.day_loss;
+        }
+        if carry.below_peak > Decimal::ZERO {
+            self.peak_equity = self.peak_equity.max(equity + carry.below_peak);
+        }
+    }
+
+    /// State to hand to the next manager of this strategy (see [`RiskManager::restore`]).
+    pub fn carry(&self) -> RiskCarry {
+        RiskCarry {
+            day_start_ms: self.day_start_ms,
+            day_loss: self.day_start_equity - self.last_equity,
+            below_peak: (self.peak_equity - self.last_equity).max(Decimal::ZERO),
+        }
+    }
+
+    /// Records a closed candle's close: the previous one becomes the price-band reference.
+    pub fn on_close(&mut self, close: Price) {
+        self.prev_close = self.last_close.replace(close);
+    }
+
+    /// Checks a signal and, if it passes, returns the sized and rounded order request and
+    /// counts it against the order-rate cap. The first failing rule decides the rejection.
     pub fn check(
-        &self,
+        &mut self,
         input: &RiskInput<'_>,
         client_order_id: ClientOrderId,
         mode: Mode,
@@ -191,6 +293,25 @@ impl RiskManager {
                 format!(
                     "signal symbol {} does not match rules {} / position {}",
                     signal.symbol, rules.symbol, position.symbol
+                ),
+            ));
+        }
+
+        // 1b. Order rate (every side: a runaway loop of exits is as bad as entries).
+        let max_rate = usize::try_from(self.guards.max_orders_per_minute).unwrap_or(usize::MAX);
+        while self
+            .recent_orders
+            .front()
+            .is_some_and(|t| *t <= ts_ms.saturating_sub(MINUTE_MS))
+        {
+            self.recent_orders.pop_front();
+        }
+        if max_rate > 0 && self.recent_orders.len() >= max_rate {
+            return Err(reject(
+                RejectCode::OrderRate,
+                format!(
+                    "{} orders in the last 60 s >= max_orders_per_minute {max_rate}",
+                    self.recent_orders.len()
                 ),
             ));
         }
@@ -284,6 +405,7 @@ impl RiskManager {
 
         // 7. Buy limits.
         if side == Side::Buy {
+            self.price_band(reference, input.mark_price)?;
             let notional = mul(qty, reference)?;
             if notional > self.limits.max_order_quote {
                 return Err(reject(
@@ -329,6 +451,7 @@ impl RiskManager {
             return Err(reject(code, e.to_string()));
         }
 
+        self.recent_orders.push_back(ts_ms);
         Ok(OrderRequest {
             client_order_id,
             strategy_id: Some(signal.strategy_id),
@@ -343,6 +466,39 @@ impl RiskManager {
         })
     }
 
+    /// Entry sanity band: the mark vs the previous close, and the order price vs the mark.
+    fn price_band(&self, order_price: Price, mark: Price) -> Result<(), RiskRejection> {
+        let band = self.guards.price_band_pct;
+        if band <= Decimal::ZERO {
+            return Ok(());
+        }
+        if let Some(prev) = self.prev_close {
+            if let Some(d) = deviation_pct(mark, prev).filter(|d| *d > band) {
+                return Err(reject(
+                    RejectCode::PriceBand,
+                    format!(
+                        "price {mark} is {}% from previous close {prev} > band {band}%",
+                        d.round_dp(2).normalize()
+                    ),
+                ));
+            }
+        }
+        // A price <= 0 is left to the exchange-rule check.
+        if order_price <= Decimal::ZERO {
+            return Ok(());
+        }
+        if let Some(d) = deviation_pct(order_price, mark).filter(|d| *d > band) {
+            return Err(reject(
+                RejectCode::PriceBand,
+                format!(
+                    "order price {order_price} is {}% from mark {mark} > band {band}%",
+                    d.round_dp(2).normalize()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Feeds a new equity mark. Returns a breach the first time a limit is exceeded; the
     /// manager then stays tripped until [`RiskManager::reset_trip`].
     pub fn on_mark(&mut self, equity: Decimal, ts_ms: TsMs) -> Option<RiskBreach> {
@@ -354,6 +510,7 @@ impl RiskManager {
         if equity > self.peak_equity {
             self.peak_equity = equity;
         }
+        self.last_equity = equity;
         if self.tripped {
             return None;
         }
@@ -504,7 +661,7 @@ mod tests {
                 mark_price: dec!(30000),
                 rules: &r,
             };
-            m.check(&input, coid(), Mode::Paper, 42)
+            m.clone().check(&input, coid(), Mode::Paper, 42)
         }
         fn code(&self, m: &RiskManager) -> RejectCode {
             self.run(m).unwrap_err().code
@@ -798,5 +955,164 @@ mod tests {
         m.reset_trip();
         assert!(!m.is_tripped());
         assert!(Case::new(buy_quote(dec!(50))).run(&m).is_ok());
+    }
+
+    fn input<'a>(
+        s: &'a Signal,
+        p: &'a Position,
+        tob: &'a TopOfBook,
+        r: &'a SymbolRules,
+        mark: Price,
+    ) -> RiskInput<'a> {
+        RiskInput {
+            signal: s,
+            position: p,
+            quote_available: dec!(10000),
+            open_orders: 0,
+            top_of_book: Some(tob),
+            mark_price: mark,
+            rules: r,
+        }
+    }
+
+    #[test]
+    fn order_rate_cap_rolls_over_60s() {
+        let mut m = mgr().with_guards(RiskGuards {
+            max_orders_per_minute: 3,
+            price_band_pct: Decimal::ZERO,
+        });
+        let (r, t) = (rules(), tob());
+        let p = position(Decimal::ZERO);
+        let s = buy_quote(dec!(50));
+        for i in 0..3 {
+            assert!(m
+                .check(&input(&s, &p, &t, &r, dec!(30000)), coid(), Mode::Paper, i)
+                .is_ok());
+        }
+        let e = m
+            .check(
+                &input(&s, &p, &t, &r, dec!(30000)),
+                coid(),
+                Mode::Paper,
+                59_999,
+            )
+            .unwrap_err();
+        assert_eq!(e.code, RejectCode::OrderRate);
+        assert_eq!(
+            e.reason,
+            "3 orders in the last 60 s >= max_orders_per_minute 3"
+        );
+        // A rejected signal does not count; the first order leaves the window at 60 s.
+        assert!(m
+            .check(
+                &input(&s, &p, &t, &r, dec!(30000)),
+                coid(),
+                Mode::Paper,
+                60_000
+            )
+            .is_ok());
+        // 0 = off.
+        let mut off = mgr().with_guards(RiskGuards {
+            max_orders_per_minute: 0,
+            price_band_pct: Decimal::ZERO,
+        });
+        for _ in 0..100 {
+            assert!(off
+                .check(&input(&s, &p, &t, &r, dec!(30000)), coid(), Mode::Paper, 0)
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn price_band_blocks_entries_not_exits() {
+        let mut m = mgr();
+        assert_eq!(m.guards.price_band_pct, dec!(10));
+        let (r, t) = (rules(), tob());
+        let flat = position(Decimal::ZERO);
+        let held = position(dec!(0.001));
+        let buy = buy_quote(dec!(50));
+        let sell = signal(Side::Sell, SignalSize::ClosePosition, Urgency::Urgent, None);
+        // Previous close 26000, mark 30000: +15.38% > 10%.
+        m.on_close(dec!(26000));
+        m.on_close(dec!(30000));
+        let e = m
+            .check(
+                &input(&buy, &flat, &t, &r, dec!(30000)),
+                coid(),
+                Mode::Paper,
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(e.code, RejectCode::PriceBand);
+        assert_eq!(
+            e.reason,
+            "price 30000 is 15.38% from previous close 26000 > band 10%"
+        );
+        assert!(m
+            .check(
+                &input(&sell, &held, &t, &r, dec!(30000)),
+                coid(),
+                Mode::Paper,
+                0
+            )
+            .is_ok());
+        // Next candle within the band: entries allowed again.
+        m.on_close(dec!(30100));
+        assert!(m
+            .check(
+                &input(&buy, &flat, &t, &r, dec!(30100)),
+                coid(),
+                Mode::Paper,
+                0
+            )
+            .is_ok());
+        // Order price (book at 30000) far from the mark (34000): 11.76% > 10%.
+        m.on_close(dec!(31000));
+        let e = m
+            .check(
+                &input(&buy, &flat, &t, &r, dec!(34000)),
+                coid(),
+                Mode::Paper,
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(e.code, RejectCode::PriceBand);
+    }
+
+    #[test]
+    fn carry_restores_day_loss_and_peak() {
+        let mut m = mgr();
+        assert_eq!(m.on_mark(dec!(1200), 1), None); // peak 1200, day gain 200
+        assert_eq!(m.on_mark(dec!(980), 2), None); // day loss 20
+        let c = m.carry();
+        assert_eq!(
+            c,
+            RiskCarry {
+                day_start_ms: 0,
+                day_loss: dec!(20),
+                below_peak: dec!(220)
+            }
+        );
+        // Restart same day with a different allocation: 500 equity.
+        let mut m2 = RiskManager::new(limits(), fees(), KillSwitch::new(), dec!(500), 10).unwrap();
+        m2.restore(&c, 10);
+        assert_eq!(
+            m2.carry(),
+            RiskCarry {
+                day_start_ms: 0,
+                ..c
+            }
+        );
+        // 31 more lost: 51 today > 50.
+        assert_eq!(
+            m2.on_mark(dec!(469), 20).map(|b| b.kind),
+            Some(BreachKind::DailyLoss)
+        );
+        // Restart on a later UTC day: only the peak gap remains.
+        let mut m3 = RiskManager::new(limits(), fees(), KillSwitch::new(), dec!(500), DAY).unwrap();
+        m3.restore(&c, DAY);
+        assert_eq!(m3.carry().day_loss, dec!(0));
+        assert_eq!(m3.carry().day_start_ms, DAY);
+        assert_eq!(m3.carry().below_peak, dec!(220));
     }
 }

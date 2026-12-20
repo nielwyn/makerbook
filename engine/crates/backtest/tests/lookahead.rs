@@ -84,6 +84,7 @@ fn market_fills_use_next_open_only() {
         },
         slippage_bps: slip,
         rules: default_rules(btc()),
+        guards: Default::default(),
     };
     let mut strat = BuyEveryCandle { id, symbol: btc() };
     let rep = run_backtest_with_strategy(&req, &mut strat, &candles, &mut |_| {}, &|| false)

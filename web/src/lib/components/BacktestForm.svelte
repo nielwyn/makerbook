@@ -389,7 +389,7 @@
 			{@render err('fee_taker_bps')}
 		</div>
 		<div>
-			<label class={labelCls} for={fid('sl')}>slippage_bps (empty = engine config)</label>
+			<label class={labelCls} for={fid('sl')}>slippage_bps (empty = 5 bps default)</label>
 			<input id={fid('sl')} class={inputCls} inputmode="decimal" bind:value={slippage} />
 			{@render err('slippage_bps')}
 		</div>

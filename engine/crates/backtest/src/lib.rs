@@ -19,4 +19,4 @@ pub use runner::{
     default_rules, run_backtest, run_backtest_with_strategy, BacktestReport, BacktestRequest,
     BacktestUpdate,
 };
-pub use sim::{sim_order, SimOutcome};
+pub use sim::{sim_order, would_match_on_placement, SimOutcome};

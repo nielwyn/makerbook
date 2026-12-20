@@ -7,10 +7,15 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod dust;
 pub mod error;
 pub mod kill_switch;
 pub mod manager;
 
+pub use dust::{is_effectively_flat, strategy_view};
 pub use error::RiskError;
 pub use kill_switch::KillSwitch;
-pub use manager::{BreachKind, RejectCode, RiskBreach, RiskInput, RiskManager, RiskRejection};
+pub use manager::{
+    BreachKind, RejectCode, RiskBreach, RiskCarry, RiskGuards, RiskInput, RiskManager,
+    RiskRejection, DEFAULT_MAX_ORDERS_PER_MINUTE,
+};

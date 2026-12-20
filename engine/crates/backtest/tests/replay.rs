@@ -110,6 +110,7 @@ fn request() -> BacktestRequest {
         },
         slippage_bps: dec!(2),
         rules: default_rules(btc()),
+        guards: Default::default(),
     }
 }
 

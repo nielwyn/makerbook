@@ -65,3 +65,26 @@ func TestValidateRiskLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateBacktestSlippageDefault(t *testing.T) {
+	tests := []struct {
+		extra, want string
+	}{
+		{"", "5"}, // non-zero default (review item 16)
+		{`,"slippage_bps":"0"`, "0"},
+		{`,"slippage_bps":"2.5"`, "2.5"},
+	}
+	for _, tt := range tests {
+		var in backtestIn
+		if err := json.Unmarshal([]byte(backtestBody(tt.extra)), &in); err != nil {
+			t.Fatalf("%s: %v", tt.extra, err)
+		}
+		out, err := validateBacktest(in)
+		if err != nil {
+			t.Fatalf("%s: %v", tt.extra, err)
+		}
+		if out.SlippageBps.String() != tt.want || out.FeeMakerBps.String() != "10" {
+			t.Errorf("%s: slippage %s fee %s", tt.extra, out.SlippageBps, out.FeeMakerBps)
+		}
+	}
+}
