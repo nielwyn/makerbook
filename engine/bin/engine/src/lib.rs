@@ -15,6 +15,7 @@ pub mod config;
 pub mod convert;
 pub mod credentials;
 pub mod events;
+pub mod mainnet;
 pub mod metrics;
 pub mod runtime;
 pub mod server;

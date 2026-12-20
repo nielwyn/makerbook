@@ -14,7 +14,8 @@ use makerbook_engine::pb::engine_service_client::EngineServiceClient;
 use makerbook_engine::{pb, Engine, EngineConfig, ExchangeFactory, LiveExchange};
 use makerbook_exec::ManualClock;
 use makerbook_market::{
-    SymbolFilterSource, TestnetCredentials, UserDataSource, UserStream, UserStreamEvent,
+    ApiRestrictions, KeyPermissionSource, SymbolFilterSource, TestnetCredentials, UserDataSource,
+    UserStream, UserStreamEvent, Venue,
 };
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -205,6 +206,15 @@ async fn harness_backfill(
     factory: Option<ExchangeFactory>,
     backfill_candles: u16,
 ) -> Harness {
+    harness_venue(live_enabled, factory, backfill_candles, Venue::Testnet).await
+}
+
+async fn harness_venue(
+    live_enabled: bool,
+    factory: Option<ExchangeFactory>,
+    backfill_candles: u16,
+    venue: Venue,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -220,6 +230,8 @@ async fn harness_backfill(
         backfill_candles,
         max_tob_age_ms: makerbook_engine::config::DEFAULT_MAX_TOB_AGE_MS,
         order_ttl_candles: makerbook_engine::config::DEFAULT_ORDER_TTL_CANDLES,
+        venue,
+        mainnet_max_at_risk_quote: makerbook_engine::mainnet::MAINNET_MAX_AT_RISK_QUOTE,
     };
     let md = Arc::new(FakeMarketData::default());
     let clock = Arc::new(ManualClock::new(T0));
@@ -900,6 +912,8 @@ struct FakeLive {
     orders: Mutex<Vec<Order>>,
     cancels: AtomicU64,
     streams: Mutex<Vec<mpsc::UnboundedSender<UserStreamEvent>>>,
+    /// What apiRestrictions answers (mainnet tests).
+    restrictions: Mutex<Result<ApiRestrictions, ExchangeError>>,
 }
 
 impl FakeLive {
@@ -909,6 +923,7 @@ impl FakeLive {
             orders: Mutex::new(Vec::new()),
             cancels: AtomicU64::new(0),
             streams: Mutex::new(Vec::new()),
+            restrictions: Mutex::new(Err(ExchangeError::Unsupported("apiRestrictions"))),
         })
     }
 
@@ -1046,6 +1061,13 @@ impl Exchange for FakeLive {
 
 /// No filters (Unsupported): the engine relies on SymbolRules.
 impl SymbolFilterSource for FakeLive {}
+
+#[async_trait::async_trait]
+impl KeyPermissionSource for FakeLive {
+    async fn api_restrictions(&self) -> Result<ApiRestrictions, ExchangeError> {
+        self.restrictions.lock().unwrap().clone()
+    }
+}
 
 #[async_trait::async_trait]
 impl UserDataSource for FakeLive {
@@ -1609,6 +1631,8 @@ async fn shutdown_ends_open_streams_and_server_returns() {
         backfill_candles: 0,
         max_tob_age_ms: makerbook_engine::config::DEFAULT_MAX_TOB_AGE_MS,
         order_ttl_candles: makerbook_engine::config::DEFAULT_ORDER_TTL_CANDLES,
+        venue: Venue::Testnet,
+        mainnet_max_at_risk_quote: makerbook_engine::mainnet::MAINNET_MAX_AT_RISK_QUOTE,
     };
     let md = Arc::new(FakeMarketData::default());
     let engine = Engine::new(config, md.clone(), Arc::new(ManualClock::new(T0)));
@@ -1690,4 +1714,284 @@ async fn streams_after_shutdown_are_unavailable() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
+}
+
+// ---------------------------------------------------------------- mainnet guards (approved 2026-12-20)
+
+fn mainnet() -> Venue {
+    Venue::from_lookup(|k| match k {
+        "MAKERBOOK_VENUE" => Some("mainnet".into()),
+        "MAKERBOOK_ALLOW_MAINNET" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+fn safe_key() -> ApiRestrictions {
+    ApiRestrictions {
+        ip_restrict: true,
+        enable_withdrawals: false,
+        enable_internal_transfer: false,
+        permits_universal_transfer: false,
+        enable_margin: false,
+        enable_futures: false,
+        enable_spot_and_margin_trading: true,
+    }
+}
+
+/// Live harness on the mainnet venue (the fake venue; no network).
+async fn mainnet_harness() -> LiveHarness {
+    let md = Arc::new(FakeMarketData::default());
+    let venue = FakeLive::new(Arc::clone(&md));
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let (v, k) = (Arc::clone(&venue), Arc::clone(&keys));
+    let factory: ExchangeFactory = Arc::new(move |c: &TestnetCredentials| {
+        k.lock().unwrap().push(c.api_key.clone());
+        let ex: Arc<dyn LiveExchange> = v.clone();
+        Ok(ex)
+    });
+    let mut h = harness_venue(true, Some(factory), 0, mainnet()).await;
+    h.md = md;
+    LiveHarness { h, venue, keys }
+}
+
+const TV_PARAMS: &str = r#"{"sma_period":20,"target_vol":"2","vol_lookback":20,"band":"0.1"}"#;
+
+fn candle_1h(i: i64, close: Decimal) -> Candle {
+    let mut c = candle_1m(0, close);
+    c.interval = Interval::H1;
+    c.open_time_ms = T0 + i * 60 * MIN;
+    c.close_time_ms = c.open_time_ms + 60 * MIN - 1;
+    c
+}
+
+fn tv_req(id: &str, quote: &str) -> pb::StartStrategyRequest {
+    let mut r = start_req(id, pb::Mode::Live);
+    r.kind = pb::StrategyKind::TrendVol.into();
+    r.interval = pb::Interval::Interval1h.into();
+    r.params_json = TV_PARAMS.into();
+    r.initial_quote_balance = quote.into();
+    r
+}
+
+/// Warmup: 21 flat hourly bars before T0; then the 1m candles of hour 0 closing at 101 make
+/// trend_vol go fully long (close > SMA, low vol → target 1) and emit a buy.
+fn tv_warmup(h: &Harness) {
+    *h.md.klines.lock().unwrap() = (-21..0).map(|i| candle_1h(i, dec!(100))).collect();
+}
+
+fn tv_hour0(h: &Harness) {
+    h.md.set_tob(dec!(100.9), dec!(101));
+    for i in 0..60 {
+        h.md.candle(i, dec!(101));
+    }
+}
+
+fn is_rejected(e: &pb::EngineEvent) -> Option<String> {
+    match &e.event {
+        Some(Event::RiskRejected(r)) => Some(r.reason.clone()),
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mainnet_refuses_unsafe_keys_and_stores_only_safe_ones() {
+    let LiveHarness { mut h, venue, .. } = mainnet_harness().await;
+    // Every unsafe permission (and an unverifiable key) is refused and not stored.
+    let mut cases: Vec<(Result<ApiRestrictions, ExchangeError>, &str)> = Vec::new();
+    let mut r = safe_key();
+    r.enable_withdrawals = true;
+    cases.push((Ok(r), "enableWithdrawals"));
+    let mut r = safe_key();
+    r.enable_internal_transfer = true;
+    cases.push((Ok(r), "enableInternalTransfer"));
+    let mut r = safe_key();
+    r.enable_margin = true;
+    cases.push((Ok(r), "enableMargin"));
+    let mut r = safe_key();
+    r.enable_futures = true;
+    cases.push((Ok(r), "enableFutures"));
+    let mut r = safe_key();
+    r.enable_spot_and_margin_trading = false;
+    cases.push((Ok(r), "enableSpotAndMarginTrading"));
+    let mut r = safe_key();
+    r.ip_restrict = false;
+    cases.push((Ok(r), "ipRestrict"));
+    cases.push((Err(ExchangeError::Timeout), "could not verify"));
+    for (answer, needle) in cases {
+        *venue.restrictions.lock().unwrap() = answer;
+        let err = h
+            .client
+            .set_exchange_credentials(creds_req("fake-key-1", true))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains(needle),
+            "{needle}: {}",
+            err.message()
+        );
+        let err = h
+            .client
+            .start_strategy(tv_req(&sid(1), "25"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message().contains("no testnet credentials"),
+            "{}",
+            err.message()
+        );
+    }
+    *venue.restrictions.lock().unwrap() = Ok(safe_key());
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mainnet_start_gate_kind_symbol_balance_and_single_strategy() {
+    let LiveHarness { mut h, venue, .. } = mainnet_harness().await;
+    *venue.restrictions.lock().unwrap() = Ok(safe_key());
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    tv_warmup(&h);
+    // Kind: DCA refused.
+    let err = h
+        .client
+        .start_strategy(start_req(&sid(1), pb::Mode::Live))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("trend_vol"), "{}", err.message());
+    // Symbol.
+    let mut r = tv_req(&sid(1), "25");
+    r.symbol = "ETHUSDT".into();
+    let err = h.client.start_strategy(r).await.unwrap_err();
+    assert!(err.message().contains("BTCUSDT"), "{}", err.message());
+    // Balance above the cap.
+    let err = h
+        .client
+        .start_strategy(tv_req(&sid(1), "25.01"))
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("cap"), "{}", err.message());
+    // Paper is unaffected on a mainnet engine.
+    h.client
+        .start_strategy(start_req(&sid(9), pb::Mode::Paper))
+        .await
+        .unwrap();
+    // One live strategy OK, a second refused.
+    h.client
+        .start_strategy(tv_req(&sid(1), "25"))
+        .await
+        .unwrap();
+    let err = h
+        .client
+        .start_strategy(tv_req(&sid(2), "10"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("another live strategy"),
+        "{}",
+        err.message()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mainnet_buy_within_cap_is_placed() {
+    let LiveHarness { mut h, venue, .. } = mainnet_harness().await;
+    *venue.restrictions.lock().unwrap() = Ok(safe_key());
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    tv_warmup(&h);
+    h.client
+        .start_strategy(tv_req(&sid(1), "25"))
+        .await
+        .unwrap();
+    tv_hour0(&h);
+    read_until(&mut ev, |e| order_status(e) == Some(pb::OrderStatus::New)).await;
+    let orders = venue.orders.lock().unwrap().clone();
+    assert_eq!(orders.len(), 1);
+    let notional = orders[0].qty * dec!(101);
+    assert!(notional <= dec!(25), "{notional}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mainnet_cap_refuses_buy_after_restart_with_position() {
+    let LiveHarness { mut h, venue, .. } = mainnet_harness().await;
+    *venue.restrictions.lock().unwrap() = Ok(safe_key());
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    tv_warmup(&h);
+    // Restart: the strategy already holds 0.2 BTC (~20 USDT) plus 25 USDT quote. trend_vol
+    // wants ~25 more → 45 at risk > 25: refused, nothing sent.
+    let mut r = tv_req(&sid(1), "25");
+    r.initial_position = Some(pb::Position {
+        strategy_id: sid(1),
+        symbol: "BTCUSDT".into(),
+        qty: "0.2".into(),
+        avg_entry_price: "100".into(),
+        realized_pnl: "0".into(),
+        fees_paid_quote: "0".into(),
+        updated_ms: T0 - 1,
+        other_fees: Default::default(),
+    });
+    h.client.start_strategy(r).await.unwrap();
+    tv_hour0(&h);
+    let got = read_until(&mut ev, |e| is_rejected(e).is_some()).await;
+    let reason = got.iter().find_map(is_rejected).unwrap();
+    assert!(reason.contains("mainnet cap"), "{reason}");
+    assert!(reason.contains("max 25"), "{reason}");
+    assert!(venue.orders.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mainnet_key_recheck_failure_halts() {
+    let LiveHarness { mut h, venue, .. } = mainnet_harness().await;
+    *venue.restrictions.lock().unwrap() = Ok(safe_key());
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    assert_eq!(h.engine.recheck_mainnet_key().await, Ok(()));
+    assert!(!h.engine.is_halted());
+    let mut r = safe_key();
+    r.enable_withdrawals = true;
+    *venue.restrictions.lock().unwrap() = Ok(r);
+    let err = h.engine.recheck_mainnet_key().await.unwrap_err();
+    assert!(err.contains("enableWithdrawals"));
+    assert!(h.engine.is_halted());
+    let got = read_until(&mut ev, |e| kind(e) == "halted").await;
+    match &got.last().unwrap().event {
+        Some(Event::Halted(x)) => assert!(x.reason.contains("mainnet key check failed")),
+        other => panic!("{other:?}"),
+    }
+    // Even after a resume, live mainnet stays refused until a key passes again.
+    h.client
+        .resume(pb::ResumeRequest {
+            reason: "test".into(),
+        })
+        .await
+        .unwrap();
+    tv_warmup(&h);
+    let err = h
+        .client
+        .start_strategy(tv_req(&sid(1), "25"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("mainnet API key not verified"),
+        "{}",
+        err.message()
+    );
 }

@@ -11,6 +11,7 @@ use makerbook_domain::{
 };
 use makerbook_market::{
     BinanceTestnet, BinanceTestnetConfig, TestnetCredentials, UserDataSource, UserStreamEvent,
+    Venue,
 };
 use rust_decimal::Decimal;
 
@@ -42,6 +43,7 @@ fn mainnet_hosts_rejected() {
         ws_url: "wss://stream.testnet.binance.vision".into(),
         ws_api_url: "wss://ws-api.testnet.binance.vision/ws-api/v3".into(),
         request_timeout_ms: 1_000,
+        venue: Venue::Testnet,
     };
     assert!(BinanceTestnet::new(ok.clone(), creds.clone()).is_ok());
     let mut c = ok.clone();

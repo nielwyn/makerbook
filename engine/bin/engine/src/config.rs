@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context};
 use makerbook_domain::{Decimal, FeeSchedule};
+use makerbook_market::Venue;
+
+use crate::mainnet::MAINNET_MAX_AT_RISK_QUOTE;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:50051";
 const DEFAULT_FEE_BPS: &str = "10";
@@ -43,6 +46,11 @@ pub struct EngineConfig {
     /// after it was placed is canceled, and the strategy decides again (0 = never; default 5;
     /// no env var, C8 unchanged).
     pub order_ttl_candles: u32,
+    /// Live trading venue (MAKERBOOK_VENUE + MAKERBOOK_ALLOW_MAINNET; default testnet).
+    pub venue: Venue,
+    /// Mainnet only: max quote at risk across all strategies. The compiled
+    /// [`MAINNET_MAX_AT_RISK_QUOTE`], or a lower MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE.
+    pub mainnet_max_at_risk_quote: Decimal,
 }
 
 impl EngineConfig {
@@ -105,6 +113,9 @@ impl EngineConfig {
                 n
             }
         };
+        let venue = Venue::from_lookup(&get).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mainnet_max_at_risk_quote =
+            mainnet_cap(get("MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE").as_deref())?;
         Ok(Self {
             listen,
             live_enabled: live_flag && live_env,
@@ -114,7 +125,28 @@ impl EngineConfig {
             backfill_candles,
             max_tob_age_ms: DEFAULT_MAX_TOB_AGE_MS,
             order_ttl_candles: DEFAULT_ORDER_TTL_CANDLES,
+            venue,
+            mainnet_max_at_risk_quote,
         })
+    }
+}
+
+/// MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE: unset → the compiled cap; a value must be > 0 and
+/// <= the compiled cap (it can only lower it).
+fn mainnet_cap(v: Option<&str>) -> anyhow::Result<Decimal> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(MAINNET_MAX_AT_RISK_QUOTE),
+        Some(s) => {
+            let d = Decimal::from_str_exact(s).map_err(|_| {
+                anyhow::anyhow!("MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE: invalid decimal {s:?}")
+            })?;
+            if d <= Decimal::ZERO || d > MAINNET_MAX_AT_RISK_QUOTE {
+                bail!(
+                    "MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE must be > 0 and <= {MAINNET_MAX_AT_RISK_QUOTE} (compiled cap), got {d}"
+                );
+            }
+            Ok(d)
+        }
     }
 }
 
@@ -142,6 +174,43 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert_eq!(c.event_buffer, 10_000);
         assert_eq!(c.backfill_candles, 500);
+    }
+
+    #[test]
+    fn venue_and_mainnet_cap() {
+        let c = cfg(true, &[]).unwrap();
+        assert_eq!(c.venue, Venue::Testnet);
+        assert_eq!(c.mainnet_max_at_risk_quote, dec!(25));
+        // VENUE=mainnet without the second opt-in: the engine refuses to start.
+        let e = cfg(true, &[("MAKERBOOK_VENUE", "mainnet")]).unwrap_err();
+        assert!(e.to_string().contains("MAKERBOOK_ALLOW_MAINNET=1"), "{e}");
+        let e = cfg(
+            true,
+            &[
+                ("MAKERBOOK_VENUE", "mainnet"),
+                ("MAKERBOOK_ALLOW_MAINNET", "true"),
+            ],
+        );
+        assert!(e.is_err());
+        let both = [
+            ("MAKERBOOK_VENUE", "mainnet"),
+            ("MAKERBOOK_ALLOW_MAINNET", "1"),
+        ];
+        let c = cfg(true, &both).unwrap();
+        assert!(c.venue.is_mainnet());
+        // Mainnet never turns live on by itself.
+        assert!(!cfg(false, &both).unwrap().live_enabled);
+        let cap = |v: &str| {
+            let mut vars = both.to_vec();
+            vars.push(("MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE", v));
+            cfg(true, &vars)
+        };
+        assert_eq!(cap("10").unwrap().mainnet_max_at_risk_quote, dec!(10));
+        assert_eq!(cap("25").unwrap().mainnet_max_at_risk_quote, dec!(25));
+        assert_eq!(cap("").unwrap().mainnet_max_at_risk_quote, dec!(25));
+        for bad in ["25.01", "100", "0", "-1", "abc"] {
+            assert!(cap(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

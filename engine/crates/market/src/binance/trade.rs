@@ -1,6 +1,8 @@
-//! Binance **spot testnet** trading client: signed REST (HMAC-SHA256), server-time sync,
-//! idempotent submit, and the [`MarketData`] + [`Exchange`] traits. Only the testnet hosts in
-//! [`ALLOWED_HOSTS`] are accepted; there is no mainnet trading path and no fund movement.
+//! Binance spot trading client: signed REST (HMAC-SHA256), server-time sync, idempotent
+//! submit, and the [`MarketData`] + [`Exchange`] traits. By default only the testnet hosts in
+//! [`ALLOWED_HOSTS`] are accepted. Mainnet (approved 2026-12-20) only through
+//! [`BinanceTestnetConfig::for_venue`] with a [`Venue::Mainnet`] (double env opt-in); its hosts
+//! live in [`super::venue`]. No fund movement in either venue.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -16,6 +18,7 @@ use serde::Deserialize;
 pub use super::parse::parse_execution_report;
 use super::parse::{self, ExchangeOrder};
 use super::sign::sign_query;
+use super::venue::{self, ApiRestrictions, Venue};
 use super::{BinanceConfig, BinanceMarketData};
 use crate::MarketError;
 
@@ -73,6 +76,9 @@ pub struct BinanceTestnetConfig {
     pub ws_api_url: String,
     /// Per-request (and WS connect) timeout.
     pub request_timeout_ms: u64,
+    /// Which host allow-list applies. Testnet unless built by [`Self::for_venue`] with a
+    /// mainnet opt-in.
+    pub venue: Venue,
 }
 
 impl BinanceTestnetConfig {
@@ -81,21 +87,45 @@ impl BinanceTestnetConfig {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
+    /// Testnet: [`Self::from_env`]. Mainnet: the fixed hosts of [`super::venue`] (no env
+    /// override), timeout 10 s.
+    pub fn for_venue(v: Venue) -> Result<Self, MarketError> {
+        match v {
+            Venue::Testnet => Self::from_env(),
+            Venue::Mainnet(_) => {
+                let cfg = Self {
+                    rest_url: venue::MAINNET_REST_URL.to_string(),
+                    ws_url: venue::MAINNET_WS_URL.to_string(),
+                    ws_api_url: venue::MAINNET_WS_API_URL.to_string(),
+                    request_timeout_ms: DEFAULT_TIMEOUT_MS,
+                    venue: v,
+                };
+                cfg.validate()?;
+                Ok(cfg)
+            }
+        }
+    }
+
     fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, MarketError> {
         let cfg = Self {
             rest_url: get(ENV_REST_URL).unwrap_or_else(|| DEFAULT_REST_URL.to_string()),
             ws_url: get(ENV_WS_URL).unwrap_or_else(|| DEFAULT_WS_URL.to_string()),
             ws_api_url: DEFAULT_WS_API_URL.to_string(),
             request_timeout_ms: DEFAULT_TIMEOUT_MS,
+            venue: Venue::Testnet,
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
     fn validate(&self) -> Result<(), MarketError> {
-        check_host("rest_url", &self.rest_url, "https")?;
-        check_host("ws_url", &self.ws_url, "wss")?;
-        check_host("ws_api_url", &self.ws_api_url, "wss")?;
+        let hosts: &[&str] = match self.venue {
+            Venue::Testnet => &ALLOWED_HOSTS,
+            Venue::Mainnet(_) => &venue::MAINNET_HOSTS,
+        };
+        check_host("rest_url", &self.rest_url, "https", hosts)?;
+        check_host("ws_url", &self.ws_url, "wss", hosts)?;
+        check_host("ws_api_url", &self.ws_api_url, "wss", hosts)?;
         if self.request_timeout_ms == 0 {
             return Err(MarketError::Config("request_timeout_ms must be > 0".into()));
         }
@@ -103,8 +133,8 @@ impl BinanceTestnetConfig {
     }
 }
 
-/// `url` must use `scheme` and a host from [`ALLOWED_HOSTS`].
-fn check_host(field: &str, url: &str, scheme: &str) -> Result<(), MarketError> {
+/// `url` must use `scheme` and a host from `hosts` (the venue's allow-list).
+fn check_host(field: &str, url: &str, scheme: &str, hosts: &[&str]) -> Result<(), MarketError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|_| MarketError::Config(format!("{field}: invalid url")))?;
     if parsed.scheme() != scheme {
@@ -118,9 +148,9 @@ fn check_host(field: &str, url: &str, scheme: &str) -> Result<(), MarketError> {
         )));
     }
     match parsed.host_str() {
-        Some(h) if ALLOWED_HOSTS.contains(&h) => Ok(()),
+        Some(h) if hosts.contains(&h) => Ok(()),
         Some(h) => Err(MarketError::Config(format!(
-            "{field}: host {h} is not a Binance testnet host"
+            "{field}: host {h} is not an allowed Binance host for this venue"
         ))),
         None => Err(MarketError::Config(format!("{field}: missing host"))),
     }
@@ -400,6 +430,23 @@ impl BinanceTestnet {
         &self.creds
     }
 
+    /// The venue this client trades on.
+    pub fn venue(&self) -> Venue {
+        self.cfg.venue
+    }
+
+    /// Mainnet only: the key's permissions (signed, read-only `GET
+    /// /sapi/v1/account/apiRestrictions`). Testnet has no such endpoint → Unsupported.
+    pub async fn api_restrictions(&self) -> Result<ApiRestrictions, ExchangeError> {
+        if !self.cfg.venue.is_mainnet() {
+            return Err(ExchangeError::Unsupported("apiRestrictions (testnet)"));
+        }
+        let body = self
+            .signed(Method::Get, venue::API_RESTRICTIONS_PATH, &[])
+            .await?;
+        ApiRestrictions::parse(&body).map_err(|e| ExchangeError::Decode(e.to_string()))
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.cfg.rest_url.trim_end_matches('/'))
     }
@@ -593,6 +640,13 @@ pub trait SymbolFilterSource: Send + Sync {
     async fn symbol_filters(&self, symbol: &Symbol) -> Result<SymbolFilters, ExchangeError> {
         let _ = symbol;
         Err(ExchangeError::Unsupported("symbol filters"))
+    }
+}
+
+#[async_trait::async_trait]
+impl venue::KeyPermissionSource for BinanceTestnet {
+    async fn api_restrictions(&self) -> Result<ApiRestrictions, ExchangeError> {
+        BinanceTestnet::api_restrictions(self).await
     }
 }
 
@@ -963,6 +1017,7 @@ pub(crate) mod tests {
                 ws_url: "ws://127.0.0.1:1".into(),
                 ws_api_url: "ws://127.0.0.1:1".into(),
                 request_timeout_ms: timeout_ms,
+                venue: Venue::Testnet,
             },
             creds(),
         )
@@ -1031,6 +1086,79 @@ pub(crate) mod tests {
             status,
             body: body.to_string(),
         }
+    }
+
+    fn mainnet_venue() -> Venue {
+        Venue::from_lookup(|k| match k {
+            "MAKERBOOK_VENUE" => Some("mainnet".into()),
+            "MAKERBOOK_ALLOW_MAINNET" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    const RESTRICTIONS_OK: &str = r#"{"ipRestrict":true,"createTime":1,"enableReading":true,"enableWithdrawals":false,"enableInternalTransfer":false,"enableMargin":false,"enableFutures":false,"permitsUniversalTransfer":false,"enableSpotAndMarginTrading":true}"#;
+
+    #[tokio::test]
+    async fn api_restrictions_signed_get_on_mainnet_only() {
+        // Testnet client: never calls the endpoint.
+        let s = stub(vec![]).await;
+        let c = client(&s.url, 2_000);
+        assert_eq!(c.venue(), Venue::Testnet);
+        assert!(matches!(
+            c.api_restrictions().await,
+            Err(ExchangeError::Unsupported(_))
+        ));
+        assert!(s.requests.lock().unwrap().is_empty());
+
+        // Mainnet-venue client against the local stub (no network).
+        let s = stub(vec![
+            ok(RESTRICTIONS_OK),
+            ok(&RESTRICTIONS_OK.replace(
+                r#""enableWithdrawals":false"#,
+                r#""enableWithdrawals":true"#,
+            )),
+            ok(r#"{"unexpected":1}"#),
+        ])
+        .await;
+        let mut cfg = client(&s.url, 2_000).config().clone();
+        cfg.venue = mainnet_venue();
+        let c = BinanceTestnet::new_unchecked_for_tests(cfg, creds()).unwrap();
+        let r = c.api_restrictions().await.unwrap();
+        assert_eq!(r.check(), Ok(()));
+        let r = c.api_restrictions().await.unwrap();
+        assert!(r.check().unwrap_err().contains("enableWithdrawals"));
+        assert!(matches!(
+            c.api_restrictions().await,
+            Err(ExchangeError::Decode(_))
+        ));
+        let reqs = s.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[0].starts_with("GET /sapi/v1/account/apiRestrictions?recvWindow=5000&timestamp="),
+            "{}",
+            reqs[0]
+        );
+        assert!(reqs[0].contains("&signature="));
+    }
+
+    #[test]
+    fn mainnet_config_requires_opt_in_and_own_hosts() {
+        // Testnet venue: for_venue == from_env (testnet hosts).
+        let t = BinanceTestnetConfig::for_venue(Venue::Testnet).unwrap();
+        assert_eq!(t.venue, Venue::Testnet);
+        // Mainnet venue: fixed hosts, accepted by the client.
+        let m = BinanceTestnetConfig::for_venue(mainnet_venue()).unwrap();
+        assert!(m.venue.is_mainnet());
+        assert!(BinanceTestnet::new(m.clone(), creds()).is_ok());
+        // A mainnet config never accepts testnet or foreign hosts.
+        let mut bad = m.clone();
+        bad.rest_url = DEFAULT_REST_URL.into();
+        assert!(BinanceTestnet::new(bad, creds()).is_err());
+        let mut bad = m;
+        bad.ws_url = "wss://example.com".into();
+        assert!(BinanceTestnet::new(bad, creds()).is_err());
+        // Mainnet hosts with a testnet venue are refused (tests/testnet.rs).
     }
 
     #[tokio::test]
