@@ -127,6 +127,35 @@ struct StrategyEntry {
     control: Option<mpsc::Sender<StopCmd>>,
 }
 
+/// Armed while [`Engine::start_strategy`] awaits the launch. Dropped armed = the request was
+/// canceled mid-launch (the launch spawns the strategy task last, with no await after it, so
+/// no task runs): the slot becomes `error`, with an event, so the strategy can be started again.
+struct StartGuard {
+    id: StrategyId,
+    shared: Arc<Mutex<Shared>>,
+    em: Emitter,
+    armed: bool,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut sh = lock(&self.shared);
+        if sh.state == StrategyState::Starting {
+            sh.state = StrategyState::Error;
+            drop(sh);
+            tracing::warn!(strategy_id = %self.id, "start canceled before it finished");
+            self.em.status(
+                self.id,
+                StrategyState::Error,
+                Some("start canceled before it finished (caller deadline); start it again".into()),
+            );
+        }
+    }
+}
+
 /// The engine: owns every runtime component. Use through `Arc<Engine>`.
 pub struct Engine {
     pub(crate) config: EngineConfig,
@@ -510,8 +539,16 @@ impl Engine {
         }
         let em = self.emitter();
         em.status(id, StrategyState::Starting, None);
+        // If the caller goes away mid-launch (gRPC deadline/cancel drops this future), the
+        // strategy must not stay `starting` forever: the guard marks it `error`.
+        let mut guard = StartGuard {
+            id,
+            shared: Arc::clone(&shared),
+            em: self.emitter(),
+            armed: true,
+        };
 
-        match self
+        let launched = self
             .launch(
                 id,
                 mode,
@@ -523,8 +560,9 @@ impl Engine {
                 quote_balance,
                 &shared,
             )
-            .await
-        {
+            .await;
+        guard.armed = false;
+        match launched {
             Ok(control) => {
                 if let Some(e) = lock(&self.strategies).get_mut(&id) {
                     e.control = Some(control);
@@ -1535,6 +1573,8 @@ mod tests {
         history: Mutex<Option<Vec<Candle>>>,
         /// (start_ms, end_ms, limit) of each klines call.
         kline_calls: Mutex<Vec<(TsMs, TsMs, u16)>>,
+        /// While set, `symbol_rules` never answers (a stalled venue during a start).
+        stall_rules: std::sync::atomic::AtomicBool,
     }
 
     impl FakeMd {
@@ -1643,6 +1683,9 @@ mod tests {
             }
         }
         async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
+            if self.stall_rules.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             Ok(SymbolRules::new(
                 symbol.clone(),
                 dec!(0.01),
@@ -1652,6 +1695,60 @@ mod tests {
             )
             .unwrap())
         }
+    }
+
+    fn paper_dca_req(id: &str) -> pb::StartStrategyRequest {
+        pb::StartStrategyRequest {
+            strategy_id: id.into(),
+            kind: pb::StrategyKind::Dca.into(),
+            symbol: "BTCUSDT".into(),
+            interval: pb::Interval::Interval1m.into(),
+            mode: pb::Mode::Paper.into(),
+            params_json: r#"{"quote_amount":"100","every_n_candles":1,"max_buys":null,"limit_offset_bps":"10"}"#.into(),
+            risk_limits: Some(pb::RiskLimits {
+                max_order_quote: "200".into(),
+                max_position_quote: "100000".into(),
+                max_daily_loss_quote: "500".into(),
+                max_drawdown_pct: "50".into(),
+                max_open_orders: 3,
+            }),
+            initial_quote_balance: "1000".into(),
+            initial_position: None,
+            owned_client_order_ids: vec![],
+        }
+    }
+
+    /// Staging finding: a live start slower than the API's 5 s deadline was dropped mid-launch
+    /// and the strategy stayed `starting` forever (start and stop both refused).
+    #[tokio::test]
+    async fn start_canceled_mid_launch_becomes_error_and_can_start_again() {
+        let md = Arc::new(FakeMd::default());
+        md.stall_rules.store(true, Ordering::SeqCst);
+        let engine = engine_with(md.clone(), 0, T0);
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        let id = "0190a1b2-c3d4-7e5f-8a9b-000000000009";
+        let r = tokio::time::timeout(
+            Duration::from_millis(100),
+            engine.start_strategy(paper_dca_req(id)),
+        )
+        .await;
+        assert!(r.is_err(), "start should still be pending");
+        let mut states = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if let EventPayload::StrategyStatus { state, message, .. } = e.payload {
+                states.push((state, message));
+            }
+        }
+        assert_eq!(states.len(), 2, "{states:?}");
+        assert_eq!(states[0].0, StrategyState::Starting);
+        assert_eq!(states[1].0, StrategyState::Error);
+        assert!(states[1].1.as_deref().unwrap().contains("start canceled"));
+
+        md.stall_rules.store(false, Ordering::SeqCst);
+        assert_eq!(
+            engine.start_strategy(paper_dca_req(id)).await.unwrap(),
+            StrategyState::Running
+        );
     }
 
     #[tokio::test]

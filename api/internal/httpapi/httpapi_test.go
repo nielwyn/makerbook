@@ -385,6 +385,24 @@ func TestStartStopStrategy(t *testing.T) {
 }
 
 // F1: a live start sends the strategy's DB-open client_order_ids; paper sends none.
+// A cold live start takes ~5 s on testnet; it must not hit the 5 s control-call deadline.
+func TestStartToleratesSlowEngineStart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sleeps past the 5 s control deadline")
+	}
+	e := newEnv(t)
+	st := e.createStrategy("slow")
+	e.f.StartFunc = func(*enginepb.StartStrategyRequest) (*enginepb.StartStrategyResponse, error) {
+		time.Sleep(engineCallTimeout + 500*time.Millisecond)
+		return &enginepb.StartStrategyResponse{State: enginepb.StrategyState_STRATEGY_STATE_RUNNING}, nil
+	}
+	var got store.Strategy
+	e.api("POST", "/api/strategies/"+st.ID.String()+"/start", "", http.StatusOK, &got)
+	if got.State != "running" {
+		t.Fatalf("state %s", got.State)
+	}
+}
+
 func TestStartLiveSendsOwnedClientOrderIDs(t *testing.T) {
 	e := newEnv(t)
 	live := strings.Replace(strategyBody("live"), `"interval":"1m"`, `"interval":"1m","mode":"live"`, 1)

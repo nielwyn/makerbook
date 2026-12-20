@@ -19,6 +19,11 @@ import (
 // engineCallTimeout bounds control calls to the engine.
 const engineCallTimeout = 5 * time.Second
 
+// startCallTimeout bounds StartStrategy. A live start after an engine restart builds the testnet
+// venue, subscribes the user stream and reconciles 24 h of orders/fills over signed REST calls:
+// ~5 s measured on testnet, so the 5 s control deadline canceled it mid-launch.
+const startCallTimeout = 30 * time.Second
+
 func (a *api) listStrategies(w http.ResponseWriter, r *http.Request) {
 	out, err := a.Store.ListStrategies(r.Context(), userID(r))
 	if err != nil {
@@ -177,7 +182,7 @@ func (a *api) startStrategy(w http.ResponseWriter, r *http.Request) {
 		internal(w, a.Log, r, "build start request", err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), engineCallTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), startCallTimeout)
 	defer cancel()
 	resp, err := a.Engine.StartStrategy(ctx, req)
 	if err != nil {
