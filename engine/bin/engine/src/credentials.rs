@@ -8,16 +8,17 @@ use makerbook_domain::{
     MarketData, MarketStream, Order, OrderRequest, StreamKind, Symbol, SymbolRules, TsMs,
 };
 use makerbook_market::{
-    BinanceTestnet, BinanceTestnetConfig, MarketError, TestnetCredentials, UserDataSource,
-    UserStream,
+    BinanceTestnet, BinanceTestnetConfig, MarketError, SymbolFilterSource, TestnetCredentials,
+    UserDataSource, UserStream,
 };
 use tonic::Status;
 
 use crate::pb;
 
-/// What live trading needs from a venue: trading plus the user-data stream.
-pub trait LiveExchange: Exchange + UserDataSource {}
-impl<T: Exchange + UserDataSource> LiveExchange for T {}
+/// What live trading needs from a venue: trading, the user-data stream and the symbol
+/// status / filters.
+pub trait LiveExchange: Exchange + UserDataSource + SymbolFilterSource {}
+impl<T: Exchange + UserDataSource + SymbolFilterSource> LiveExchange for T {}
 
 /// Builds the live venue for a set of credentials. The default (see [`default_factory`]) is
 /// [`BinanceTestnet`] from the C8 testnet env vars; tests inject a scripted fake through
@@ -124,6 +125,16 @@ impl Exchange for SwitchableExchange {
 impl UserDataSource for SwitchableExchange {
     async fn user_stream(&self) -> Result<UserStream, ExchangeError> {
         self.current().user_stream().await
+    }
+}
+
+#[async_trait::async_trait]
+impl SymbolFilterSource for SwitchableExchange {
+    async fn symbol_filters(
+        &self,
+        symbol: &Symbol,
+    ) -> Result<makerbook_domain::SymbolFilters, ExchangeError> {
+        self.current().symbol_filters(symbol).await
     }
 }
 

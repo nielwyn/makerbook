@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use makerbook_domain::{
     Balance, BookSnapshot, Candle, ClientOrderId, Decimal, Exchange, ExchangeError, Fill, Interval,
     MarketData, MarketStream, Order, OrderRequest, OrderType, Side, StreamKind, Symbol,
-    SymbolRules, TsMs,
+    SymbolFilters, SymbolRules, TsMs,
 };
 use serde::Deserialize;
 
@@ -581,6 +581,25 @@ impl BinanceTestnet {
         let o = parse::parse_order(&body)?;
         self.remember(&o);
         Ok(o)
+    }
+}
+
+/// A venue that can report a symbol's status and extra filters ([`SymbolFilters`]). The
+/// default answers Unsupported (callers then rely on [`SymbolRules`] and the exchange's own
+/// checks).
+#[async_trait::async_trait]
+pub trait SymbolFilterSource: Send + Sync {
+    /// Status and filters of `symbol` from exchangeInfo.
+    async fn symbol_filters(&self, symbol: &Symbol) -> Result<SymbolFilters, ExchangeError> {
+        let _ = symbol;
+        Err(ExchangeError::Unsupported("symbol filters"))
+    }
+}
+
+#[async_trait::async_trait]
+impl SymbolFilterSource for BinanceTestnet {
+    async fn symbol_filters(&self, symbol: &Symbol) -> Result<SymbolFilters, ExchangeError> {
+        self.md.symbol_filters(symbol).await
     }
 }
 

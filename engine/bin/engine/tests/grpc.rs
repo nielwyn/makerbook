@@ -13,7 +13,9 @@ use makerbook_engine::pb::engine_event::Event;
 use makerbook_engine::pb::engine_service_client::EngineServiceClient;
 use makerbook_engine::{pb, Engine, EngineConfig, ExchangeFactory, LiveExchange};
 use makerbook_exec::ManualClock;
-use makerbook_market::{TestnetCredentials, UserDataSource, UserStream, UserStreamEvent};
+use makerbook_market::{
+    SymbolFilterSource, TestnetCredentials, UserDataSource, UserStream, UserStreamEvent,
+};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tokio::sync::{mpsc, oneshot};
@@ -1029,6 +1031,9 @@ impl Exchange for FakeLive {
         }])
     }
 }
+
+/// No filters (Unsupported): the engine relies on SymbolRules.
+impl SymbolFilterSource for FakeLive {}
 
 #[async_trait::async_trait]
 impl UserDataSource for FakeLive {

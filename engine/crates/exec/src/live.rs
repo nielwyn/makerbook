@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use makerbook_domain::{
-    ClientOrderId, Exchange, ExchangeError, Fill, Mode, Order, OrderRequest, OrderStatus,
-    OrderType, StrategyId, Symbol, SymbolRules, TsMs,
+    ClientOrderId, Exchange, ExchangeError, Fill, FilterOrder, Mode, Order, OrderRequest,
+    OrderStatus, OrderType, Side, StrategyId, Symbol, SymbolFilters, SymbolRules, TopOfBook, TsMs,
 };
 use makerbook_risk::KillSwitch;
 use tokio::sync::{broadcast, watch};
@@ -112,7 +112,13 @@ impl Book {
 struct Core {
     ex: Arc<dyn Exchange>,
     symbol: Symbol,
-    rules: SymbolRules,
+    rules: Mutex<SymbolRules>,
+    /// Status and extra exchange filters, once known ([`LiveExecutor::set_filters`]).
+    filters: Mutex<Option<SymbolFilters>>,
+    /// Current top of book, for market notional and the percent-price band.
+    reference: Mutex<Option<watch::Receiver<Option<TopOfBook>>>>,
+    /// Set by a -1013 (filter failure) reject: the rules may have changed.
+    rules_stale: std::sync::atomic::AtomicBool,
     clock: Arc<dyn Clock>,
     events: broadcast::Sender<ExecEvent>,
     book: Mutex<Book>,
@@ -321,8 +327,8 @@ impl Core {
         }
     }
 
-    /// Reason to reject before sending, if any.
-    fn precheck(&self, req: &OrderRequest) -> Option<String> {
+    /// Reason to reject before sending, if any. `open_orders` = orders open on the symbol.
+    fn precheck(&self, req: &OrderRequest, open_orders: usize) -> Option<String> {
         if req.symbol != self.symbol {
             return Some(format!(
                 "symbol {} does not match executor symbol {}",
@@ -332,19 +338,53 @@ impl Core {
         if req.mode != Mode::Live {
             return Some(format!("mode {} is not live", req.mode));
         }
-        match (req.order_type, req.price) {
+        let rules = lock(&self.rules).clone();
+        let basic = match (req.order_type, req.price) {
             (OrderType::Market, _) => {
                 if req.qty <= makerbook_domain::Decimal::ZERO
-                    || self.rules.round_qty(req.qty) != req.qty
-                    || req.qty < self.rules.min_qty
+                    || rules.round_qty(req.qty) != req.qty
+                    || req.qty < rules.min_qty
                 {
-                    return Some(format!("invalid market order qty {}", req.qty));
+                    Some(format!("invalid market order qty {}", req.qty))
+                } else {
+                    None
                 }
-                None
             }
             (_, None) => Some("limit order requires a price".to_string()),
-            (_, Some(p)) => self.rules.validate(p, req.qty).err().map(|e| e.to_string()),
+            (_, Some(p)) => rules.validate(p, req.qty).err().map(|e| e.to_string()),
+        };
+        if basic.is_some() {
+            return basic;
         }
+        let market = req.order_type == OrderType::Market;
+        let reference = lock(&self.reference).as_ref().and_then(|rx| {
+            rx.borrow().as_ref().map(|t| match (market, req.side) {
+                // What a market order would trade against; mid for the limit band.
+                (true, Side::Buy) => t.ask.price,
+                (true, Side::Sell) => t.bid.price,
+                (false, _) => (t.bid.price + t.ask.price) / makerbook_domain::Decimal::TWO,
+            })
+        });
+        let Some(filters) = lock(&self.filters).clone() else {
+            // Filters unknown: assume min notional applies to market orders (Binance default).
+            let n = reference
+                .filter(|_| market)
+                .and_then(|p| p.checked_mul(req.qty))?;
+            return (n < rules.min_notional).then(|| {
+                format!(
+                    "market notional ~{n} below min notional {}",
+                    rules.min_notional
+                )
+            });
+        };
+        filters.violation(&FilterOrder {
+            side: req.side,
+            market,
+            price: req.price,
+            qty: req.qty,
+            reference,
+            open_orders,
+        })
     }
 
     async fn submit(&self, req: OrderRequest) -> Result<Order, ExecError> {
@@ -360,8 +400,9 @@ impl Core {
             if let Some(existing) = book.state.get(&id) {
                 return Ok(existing.clone());
             }
+            let open_on_symbol = book.state.open_orders().len();
             book.state.insert(&req);
-            if let Some(reason) = self.precheck(&req) {
+            if let Some(reason) = self.precheck(&req, open_on_symbol) {
                 let now = self.clock.now_ms();
                 return self
                     .transition(&mut book, &id, OrderStatus::Rejected, now, Some(reason))
@@ -401,6 +442,11 @@ impl Core {
                 }
             }
             Err(e @ (ExchangeError::Rejected { .. } | ExchangeError::RateLimited { .. })) => {
+                if matches!(e, ExchangeError::Rejected { code: -1013, .. }) {
+                    // Filter failure: the exchange's rules may have changed; refresh them.
+                    self.rules_stale
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 // Definitely not placed.
                 let now = self.clock.now_ms();
                 let mut book = self.lock();
@@ -738,7 +784,10 @@ impl LiveExecutor {
         let core = Arc::new(Core {
             ex,
             symbol,
-            rules,
+            rules: Mutex::new(rules),
+            filters: Mutex::new(None),
+            reference: Mutex::new(None),
+            rules_stale: std::sync::atomic::AtomicBool::new(false),
             clock,
             events,
             book: Mutex::new(Book {
@@ -776,6 +825,40 @@ impl LiveExecutor {
     /// The executor's symbol.
     pub fn symbol(&self) -> &Symbol {
         &self.core.symbol
+    }
+
+    /// Replaces the exchange rules orders are checked against (periodic refresh).
+    pub fn set_rules(&self, rules: SymbolRules) {
+        *lock(&self.core.rules) = rules;
+        self.core
+            .rules_stale
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The exchange rules orders are checked against.
+    pub fn rules(&self) -> SymbolRules {
+        lock(&self.core.rules).clone()
+    }
+
+    /// Sets the symbol status and extra filters (max qty, market lot size, notional,
+    /// percent price, max open orders) checked before sending. Orders are refused unless the
+    /// status is TRADING. None = only [`SymbolRules`] are checked.
+    pub fn set_filters(&self, filters: Option<SymbolFilters>) {
+        *lock(&self.core.filters) = filters;
+    }
+
+    /// Sets the top of book used as the reference price for market-order notional and the
+    /// percent-price band.
+    pub fn set_reference(&self, tob: watch::Receiver<Option<TopOfBook>>) {
+        *lock(&self.core.reference) = Some(tob);
+    }
+
+    /// Whether an exchange filter reject (-1013) since the last [`LiveExecutor::set_rules`]
+    /// suggests the rules changed.
+    pub fn rules_stale(&self) -> bool {
+        self.core
+            .rules_stale
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Registers `ids` as owned by `strategy` (orders first seen on the exchange, e.g. open

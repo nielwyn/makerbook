@@ -50,6 +50,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// Most klines one backfill request asks for (Binance limit).
 const MAX_KLINES_PER_REQUEST: u16 = 1000;
+/// Live exchange rules and filters are re-read this often (checklist #1) ...
+const RULES_REFRESH_EVERY: Duration = Duration::from_secs(3600);
+/// ... checked at this cadence (earlier after a -1013 filter reject).
+const RULES_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -402,6 +406,9 @@ impl Engine {
         let feed = MarketFeed::start(md, symbol.clone(), interval)
             .await
             .map_err(|e| Status::unavailable(format!("testnet market feed for {symbol}: {e}")))?;
+        if let Some(live) = lock(&self.live_execs).get(symbol) {
+            live.set_reference(feed.top_of_book());
+        }
         let m = Arc::new(Market { feed, exec, rules });
         markets.insert((symbol.clone(), interval), Arc::clone(&m));
         tracing::info!(%symbol, interval = interval.as_str(), "live market started");
@@ -435,10 +442,12 @@ impl Engine {
             ExecError::Exchange(x) => exchange_status("live executor", &x),
             other => Status::internal(format!("live executor: {other}")),
         })?;
+        refresh_live_rules(&e, venue, false).await;
         lock(&self.live_execs).insert(symbol.clone(), Arc::clone(&e));
         let dyn_exec: Arc<dyn Executor> = e.clone();
         lock(&self.executors).push(dyn_exec);
         tokio::spawn(forward_unowned(Arc::clone(&e), self.emitter()));
+        tokio::spawn(keep_live_rules_fresh(Arc::downgrade(&e), Arc::clone(venue)));
         tracing::info!(%symbol, "live executor started");
         Ok(e)
     }
@@ -745,6 +754,11 @@ impl Engine {
         lock(shared).state = StrategyState::Running;
         self.metrics.strategies_running.inc();
         em.status(id, StrategyState::Running, None);
+        let live_exec = if mode == Mode::Live {
+            lock(&self.live_execs).get(&symbol).cloned()
+        } else {
+            None
+        };
         let task = StrategyTask {
             id,
             symbol,
@@ -764,6 +778,7 @@ impl Engine {
             mode,
             account,
             rules: market.rules.clone(),
+            live_exec,
             tob: market.feed.top_of_book(),
             em,
             shared: Arc::clone(shared),
@@ -1338,6 +1353,51 @@ async fn user_stream_task(
     }
 }
 
+/// Re-reads the symbol's status/filters (and, with `rules`, its rules) from the venue into
+/// `exec`. Errors are logged; the executor keeps what it had.
+async fn refresh_live_rules(exec: &LiveExecutor, venue: &SwitchableExchange, rules: bool) {
+    let symbol = exec.symbol().clone();
+    if rules {
+        match venue.symbol_rules(&symbol).await {
+            Ok(r) => {
+                if r != exec.rules() {
+                    tracing::warn!(%symbol, ?r, "exchange rules changed");
+                }
+                exec.set_rules(r);
+            }
+            Err(e) => tracing::warn!(%symbol, error = %e, "exchange rules refresh failed"),
+        }
+    }
+    match makerbook_market::SymbolFilterSource::symbol_filters(venue, &symbol).await {
+        Ok(f) => {
+            if !f.is_trading() {
+                tracing::warn!(%symbol, status = %f.status, "symbol not trading; orders refused");
+            }
+            exec.set_filters(Some(f));
+        }
+        Err(ExchangeError::Unsupported(_)) => {}
+        Err(e) => tracing::warn!(%symbol, error = %e, "exchange filters refresh failed"),
+    }
+}
+
+/// Refreshes a live executor's rules hourly, or within a minute of a -1013 reject. Ends when
+/// the executor is dropped.
+async fn keep_live_rules_fresh(
+    exec: std::sync::Weak<LiveExecutor>,
+    venue: Arc<SwitchableExchange>,
+) {
+    let mut since = Duration::ZERO;
+    loop {
+        tokio::time::sleep(RULES_CHECK_EVERY).await;
+        since += RULES_CHECK_EVERY;
+        let Some(e) = exec.upgrade() else { return };
+        if since >= RULES_REFRESH_EVERY || e.rules_stale() {
+            refresh_live_rules(&e, &venue, true).await;
+            since = Duration::ZERO;
+        }
+    }
+}
+
 /// Age of `tob` when it is older than `max_age_ms` (None = fresh, or no book: the risk check
 /// handles a missing book).
 fn stale_tob_age(now_ms: TsMs, tob: Option<&TopOfBook>, max_age_ms: i64) -> Option<i64> {
@@ -1393,6 +1453,8 @@ struct StrategyTask {
     /// Live only: account balances for the quote cap.
     account: Option<Arc<dyn Exchange>>,
     rules: SymbolRules,
+    /// Live only: the symbol's executor, whose (refreshed) rules replace `rules`.
+    live_exec: Option<Arc<LiveExecutor>>,
     tob: watch::Receiver<Option<TopOfBook>>,
     em: Emitter,
     shared: Arc<Mutex<Shared>>,
@@ -1577,6 +1639,10 @@ impl StrategyTask {
                 }
             }
         }
+        if let Some(live) = &self.live_exec {
+            self.rules = live.rules();
+        }
+        let rules = self.rules.clone();
         let input = RiskInput {
             signal: &s,
             position: &self.position,
@@ -1584,7 +1650,7 @@ impl StrategyTask {
             open_orders: self.open.len(),
             top_of_book: tob,
             mark_price: c.close,
-            rules: &self.rules,
+            rules: &rules,
         };
         let req = match self.risk.check(
             &input,

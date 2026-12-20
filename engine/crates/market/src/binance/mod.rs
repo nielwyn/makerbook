@@ -205,6 +205,19 @@ impl MarketData for BinanceMarketData {
     }
 }
 
+impl BinanceMarketData {
+    /// Symbol status and the exchangeInfo filters beyond [`SymbolRules`].
+    pub async fn symbol_filters(
+        &self,
+        symbol: &Symbol,
+    ) -> Result<makerbook_domain::SymbolFilters, ExchangeError> {
+        let body = self
+            .get(&ws::exchange_info_url(&self.cfg.rest_url, symbol))
+            .await?;
+        parse::parse_symbol_filters(symbol, &body)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

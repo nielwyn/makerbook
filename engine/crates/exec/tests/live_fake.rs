@@ -38,6 +38,8 @@ struct State {
     place_errors_after_store: Vec<ExchangeError>,
     /// Errors returned (front first) by the next cancels.
     cancel_errors: Vec<ExchangeError>,
+    /// Errors returned (front first) by the next place_order calls, order not stored.
+    place_errors_before_store: Vec<ExchangeError>,
 }
 
 #[derive(Default)]
@@ -124,6 +126,9 @@ impl Exchange for FakeExchange {
             g.notified().await;
         }
         let mut s = self.s.lock().unwrap();
+        if !s.place_errors_before_store.is_empty() {
+            return Err(s.place_errors_before_store.remove(0));
+        }
         s.places += 1;
         s.next_id += 1;
         let o = Order {
@@ -776,5 +781,123 @@ async fn order_in_flight_does_not_survive_halt() {
     assert_eq!(landed.status, OrderStatus::Canceled);
     assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
     assert!(live.open_orders().await.unwrap().is_empty());
+    live.shutdown().await;
+}
+
+fn tob_at(price: rust_decimal::Decimal) -> makerbook_domain::TopOfBook {
+    makerbook_domain::TopOfBook {
+        symbol: btc(),
+        bid: makerbook_domain::BookLevel {
+            price,
+            qty: dec!(1),
+        },
+        ask: makerbook_domain::BookLevel {
+            price: price + dec!(0.01),
+            qty: dec!(1),
+        },
+        ts_ms: T0,
+    }
+}
+
+/// Was `precheck_gaps_max_qty_and_market_notional` (checklist #1): a 100000 BTC limit order
+/// and a 0.4 USDT market order were both sent. Now every relevant filter, the market notional
+/// and the symbol status are checked before sending.
+#[tokio::test]
+async fn precheck_enforces_filters_market_notional_and_status() {
+    let ex = Arc::new(FakeExchange::default());
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+    let (_tob_tx, tob_rx) = tokio::sync::watch::channel(Some(tob_at(dec!(40000))));
+    live.set_reference(tob_rx);
+    let market = |n: u32, qty| {
+        let mut r = req(n, dec!(1));
+        r.order_type = OrderType::Market;
+        r.side = Side::Sell;
+        r.price = None;
+        r.qty = qty;
+        r
+    };
+    // No filters yet: the market min notional is still checked against the touch.
+    let o = live.submit(market(60, dec!(0.00001))).await.unwrap();
+    assert_eq!(o.status, OrderStatus::Rejected);
+    assert!(o.reject_reason.unwrap().contains("min notional"));
+
+    let mut f = makerbook_domain::SymbolFilters {
+        status: "TRADING".into(),
+        max_qty: Some(dec!(9000)),
+        market_max_qty: Some(dec!(105)),
+        min_notional: Some(dec!(5)),
+        apply_min_to_market: true,
+        max_notional: Some(dec!(9000000)),
+        bid_multiplier_up: Some(dec!(5)),
+        bid_multiplier_down: Some(dec!(0.2)),
+        ask_multiplier_up: Some(dec!(5)),
+        ask_multiplier_down: Some(dec!(0.2)),
+        max_num_orders: Some(2),
+        ..Default::default()
+    };
+    live.set_filters(Some(f.clone()));
+    let mut huge = req(61, dec!(40000));
+    huge.qty = dec!(100000);
+    for (r, why) in [
+        (huge, "max qty"),
+        (market(62, dec!(0.00001)), "min notional"),
+        (market(63, dec!(200)), "market max qty"),
+        (req(64, dec!(300000)), "percent-price"),
+    ] {
+        let o = live.submit(r).await.unwrap();
+        assert_eq!(o.status, OrderStatus::Rejected, "{why}");
+        assert!(
+            o.reject_reason.as_deref().unwrap().contains(why),
+            "{why}: {:?}",
+            o.reject_reason
+        );
+    }
+    assert_eq!(ex.s.lock().unwrap().places, 0);
+    // Normal orders go out, up to MAX_NUM_ORDERS open.
+    assert_eq!(
+        live.submit(req(65, dec!(40000))).await.unwrap().status,
+        OrderStatus::New
+    );
+    assert_eq!(
+        live.submit(req(66, dec!(40000))).await.unwrap().status,
+        OrderStatus::New
+    );
+    let o = live.submit(req(67, dec!(40000))).await.unwrap();
+    assert!(o.reject_reason.unwrap().contains("open orders"));
+    assert_eq!(ex.s.lock().unwrap().places, 2);
+    // Not TRADING (HALT/BREAK): refused; cancels still work.
+    f.status = "BREAK".into();
+    live.set_filters(Some(f));
+    let o = live.submit(market(68, dec!(0.001))).await.unwrap();
+    assert!(o.reject_reason.unwrap().contains("BREAK"));
+    assert_eq!(ex.s.lock().unwrap().places, 2);
+    assert_eq!(live.cancel_all().await.unwrap().len(), 2);
+    live.shutdown().await;
+}
+
+/// A -1013 filter reject marks the rules stale; set_rules clears it.
+#[tokio::test]
+async fn filter_reject_marks_rules_stale() {
+    let ex = Arc::new(FakeExchange::default());
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+    assert!(!live.rules_stale());
+    ex.s.lock()
+        .unwrap()
+        .place_errors_before_store
+        .push(ExchangeError::Rejected {
+            code: -1013,
+            message: "Filter failure: PRICE_FILTER".into(),
+        });
+    let o = live.submit(req(70, dec!(40000))).await.unwrap();
+    assert_eq!(o.status, OrderStatus::Rejected);
+    assert!(live.rules_stale());
+    let mut r = rules();
+    r.tick_size = dec!(0.1);
+    live.set_rules(r.clone());
+    assert!(!live.rules_stale());
+    assert_eq!(live.rules(), r);
+    // The new tick applies at once.
+    let o = live.submit(req(71, dec!(40000.05))).await.unwrap();
+    assert_eq!(o.status, OrderStatus::Rejected);
     live.shutdown().await;
 }
