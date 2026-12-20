@@ -117,12 +117,13 @@ class Run:
         self.token = r["token"]
 
     def strategy(self, name: str, kind: str, mode: str, params: dict) -> dict:
+        name = f"{name}-{self.start:%m%dT%H%M}"  # unique per run: names are unique in the DB
         s, r = self.call("POST", "/strategies", {"name": name, "kind": kind, "symbol": "BTCUSDT", "interval": "1m",
                                                  "mode": mode, "params": params, "risk_limits": RISK,
                                                  "initial_quote_balance": "1000"})
         if s != 201:
             raise RuntimeError(f"create {name}: {s} {r}")
-        s, r2 = self.call("POST", f"/strategies/{r['id']}/start")
+        s, r2 = self.call("POST", f"/strategies/{r['id']}/start", timeout=60)  # API allows 30 s
         if s != 200:
             raise RuntimeError(f"start {name}: {s} {r2}")
         return r
