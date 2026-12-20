@@ -1,0 +1,125 @@
+# external-signal family — 125 pre-registered grid points in 9 grids
+# OOS: walk-forward train 731d / test 182d (4h: x6), first OOS bar 2022-01-01, last 2025-06-30
+
+## A_fund_crowd_pct  (12 grid points, bars 1d)
+  1.0x cost WF : total +59.0% cagr +14.2% sharpe 0.52 maxDD 67.0% calmar 0.21 trades 15 exposure 92%  p=0.933  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total +57.2% cagr +13.8% sharpe 0.51 maxDD 67.0% calmar 0.21 trades 15 exposure 92%  p=0.935  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total +55.5% cagr +13.5% sharpe 0.50 maxDD 67.0% calmar 0.20 trades 15 exposure 92%  p=0.939  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 14, 'q_hi': 0.95}; 2022-07-02:{'n': 14, 'q_hi': 0.95}; 2022-12-31:{'n': 14, 'q_hi': 0.95}; 2023-07-01:{'n': 7, 'q_hi': 0.9}; 2023-12-30:{'n': 7, 'q_hi': 0.95}; 2024-06-29:{'n': 14, 'q_hi': 0.95}; 2024-12-28:{'n': 14, 'q_hi': 0.95}; 2025-06-28:{'n': 14, 'q_hi': 0.95}
+  fixed-param OOS diagnostic: 0/12 grid points have Sharpe > B&H 0.70; best {'n': 14, 'q_hi': 0.95} S=0.66 CAGR=+23.2% DD=67% tr=9; worst {'n': 3, 'q_hi': 0.8} S=0.35
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=0.49 nx1.2:S=0.56 q_hix0.8:S=0.16 q_hix1.2:S=0.64
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=n (15) C3 1.5x=n C4 robust=n -> fail
+
+## A_fund_crowd_abs  (6 grid points, bars 1d)
+  1.0x cost WF : total +86.2% cagr +19.5% sharpe 0.60 maxDD 67.0% calmar 0.29 trades 9 exposure 97%  p=0.865  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total +85.0% cagr +19.3% sharpe 0.60 maxDD 67.0% calmar 0.29 trades 9 exposure 97%  p=0.872  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total +83.7% cagr +19.0% sharpe 0.60 maxDD 67.0% calmar 0.28 trades 9 exposure 97%  p=0.879  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 7, 'hi': 0.0002}; 2022-07-02:{'n': 7, 'hi': 0.0005}; 2022-12-31:{'n': 7, 'hi': 0.0002}; 2023-07-01:{'n': 7, 'hi': 0.0002}; 2023-12-30:{'n': 3, 'hi': 0.0002}; 2024-06-29:{'n': 7, 'hi': 0.0003}; 2024-12-28:{'n': 7, 'hi': 0.0003}; 2025-06-28:{'n': 7, 'hi': 0.0003}
+  fixed-param OOS diagnostic: 1/6 grid points have Sharpe > B&H 0.70; best {'n': 7, 'hi': 0.0003} S=0.71 CAGR=+26.5% DD=67% tr=7; worst {'n': 3, 'hi': 0.0002} S=0.58
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=0.60 nx1.2:S=0.64 hix0.8:S=0.63 hix1.2:S=0.62
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=n (9) C3 1.5x=n C4 robust=n -> fail
+
+## B_fund_band  (27 grid points, bars 1d)
+  1.0x cost WF : total -30.6% cagr -9.9% sharpe -0.01 maxDD 67.0% calmar -0.15 trades 7 exposure 64%  p=0.970  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total -31.0% cagr -10.1% sharpe -0.02 maxDD 67.0% calmar -0.15 trades 7 exposure 64%  p=0.971  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total -31.3% cagr -10.2% sharpe -0.02 maxDD 67.0% calmar -0.15 trades 7 exposure 64%  p=0.971  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 14, 'q_lo': 0.35, 'q_hi': 0.95}; 2022-07-02:{'n': 14, 'q_lo': 0.35, 'q_hi': 0.95}; 2022-12-31:{'n': 14, 'q_lo': 0.2, 'q_hi': 0.65}; 2023-07-01:{'n': 3, 'q_lo': 0.2, 'q_hi': 0.65}; 2023-12-30:{'n': 14, 'q_lo': 0.5, 'q_hi': 0.8}; 2024-06-29:{'n': 14, 'q_lo': 0.5, 'q_hi': 0.8}; 2024-12-28:{'n': 14, 'q_lo': 0.5, 'q_hi': 0.8}; 2025-06-28:{'n': 14, 'q_lo': 0.2, 'q_hi': 0.95}
+  fixed-param OOS diagnostic: 0/27 grid points have Sharpe > B&H 0.70; best {'n': 14, 'q_lo': 0.5, 'q_hi': 0.8} S=0.35 CAGR=+5.7% DD=67% tr=15; worst {'n': 14, 'q_lo': 0.35, 'q_hi': 0.65} S=-0.06
+  robustness: 0/6 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=-0.02 nx1.2:S=0.06 q_lox0.8:S=0.04 q_lox1.2:S=0.10 q_hix0.8:S=-0.05 q_hix1.2:S=0.06
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=n (7) C3 1.5x=n C4 robust=n -> fail
+
+## C_trend_fund  (18 grid points, bars 1d)
+  1.0x cost WF : total +56.6% cagr +13.7% sharpe 0.54 maxDD 51.0% calmar 0.27 trades 67 exposure 55%  p=0.675  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total +48.9% cagr +12.1% sharpe 0.50 maxDD 51.8% calmar 0.23 trades 67 exposure 55%  p=0.705  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total +41.6% cagr +10.5% sharpe 0.46 maxDD 52.6% calmar 0.20 trades 67 exposure 55%  p=0.731  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'l': 50, 'n': 7, 'q_hi': 0.9}; 2022-07-02:{'l': 50, 'n': 3, 'q_hi': None}; 2022-12-31:{'l': 100, 'n': 3, 'q_hi': None}; 2023-07-01:{'l': 100, 'n': 3, 'q_hi': None}; 2023-12-30:{'l': 200, 'n': 3, 'q_hi': 0.9}; 2024-06-29:{'l': 200, 'n': 3, 'q_hi': None}; 2024-12-28:{'l': 50, 'n': 3, 'q_hi': None}; 2025-06-28:{'l': 50, 'n': 3, 'q_hi': None}
+  fixed-param OOS diagnostic: 10/18 grid points have Sharpe > B&H 0.70; best {'l': 200, 'n': 3, 'q_hi': None} S=1.06 CAGR=+38.2% DD=32% tr=25; worst {'l': 50, 'n': 7, 'q_hi': 0.8} S=0.25
+  robustness: 2/6 perturbed grids beat B&H Sharpe (33%) :: lx0.8:S=0.77 lx1.2:S=0.90 nx0.8:S=0.45 nx1.2:S=0.45 q_hix0.8:S=0.64 q_hix1.2:S=0.36
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=Y (67) C3 1.5x=n C4 robust=n -> fail
+
+## D_prem_crowd  (9 grid points, bars 1d)
+  1.0x cost WF : total +44.6% cagr +11.1% sharpe 0.46 maxDD 67.0% calmar 0.17 trades 17 exposure 89%  p=0.912  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total +42.7% cagr +10.7% sharpe 0.45 maxDD 67.0% calmar 0.16 trades 17 exposure 89%  p=0.919  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total +40.9% cagr +10.3% sharpe 0.45 maxDD 67.0% calmar 0.15 trades 17 exposure 89%  p=0.923  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 7, 'q_hi': 0.95}; 2022-07-02:{'n': 7, 'q_hi': 0.95}; 2022-12-31:{'n': 7, 'q_hi': 0.95}; 2023-07-01:{'n': 3, 'q_hi': 0.9}; 2023-12-30:{'n': 3, 'q_hi': 0.9}; 2024-06-29:{'n': 3, 'q_hi': 0.9}; 2024-12-28:{'n': 3, 'q_hi': 0.9}; 2025-06-28:{'n': 3, 'q_hi': 0.9}
+  fixed-param OOS diagnostic: 0/9 grid points have Sharpe > B&H 0.70; best {'n': 3, 'q_hi': 0.9} S=0.51 CAGR=+14.0% DD=67% tr=21; worst {'n': 7, 'q_hi': 0.8} S=0.27
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=0.45 nx1.2:S=0.41 q_hix0.8:S=0.31 q_hix1.2:S=0.57
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=n (17) C3 1.5x=n C4 robust=n -> fail
+
+## E1_taker_mom  (12 grid points, bars 1d)
+  1.0x cost WF : total -40.4% cagr -13.8% sharpe -0.19 maxDD 72.0% calmar -0.19 trades 176 exposure 55%  p=0.979  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total -24.7% cagr -7.8% sharpe -0.03 maxDD 73.1% calmar -0.11 trades 144 exposure 54%  p=0.946  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total -19.4% cagr -6.0% sharpe 0.03 maxDD 74.1% calmar -0.08 trades 126 exposure 55%  p=0.934  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 7, 'q': 0.3}; 2022-07-02:{'n': 7, 'q': 0.7}; 2022-12-31:{'n': 3, 'q': 0.7}; 2023-07-01:{'n': 3, 'q': 0.3}; 2023-12-30:{'n': 3, 'q': 0.3}; 2024-06-29:{'n': 14, 'q': 0.3}; 2024-12-28:{'n': 3, 'q': 0.3}; 2025-06-28:{'n': 14, 'q': 0.3}
+  fixed-param OOS diagnostic: 2/12 grid points have Sharpe > B&H 0.70; best {'n': 14, 'q': 0.3} S=0.83 CAGR=+31.0% DD=49% tr=54; worst {'n': 1, 'q': 0.5} S=-0.07
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=0.12 nx1.2:S=0.40 qx0.8:S=0.28 qx1.2:S=0.48
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=Y (176) C3 1.5x=n C4 robust=n -> fail
+
+## E2_taker_rev  (12 grid points, bars 1d)
+  1.0x cost WF : total -9.2% cagr -2.7% sharpe 0.16 maxDD 67.4% calmar -0.04 trades 227 exposure 74%  p=0.942  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total -30.7% cagr -10.0% sharpe -0.01 maxDD 70.2% calmar -0.14 trades 213 exposure 75%  p=0.969  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total -40.9% cagr -14.0% sharpe -0.11 maxDD 72.7% calmar -0.19 trades 213 exposure 75%  p=0.985  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 1, 'q': 0.7}; 2022-07-02:{'n': 1, 'q': 0.7}; 2022-12-31:{'n': 1, 'q': 0.7}; 2023-07-01:{'n': 14, 'q': 0.7}; 2023-12-30:{'n': 14, 'q': 0.7}; 2024-06-29:{'n': 7, 'q': 0.7}; 2024-12-28:{'n': 14, 'q': 0.7}; 2025-06-28:{'n': 7, 'q': 0.3}
+  fixed-param OOS diagnostic: 0/12 grid points have Sharpe > B&H 0.70; best {'n': 7, 'q': 0.7} S=0.58 CAGR=+17.3% DD=65% tr=129; worst {'n': 3, 'q': 0.3} S=-0.50
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=0.13 nx1.2:S=0.22 qx0.8:S=0.18 qx1.2:S=0.09
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=Y (227) C3 1.5x=n C4 robust=n -> fail
+
+## E3_taker_mom_4h  (9 grid points, bars 4h)
+  1.0x cost WF : total -0.9% cagr -0.2% sharpe 0.19 maxDD 72.7% calmar -0.00 trades 329 exposure 60%  p=0.913  C1=n
+  1.0x cost B&H: total +126.7% cagr +26.4% sharpe 0.71 maxDD 67.2% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total -41.1% cagr -14.1% sharpe -0.18 maxDD 74.2% calmar -0.19 trades 299 exposure 61%  p=0.986  C1=n
+  1.5x cost B&H: total +126.5% cagr +26.4% sharpe 0.71 maxDD 67.2% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total -53.0% cagr -19.4% sharpe -0.34 maxDD 75.7% calmar -0.26 trades 299 exposure 61%  p=0.995  C1=n
+  2.0x cost B&H: total +126.3% cagr +26.3% sharpe 0.71 maxDD 67.2% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'n': 42, 'q': 0.3}; 2022-07-02:{'n': 42, 'q': 0.7}; 2022-12-31:{'n': 42, 'q': 0.3}; 2023-07-01:{'n': 42, 'q': 0.3}; 2023-12-30:{'n': 18, 'q': 0.3}; 2024-06-29:{'n': 18, 'q': 0.3}; 2024-12-28:{'n': 18, 'q': 0.3}; 2025-06-28:{'n': 18, 'q': 0.5}
+  fixed-param OOS diagnostic: 1/9 grid points have Sharpe > B&H 0.71; best {'n': 18, 'q': 0.3} S=0.72 CAGR=+24.6% DD=52% tr=341; worst {'n': 6, 'q': 0.7} S=-0.78
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: nx0.8:S=0.03 nx1.2:S=0.36 qx0.8:S=0.56 qx1.2:S=0.16
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=Y (329) C3 1.5x=n C4 robust=n -> fail
+
+## R_rotation  (20 grid points, bars 1d)
+  1.0x cost WF : total +33.1% cagr +8.5% sharpe 0.41 maxDD 42.3% calmar 0.20 trades 205 exposure 74%  p=0.772  C1=n
+  1.0x cost B&H: total +124.2% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  1.5x cost WF : total -1.7% cagr -0.5% sharpe 0.24 maxDD 52.4% calmar -0.01 trades 169 exposure 72%  p=0.907  C1=n
+  1.5x cost B&H: total +124.0% cagr +26.0% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  2.0x cost WF : total +6.2% cagr +1.7% sharpe 0.28 maxDD 54.1% calmar 0.03 trades 124 exposure 73%  p=0.888  C1=n
+  2.0x cost B&H: total +123.8% cagr +25.9% sharpe 0.70 maxDD 67.0% calmar 0.39 trades 1 exposure 100%
+  chosen per window (1x): 2022-01-01:{'l': 7, 'absf': True, 'band': 0.05}; 2022-07-02:{'l': 7, 'absf': True, 'band': 0.0}; 2022-12-31:{'l': 7, 'absf': True, 'band': 0.0}; 2023-07-01:{'l': 7, 'absf': True, 'band': 0.0}; 2023-12-30:{'l': 60, 'absf': True, 'band': 0.05}; 2024-06-29:{'l': 14, 'absf': False, 'band': 0.0}; 2024-12-28:{'l': 60, 'absf': False, 'band': 0.05}; 2025-06-28:{'l': 60, 'absf': False, 'band': 0.05}
+  fixed-param OOS diagnostic: 0/20 grid points have Sharpe > B&H 0.70; best {'l': 60, 'absf': True, 'band': 0.05} S=0.49 CAGR=+12.5% DD=46% tr=71; worst {'l': 90, 'absf': False, 'band': 0.0} S=0.19
+  robustness: 0/4 perturbed grids beat B&H Sharpe (0%) :: lx0.8:S=0.33 lx1.2:S=0.17 bandx0.8:S=0.48 bandx1.2:S=0.36
+  ETH B&H         : total -34.1% cagr -11.2% sharpe 0.18 maxDD 74.0% calmar -0.15 trades 1 exposure 100%
+  50/50 buy-hold  : total +45.0% cagr +11.2% sharpe 0.47 maxDD 68.9% calmar 0.16 trades 1 exposure 100%
+  CRITERIA: C1 edge=n (ret False, risk False) C2 trades>=40=Y (205) C3 1.5x=n C4 robust=n -> fail
+
+# SUMMARY (1x / 1.5x / 2x OOS Sharpe, CAGR, maxDD; B&H at 1x)
+A_fund_crowd_pct   n=12 S 0.52/0.51/0.50 CAGR +14.2/+13.8/+13.5% DD 67% tr 15 p 0.933 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+A_fund_crowd_abs   n= 6 S 0.60/0.60/0.60 CAGR +19.5/+19.3/+19.0% DD 67% tr 9 p 0.865 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+B_fund_band        n=27 S -0.01/-0.02/-0.02 CAGR -9.9/-10.1/-10.2% DD 67% tr 7 p 0.970 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+C_trend_fund       n=18 S 0.54/0.50/0.46 CAGR +13.7/+12.1/+10.5% DD 51% tr 67 p 0.675 rob 33% | B&H S 0.70 CAGR +26.0% DD 67% 
+D_prem_crowd       n= 9 S 0.46/0.45/0.45 CAGR +11.1/+10.7/+10.3% DD 67% tr 17 p 0.912 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+E1_taker_mom       n=12 S -0.19/-0.03/0.03 CAGR -13.8/-7.8/-6.0% DD 72% tr 176 p 0.979 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+E2_taker_rev       n=12 S 0.16/-0.01/-0.11 CAGR -2.7/-10.0/-14.0% DD 67% tr 227 p 0.942 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+E3_taker_mom_4h    n= 9 S 0.19/-0.18/-0.34 CAGR -0.2/-14.1/-19.4% DD 73% tr 329 p 0.913 rob 0% | B&H S 0.71 CAGR +26.4% DD 67% 
+R_rotation         n=20 S 0.41/0.24/0.28 CAGR +8.5/-0.5/+1.7% DD 42% tr 205 p 0.772 rob 0% | B&H S 0.70 CAGR +26.0% DD 67% 
+
+# configs: 125 pre-registered grid points; 590 additional grid points evaluated only as +-20% robustness neighbours
