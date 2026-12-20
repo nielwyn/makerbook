@@ -1,0 +1,27 @@
+# Grafana file-provisioned contact point + notification policy: every alert goes to the phone via
+# ntfy. MAKERBOOK_NTFY_URL is built by the grafana entrypoint in deploy/docker-compose.yml from
+# MAKERBOOK_NTFY_TOPIC: https://ntfy.sh/<topic>?template=grafana (ntfy's built-in Grafana template
+# turns the webhook JSON into a readable title/message). Empty topic = a local dead-end URL, so
+# Grafana still starts and nothing leaves the host (notifications are just logged as failed).
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: ntfy-phone
+    receivers:
+      - uid: makerbook-ntfy
+        type: webhook
+        disableResolveMessage: false
+        settings:
+          url: $MAKERBOOK_NTFY_URL
+          httpMethod: POST
+          # Grafana templates for the webhook body's title/message (ntfy's grafana template shows them).
+          title: '{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }}{{ if gt (len .Alerts) 1 }} ({{ len .Alerts }}){{ end }}'
+          message: '{{ range .Alerts }}{{ .Annotations.summary }}{{ if .Annotations.description }} {{ .Annotations.description }}{{ end }}
+            {{ end }}'
+policies:
+  - orgId: 1
+    receiver: ntfy-phone
+    group_by: ["grafana_folder", "alertname"]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h

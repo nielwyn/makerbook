@@ -128,7 +128,8 @@ services:
   grafana:
     image: grafana/grafana:13.4.0
     # Refuse to start without an admin password (otherwise Grafana falls back to its default login).
-    entrypoint: ["/bin/sh", "-c", "[ -n \"$$GF_SECURITY_ADMIN_PASSWORD\" ] || { echo 'GRAFANA_ADMIN_PASSWORD is empty; run make env' >&2; exit 1; }; exec /run.sh"]
+    # MAKERBOOK_NTFY_URL feeds provisioning/alerting/ntfy.yml: ntfy.sh topic, or a local dead end when unset.
+    entrypoint: ["/bin/sh", "-c", "[ -n \"$$GF_SECURITY_ADMIN_PASSWORD\" ] || { echo 'GRAFANA_ADMIN_PASSWORD is empty; run make env' >&2; exit 1; }; if [ -n \"$$MAKERBOOK_NTFY_TOPIC\" ]; then export MAKERBOOK_NTFY_URL=\"https://ntfy.sh/$$MAKERBOOK_NTFY_TOPIC?template=grafana\"; else export MAKERBOOK_NTFY_URL=http://127.0.0.1:9/ntfy-disabled; fi; exec /run.sh"]
     restart: unless-stopped
     depends_on:
       - prometheus
@@ -137,6 +138,7 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_USERS_ALLOW_SIGN_UP: "false"
+      MAKERBOOK_NTFY_TOPIC: ${MAKERBOOK_NTFY_TOPIC:-}   # empty = alert notifications off
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro

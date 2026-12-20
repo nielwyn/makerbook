@@ -1,5 +1,4 @@
-# Grafana file-provisioned alert rules (Grafana 13). Rules only: no contact points or notification
-# policies are provisioned here; choosing where notifications go is left to the operator.
+# Grafana file-provisioned alert rules (Grafana 13). Contact point and notification policy: ntfy.yml.
 # Datasource uid from provisioning/datasources/prometheus.yml. Thresholds are seconds or counts.
 apiVersion: 1
 groups:
