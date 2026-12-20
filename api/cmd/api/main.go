@@ -138,6 +138,8 @@ func run() error {
 	// Testnet credentials: pushed at startup, after every create and on every engine (re)connect.
 	pusher := grpcclient.NewCredentialPusher(engine, s, box, log)
 	tracker.OnConnect(pusher.Hook(ctx))
+	// The kill switch lives in engine memory: re-assert a recorded halt after an engine restart.
+	tracker.OnConnect(grpcclient.HaltRestoreHook(ctx, engine, s, log))
 
 	// Prometheus metrics on their own listener (MAKERBOOK_METRICS_LISTEN, unset = off).
 	reg := prometheus.NewRegistry()

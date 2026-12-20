@@ -50,6 +50,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// Most klines one backfill request asks for (Binance limit).
 const MAX_KLINES_PER_REQUEST: u16 = 1000;
+/// Live exchange rules and filters are re-read this often (checklist #1) ...
+const RULES_REFRESH_EVERY: Duration = Duration::from_secs(3600);
+/// ... checked at this cadence (earlier after a -1013 filter reject).
+const RULES_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -402,6 +406,9 @@ impl Engine {
         let feed = MarketFeed::start(md, symbol.clone(), interval)
             .await
             .map_err(|e| Status::unavailable(format!("testnet market feed for {symbol}: {e}")))?;
+        if let Some(live) = lock(&self.live_execs).get(symbol) {
+            live.set_reference(feed.top_of_book());
+        }
         let m = Arc::new(Market { feed, exec, rules });
         markets.insert((symbol.clone(), interval), Arc::clone(&m));
         tracing::info!(%symbol, interval = interval.as_str(), "live market started");
@@ -435,10 +442,12 @@ impl Engine {
             ExecError::Exchange(x) => exchange_status("live executor", &x),
             other => Status::internal(format!("live executor: {other}")),
         })?;
+        refresh_live_rules(&e, venue, false).await;
         lock(&self.live_execs).insert(symbol.clone(), Arc::clone(&e));
         let dyn_exec: Arc<dyn Executor> = e.clone();
         lock(&self.executors).push(dyn_exec);
         tokio::spawn(forward_unowned(Arc::clone(&e), self.emitter()));
+        tokio::spawn(keep_live_rules_fresh(Arc::downgrade(&e), Arc::clone(venue)));
         tracing::info!(%symbol, "live executor started");
         Ok(e)
     }
@@ -745,6 +754,11 @@ impl Engine {
         lock(shared).state = StrategyState::Running;
         self.metrics.strategies_running.inc();
         em.status(id, StrategyState::Running, None);
+        let live_exec = if mode == Mode::Live {
+            lock(&self.live_execs).get(&symbol).cloned()
+        } else {
+            None
+        };
         let task = StrategyTask {
             id,
             symbol,
@@ -764,9 +778,12 @@ impl Engine {
             mode,
             account,
             rules: market.rules.clone(),
+            live_exec,
             tob: market.feed.top_of_book(),
             em,
             shared: Arc::clone(shared),
+            max_tob_age_ms: self.config.max_tob_age_ms,
+            order_ttl_candles: self.config.order_ttl_candles,
         };
         tokio::spawn(task.run(control_rx, candles, exec_rx));
         Ok(control_tx)
@@ -1336,6 +1353,58 @@ async fn user_stream_task(
     }
 }
 
+/// Re-reads the symbol's status/filters (and, with `rules`, its rules) from the venue into
+/// `exec`. Errors are logged; the executor keeps what it had.
+async fn refresh_live_rules(exec: &LiveExecutor, venue: &SwitchableExchange, rules: bool) {
+    let symbol = exec.symbol().clone();
+    if rules {
+        match venue.symbol_rules(&symbol).await {
+            Ok(r) => {
+                if r != exec.rules() {
+                    tracing::warn!(%symbol, ?r, "exchange rules changed");
+                }
+                exec.set_rules(r);
+            }
+            Err(e) => tracing::warn!(%symbol, error = %e, "exchange rules refresh failed"),
+        }
+    }
+    match makerbook_market::SymbolFilterSource::symbol_filters(venue, &symbol).await {
+        Ok(f) => {
+            if !f.is_trading() {
+                tracing::warn!(%symbol, status = %f.status, "symbol not trading; orders refused");
+            }
+            exec.set_filters(Some(f));
+        }
+        Err(ExchangeError::Unsupported(_)) => {}
+        Err(e) => tracing::warn!(%symbol, error = %e, "exchange filters refresh failed"),
+    }
+}
+
+/// Refreshes a live executor's rules hourly, or within a minute of a -1013 reject. Ends when
+/// the executor is dropped.
+async fn keep_live_rules_fresh(
+    exec: std::sync::Weak<LiveExecutor>,
+    venue: Arc<SwitchableExchange>,
+) {
+    let mut since = Duration::ZERO;
+    loop {
+        tokio::time::sleep(RULES_CHECK_EVERY).await;
+        since += RULES_CHECK_EVERY;
+        let Some(e) = exec.upgrade() else { return };
+        if since >= RULES_REFRESH_EVERY || e.rules_stale() {
+            refresh_live_rules(&e, &venue, true).await;
+            since = Duration::ZERO;
+        }
+    }
+}
+
+/// Age of `tob` when it is older than `max_age_ms` (None = fresh, or no book: the risk check
+/// handles a missing book).
+fn stale_tob_age(now_ms: TsMs, tob: Option<&TopOfBook>, max_age_ms: i64) -> Option<i64> {
+    let age = now_ms.saturating_sub(tob?.ts_ms);
+    (age > max_age_ms).then_some(age)
+}
+
 /// Metrics label of a risk reject code (= its serde snake_case name).
 fn reject_code(c: RejectCode) -> &'static str {
     match c {
@@ -1384,9 +1453,15 @@ struct StrategyTask {
     /// Live only: account balances for the quote cap.
     account: Option<Arc<dyn Exchange>>,
     rules: SymbolRules,
+    /// Live only: the symbol's executor, whose (refreshed) rules replace `rules`.
+    live_exec: Option<Arc<LiveExecutor>>,
     tob: watch::Receiver<Option<TopOfBook>>,
     em: Emitter,
     shared: Arc<Mutex<Shared>>,
+    /// Entry orders are refused when the top of book is older than this.
+    max_tob_age_ms: i64,
+    /// Resting orders older than this many candles are canceled (0 = never).
+    order_ttl_candles: u32,
 }
 
 impl StrategyTask {
@@ -1458,6 +1533,7 @@ impl StrategyTask {
         let received = Instant::now();
         // Apply any executor events that happened before this candle.
         self.drain(exec_rx);
+        self.expire_resting(c, exec_rx).await;
         let equity = self.quote_balance + self.position.qty * c.close;
         self.risk.on_close(c.close);
         if let Some(breach) = self.risk.on_mark(equity, c.close_time_ms) {
@@ -1480,6 +1556,44 @@ impl StrategyTask {
         true
     }
 
+    /// Order TTL (checklist #2/#3): cancels resting limit orders placed at least
+    /// `order_ttl_candles` intervals before this candle closed, so a stale entry (or the
+    /// unfilled rest of a partially filled buy) never blocks the strategy forever; the
+    /// strategy then decides again on this candle. Fills already received are kept.
+    async fn expire_resting(&mut self, c: &Candle, exec_rx: &mut broadcast::Receiver<ExecEvent>) {
+        if self.order_ttl_candles == 0 {
+            return;
+        }
+        let ttl_ms = self
+            .strategy
+            .interval()
+            .duration_ms()
+            .saturating_mul(i64::from(self.order_ttl_candles));
+        let expired: Vec<ClientOrderId> = self
+            .open
+            .values()
+            .filter(|o| o.order_type != makerbook_domain::OrderType::Market)
+            .filter(|o| o.status != makerbook_domain::OrderStatus::PendingNew)
+            .filter(|o| c.close_time_ms.saturating_sub(o.created_ms) >= ttl_ms)
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for id in expired {
+            match self.exec.cancel(&self.symbol, &id).await {
+                Ok(_) => {
+                    tracing::info!(strategy_id = %self.id, client_order_id = id.as_str(), ttl_candles = self.order_ttl_candles, "resting order expired; canceled");
+                }
+                Err(e) => {
+                    tracing::warn!(strategy_id = %self.id, client_order_id = id.as_str(), error = %e, "expired order cancel failed");
+                }
+            }
+        }
+        // Cancels emit their order_update synchronously; apply them before deciding.
+        self.drain(exec_rx);
+    }
+
     /// `received` = when the closed candle arrived (tick→order latency starts there).
     async fn on_signal(
         &mut self,
@@ -1489,6 +1603,21 @@ impl StrategyTask {
         received: Instant,
     ) {
         self.em.emit(EventPayload::Signal(s.clone()));
+        if s.side == Side::Buy {
+            // Never enter on a stale book (checklist #5): a silent feed keeps the last
+            // top of book for up to the WS idle timeout.
+            if let Some(age) = stale_tob_age(self.em.clock.now_ms(), tob, self.max_tob_age_ms) {
+                self.reject(
+                    s,
+                    "stale_market_data",
+                    format!(
+                        "top of book is {age} ms old (max {} ms)",
+                        self.max_tob_age_ms
+                    ),
+                );
+                return;
+            }
+        }
         let mut quote_available = self.quote_balance - self.reserved();
         if let Some(account) = &self.account {
             // Live: never more than the account's free quote (free already excludes locked).
@@ -1510,6 +1639,10 @@ impl StrategyTask {
                 }
             }
         }
+        if let Some(live) = &self.live_exec {
+            self.rules = live.rules();
+        }
+        let rules = self.rules.clone();
         let input = RiskInput {
             signal: &s,
             position: &self.position,
@@ -1517,7 +1650,7 @@ impl StrategyTask {
             open_orders: self.open.len(),
             top_of_book: tob,
             mark_price: c.close,
-            rules: &self.rules,
+            rules: &rules,
         };
         let req = match self.risk.check(
             &input,
@@ -1532,6 +1665,7 @@ impl StrategyTask {
             }
         };
         self.owned.insert(req.client_order_id.clone());
+        let id = req.client_order_id.clone();
         let submitted = self.exec.submit(req).await;
         self.em.metrics.observe_tick_to_order(received.elapsed());
         match submitted {
@@ -1539,6 +1673,23 @@ impl StrategyTask {
                 if order.status.is_open() {
                     self.open.insert(order.client_order_id.clone(), order);
                 }
+            }
+            Err(ExecError::Exchange(e)) => {
+                // Outcome unknown (checklist #4): the order may exist. It stays pending in the
+                // executor until reconcile settles it; count it as open so its quote stays
+                // reserved and no second order is sent for the same signal meanwhile.
+                let pending = self
+                    .exec
+                    .open_orders()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|o| o.client_order_id == id);
+                if let Some(o) = pending {
+                    tracing::warn!(strategy_id = %self.id, client_order_id = id.as_str(), error = %e, "submit outcome unknown; order kept pending");
+                    self.open.insert(id, o);
+                }
+                self.reject(s, "executor", format!("executor: {e}"));
             }
             Err(e) => {
                 let (code, reason) = match e {
@@ -1793,6 +1944,8 @@ mod tests {
             data_dir: "./data".into(),
             event_buffer: 1000,
             backfill_candles,
+            max_tob_age_ms: crate::config::DEFAULT_MAX_TOB_AGE_MS,
+            order_ttl_candles: crate::config::DEFAULT_ORDER_TTL_CANDLES,
         };
         Engine::new(config, md, Arc::new(ManualClock::new(now)))
     }
@@ -1923,6 +2076,8 @@ mod tests {
             data_dir: "./data".into(),
             event_buffer: 1000,
             backfill_candles: 0,
+            max_tob_age_ms: crate::config::DEFAULT_MAX_TOB_AGE_MS,
+            order_ttl_candles: crate::config::DEFAULT_ORDER_TTL_CANDLES,
         };
         let md = Arc::new(FakeMd::default());
         let metrics = EngineMetrics::new();
@@ -1985,6 +2140,69 @@ mod tests {
         assert_eq!(metrics.strategies_running.get(), 0);
         engine.resume("test").await;
         assert_eq!(metrics.halted.get(), 0);
+    }
+
+    #[test]
+    fn stale_top_of_book_is_detected() {
+        let tob = |ts_ms| TopOfBook {
+            symbol: Symbol::parse("BTCUSDT").unwrap(),
+            bid: makerbook_domain::BookLevel {
+                price: dec!(100),
+                qty: dec!(1),
+            },
+            ask: makerbook_domain::BookLevel {
+                price: dec!(101),
+                qty: dec!(1),
+            },
+            ts_ms,
+        };
+        assert_eq!(stale_tob_age(T0, None, 30_000), None);
+        assert_eq!(stale_tob_age(T0, Some(&tob(T0 - 30_000)), 30_000), None);
+        assert_eq!(
+            stale_tob_age(T0, Some(&tob(T0 - 30_001)), 30_000),
+            Some(30_001)
+        );
+    }
+
+    /// Checklist #2/#3: a resting buy is canceled after `order_ttl_candles` candles and the
+    /// strategy decides again (DCA re-places at the new close) instead of freezing.
+    #[tokio::test]
+    async fn resting_order_expires_after_ttl_candles() {
+        let md = Arc::new(FakeMd::default());
+        let engine = engine_with(md.clone(), 0, T0);
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        let mut req = paper_dca_req("0190a1b2-c3d4-7e5f-8a9b-00000000000a");
+        // Far below the market: never fills on its own.
+        req.params_json = r#"{"quote_amount":"100","every_n_candles":1,"max_buys":null,"limit_offset_bps":"500"}"#.into();
+        assert_eq!(
+            engine.start_strategy(req).await.unwrap(),
+            StrategyState::Running
+        );
+        for i in 0..7 {
+            md.candle(i, dec!(40000));
+        }
+        // Expect: new (candle 0), canceled (TTL at candle 5), new (re-placed at candle 5).
+        use makerbook_domain::OrderStatus as S;
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while seen.len() < 3 {
+            let e = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out; seen {seen:?}"))
+                .unwrap();
+            if let EventPayload::OrderUpdate(o) = e.payload {
+                seen.push((o.status, o.created_ms));
+            }
+        }
+        let close = |i: i64| T0 + i * MIN + MIN - 1;
+        assert_eq!(
+            seen,
+            vec![
+                (S::New, close(0)),
+                (S::Canceled, close(0)),
+                (S::New, close(5))
+            ]
+        );
     }
 
     #[tokio::test]

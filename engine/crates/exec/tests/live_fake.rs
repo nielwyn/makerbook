@@ -30,11 +30,23 @@ struct State {
     places: usize,
     cancels: usize,
     next_id: u64,
+    /// Orders the exchange has but does not show (get_order NotFound, not listed): an
+    /// in-flight or not-yet-visible order.
+    hidden: std::collections::BTreeSet<ClientOrderId>,
+    /// Errors returned (front first) by the next place_order calls after storing the order
+    /// (the outcome is unknown to the caller but the order exists).
+    place_errors_after_store: Vec<ExchangeError>,
+    /// Errors returned (front first) by the next cancels.
+    cancel_errors: Vec<ExchangeError>,
+    /// Errors returned (front first) by the next place_order calls, order not stored.
+    place_errors_before_store: Vec<ExchangeError>,
 }
 
 #[derive(Default)]
 struct FakeExchange {
     s: Mutex<State>,
+    /// When set, place_order waits for one notification before the order lands.
+    place_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeExchange {
@@ -109,7 +121,14 @@ impl MarketData for FakeExchange {
 #[async_trait::async_trait]
 impl Exchange for FakeExchange {
     async fn place_order(&self, req: &OrderRequest) -> Result<Order, ExchangeError> {
+        let gate = self.place_gate.lock().unwrap().clone();
+        if let Some(g) = gate {
+            g.notified().await;
+        }
         let mut s = self.s.lock().unwrap();
+        if !s.place_errors_before_store.is_empty() {
+            return Err(s.place_errors_before_store.remove(0));
+        }
         s.places += 1;
         s.next_id += 1;
         let o = Order {
@@ -131,12 +150,19 @@ impl Exchange for FakeExchange {
             updated_ms: req.ts_ms,
         };
         s.orders.insert(o.client_order_id.clone(), o.clone());
+        if !s.place_errors_after_store.is_empty() {
+            return Err(s.place_errors_after_store.remove(0));
+        }
         Ok(o)
     }
     async fn cancel_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
         let mut s = self.s.lock().unwrap();
         s.cancels += 1;
-        match s.orders.get_mut(id) {
+        if !s.cancel_errors.is_empty() {
+            return Err(s.cancel_errors.remove(0));
+        }
+        let hidden = s.hidden.contains(id);
+        match s.orders.get_mut(id).filter(|_| !hidden) {
             Some(o) if o.status.is_open() => {
                 o.status = OrderStatus::Canceled;
                 Ok(o.clone())
@@ -148,22 +174,18 @@ impl Exchange for FakeExchange {
         }
     }
     async fn get_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
-        self.s
-            .lock()
-            .unwrap()
-            .orders
+        let s = self.s.lock().unwrap();
+        s.orders
             .get(id)
+            .filter(|_| !s.hidden.contains(id))
             .cloned()
             .ok_or_else(|| ExchangeError::NotFound(id.as_str().into()))
     }
     async fn open_orders(&self, _: &Symbol) -> Result<Vec<Order>, ExchangeError> {
-        Ok(self
-            .s
-            .lock()
-            .unwrap()
-            .orders
+        let s = self.s.lock().unwrap();
+        Ok(s.orders
             .values()
-            .filter(|o| o.status.is_open())
+            .filter(|o| o.status.is_open() && !s.hidden.contains(&o.client_order_id))
             .cloned()
             .collect())
     }
@@ -199,16 +221,17 @@ fn req(n: u32, price: rust_decimal::Decimal) -> OrderRequest {
 }
 
 async fn start(ex: Arc<FakeExchange>, kill: KillSwitch) -> Arc<LiveExecutor> {
-    LiveExecutor::start(
-        ex,
-        btc(),
-        rules(),
-        kill,
-        Arc::new(ManualClock::new(T0)),
-        T0 - 1,
-    )
-    .await
-    .unwrap()
+    start_with_clock(ex, kill, Arc::new(ManualClock::new(T0))).await
+}
+
+async fn start_with_clock(
+    ex: Arc<FakeExchange>,
+    kill: KillSwitch,
+    clock: Arc<ManualClock>,
+) -> Arc<LiveExecutor> {
+    LiveExecutor::start(ex, btc(), rules(), kill, clock, T0 - 1)
+        .await
+        .unwrap()
 }
 
 fn drain(rx: &mut broadcast::Receiver<ExecEvent>) -> Vec<ExecEvent> {
@@ -498,5 +521,383 @@ async fn unowned_lists_leftover_orders_with_their_fills_until_claimed() {
     let u = live.unowned();
     assert_eq!(u.len(), 1);
     assert_eq!(u[0].0.client_order_id, a.client_order_id);
+    live.shutdown().await;
+}
+
+// ------------------------------------------------- regressions (docs/review checklist #2/#6/#7/#9/#12)
+
+/// Was `bug_unknown_outcome_written_off_then_fill_dropped` (checklist #6): one NotFound
+/// after an unknown-outcome submit wrote the order off, and its later fill was dropped.
+/// Now: written off only after 3 misses over >= 30 s, and a later fill reopens it and applies.
+#[tokio::test]
+async fn unknown_outcome_written_off_only_after_misses_then_fill_applied() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(40, dec!(40000));
+    {
+        let mut s = ex.s.lock().unwrap();
+        s.hidden.insert(r.client_order_id.clone());
+        s.place_errors_after_store.push(ExchangeError::Timeout);
+    }
+    assert!(matches!(
+        live.submit(r.clone()).await,
+        Err(ExecError::Exchange(ExchangeError::Timeout))
+    ));
+    // Three quick misses: not enough time has passed.
+    for _ in 0..3 {
+        live.reconcile().await.unwrap();
+    }
+    let open = live.open_orders().await.unwrap();
+    assert_eq!(open.len(), 1, "written off before 30 s");
+    assert_eq!(open[0].status, OrderStatus::PendingNew);
+    clock.advance(31_000);
+    live.reconcile().await.unwrap();
+    assert!(
+        live.open_orders().await.unwrap().is_empty(),
+        "not written off after 4 misses / 31 s"
+    );
+
+    // The order existed after all and fills: the fill is applied, the order reopened.
+    let mut rx = live.subscribe();
+    ex.s.lock().unwrap().hidden.clear();
+    let (remote, fill) = ex.fill(&r.client_order_id, 700, dec!(0.001), T0 + 40_000);
+    live.on_execution(&remote, Some(&fill));
+    assert_eq!(
+        shape(&drain(&mut rx)),
+        vec!["order:new", "fill:700", "order:partially_filled"]
+    );
+    let open = live.open_orders().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].filled_qty, dec!(0.001));
+    live.shutdown().await;
+}
+
+/// A written-off order whose fill only shows up in myTrades is reopened by reconcile too.
+#[tokio::test]
+async fn written_off_order_fill_from_reconcile_is_applied() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(41, dec!(40000));
+    {
+        let mut s = ex.s.lock().unwrap();
+        s.hidden.insert(r.client_order_id.clone());
+        s.place_errors_after_store
+            .push(ExchangeError::Network("http 503".into()));
+    }
+    assert!(live.submit(r.clone()).await.is_err());
+    for _ in 0..3 {
+        live.reconcile().await.unwrap();
+        clock.advance(15_000);
+    }
+    assert!(live.open_orders().await.unwrap().is_empty());
+    ex.s.lock().unwrap().hidden.clear();
+    let mut rx = live.subscribe();
+    ex.fill(&r.client_order_id, 701, dec!(0.002), T0 + 50_000);
+    live.reconcile().await.unwrap();
+    assert_eq!(
+        shape(&drain(&mut rx)),
+        vec!["order:new", "fill:701", "order:filled"]
+    );
+    live.shutdown().await;
+}
+
+/// Was `bug_vanished_order_stays_open_forever` (checklist #6): a New order the exchange no
+/// longer knows (e.g. testnet reset) stayed open locally forever, freezing its strategy.
+#[tokio::test]
+async fn vanished_order_is_closed_after_repeated_misses() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(42, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    ex.s.lock().unwrap().orders.remove(&r.client_order_id);
+    let mut rx = live.subscribe();
+    for _ in 0..5 {
+        live.reconcile().await.unwrap();
+        clock.advance(20_000);
+    }
+    assert!(live.open_orders().await.unwrap().is_empty());
+    let evs = drain(&mut rx);
+    assert_eq!(shape(&evs), vec!["order:expired"]);
+    match &evs[0] {
+        ExecEvent::OrderUpdate(o) => {
+            assert_eq!(o.reject_reason.as_deref(), Some("vanished from exchange"))
+        }
+        other => panic!("{other:?}"),
+    }
+    live.shutdown().await;
+}
+
+/// A sighting resets the miss count (an order that is listed again is never written off).
+#[tokio::test]
+async fn sighting_resets_misses() {
+    let ex = Arc::new(FakeExchange::default());
+    let clock = Arc::new(ManualClock::new(T0));
+    let live = start_with_clock(Arc::clone(&ex), KillSwitch::new(), Arc::clone(&clock)).await;
+    let r = req(43, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    for i in 0..6 {
+        let hide = i % 3 != 2;
+        {
+            let mut s = ex.s.lock().unwrap();
+            if hide {
+                s.hidden.insert(r.client_order_id.clone());
+            } else {
+                s.hidden.clear();
+            }
+        }
+        live.reconcile().await.unwrap();
+        clock.advance(20_000);
+    }
+    assert_eq!(live.open_orders().await.unwrap().len(), 1);
+    live.shutdown().await;
+}
+
+/// Was `verify_ops_halt_cancel_under_rate_limit_leaves_order_open` (checklist #7/#12): a 429
+/// on the halt cancel was dropped and nothing retried it. Now the cancel is retried after
+/// Retry-After (the order is still counted as canceled by halt meanwhile).
+#[tokio::test(start_paused = true)]
+async fn halt_cancel_rate_limited_is_retried() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let r = req(50, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    ex.s.lock()
+        .unwrap()
+        .cancel_errors
+        .push(ExchangeError::RateLimited {
+            retry_after_ms: Some(1_000),
+        });
+    kill.halt();
+    let counted = live.cancel_all().await.unwrap();
+    assert_eq!(counted.len(), 1, "unconfirmed cancel is still counted");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    assert_eq!(ex.s.lock().unwrap().cancels, 2);
+    assert!(live.open_orders().await.unwrap().is_empty());
+    live.shutdown().await;
+}
+
+/// Was `verify_ops_halt_cancel_minus_1021_silently_skipped` (checklist #9/#12): a -1021 on
+/// the halt cancel was classified "already gone". Now it is retried.
+#[tokio::test(start_paused = true)]
+async fn halt_cancel_minus_1021_is_not_gone() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let r = req(51, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    ex.s.lock()
+        .unwrap()
+        .cancel_errors
+        .push(ExchangeError::Rejected {
+            code: -1021,
+            message: "Timestamp for this request is outside of the recvWindow.".into(),
+        });
+    kill.halt();
+    let out = live.cancel_all().await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].status, OrderStatus::Canceled);
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    // A non-transient code is reported, not retried and not "gone".
+    let r2 = req(52, dec!(40000));
+    kill.resume();
+    live.submit(r2.clone()).await.unwrap();
+    ex.s.lock()
+        .unwrap()
+        .cancel_errors
+        .push(ExchangeError::Rejected {
+            code: -1100,
+            message: "Illegal characters found in a parameter.".into(),
+        });
+    assert!(matches!(
+        live.cancel(&btc(), &r2.client_order_id).await,
+        Err(ExecError::Exchange(ExchangeError::Rejected {
+            code: -1100,
+            ..
+        }))
+    ));
+    assert_eq!(live.open_orders().await.unwrap().len(), 1);
+    live.shutdown().await;
+}
+
+/// While halted every reconcile (and the 10 s halted sweep) cancels what is still open,
+/// even when every earlier cancel failed.
+#[tokio::test(start_paused = true)]
+async fn reconcile_while_halted_cancels_open_orders() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let r = req(53, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    {
+        let mut s = ex.s.lock().unwrap();
+        for _ in 0..4 {
+            s.cancel_errors.push(ExchangeError::Timeout);
+        }
+    }
+    kill.halt();
+    live.cancel_all().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        ex.order(&r.client_order_id).status,
+        OrderStatus::New,
+        "4 failures exhaust the retries"
+    );
+    // Nobody calls anything: the halted sweep picks it up within 10 s.
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    assert!(live.open_orders().await.unwrap().is_empty());
+    live.shutdown().await;
+}
+
+/// Was `bug_order_in_flight_survives_halt` (checklist #2/#12): a submit in flight when halt
+/// ran landed as NEW after its cancel found nothing, and stayed open. Now the submit cancels
+/// it as soon as it lands.
+#[tokio::test]
+async fn order_in_flight_does_not_survive_halt() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *ex.place_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let r = req(54, dec!(40000));
+    let submit = {
+        let live = Arc::clone(&live);
+        let r = r.clone();
+        tokio::spawn(async move { live.submit(r).await })
+    };
+    while live.open_orders().await.unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    kill.halt();
+    // The cancel reaches the exchange before the order does.
+    assert!(live.cancel_all().await.unwrap().is_empty());
+    gate.notify_one();
+    let landed = submit.await.unwrap().unwrap();
+    assert_eq!(landed.status, OrderStatus::Canceled);
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    assert!(live.open_orders().await.unwrap().is_empty());
+    live.shutdown().await;
+}
+
+fn tob_at(price: rust_decimal::Decimal) -> makerbook_domain::TopOfBook {
+    makerbook_domain::TopOfBook {
+        symbol: btc(),
+        bid: makerbook_domain::BookLevel {
+            price,
+            qty: dec!(1),
+        },
+        ask: makerbook_domain::BookLevel {
+            price: price + dec!(0.01),
+            qty: dec!(1),
+        },
+        ts_ms: T0,
+    }
+}
+
+/// Was `precheck_gaps_max_qty_and_market_notional` (checklist #1): a 100000 BTC limit order
+/// and a 0.4 USDT market order were both sent. Now every relevant filter, the market notional
+/// and the symbol status are checked before sending.
+#[tokio::test]
+async fn precheck_enforces_filters_market_notional_and_status() {
+    let ex = Arc::new(FakeExchange::default());
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+    let (_tob_tx, tob_rx) = tokio::sync::watch::channel(Some(tob_at(dec!(40000))));
+    live.set_reference(tob_rx);
+    let market = |n: u32, qty| {
+        let mut r = req(n, dec!(1));
+        r.order_type = OrderType::Market;
+        r.side = Side::Sell;
+        r.price = None;
+        r.qty = qty;
+        r
+    };
+    // No filters yet: the market min notional is still checked against the touch.
+    let o = live.submit(market(60, dec!(0.00001))).await.unwrap();
+    assert_eq!(o.status, OrderStatus::Rejected);
+    assert!(o.reject_reason.unwrap().contains("min notional"));
+
+    let mut f = makerbook_domain::SymbolFilters {
+        status: "TRADING".into(),
+        max_qty: Some(dec!(9000)),
+        market_max_qty: Some(dec!(105)),
+        min_notional: Some(dec!(5)),
+        apply_min_to_market: true,
+        max_notional: Some(dec!(9000000)),
+        bid_multiplier_up: Some(dec!(5)),
+        bid_multiplier_down: Some(dec!(0.2)),
+        ask_multiplier_up: Some(dec!(5)),
+        ask_multiplier_down: Some(dec!(0.2)),
+        max_num_orders: Some(2),
+        ..Default::default()
+    };
+    live.set_filters(Some(f.clone()));
+    let mut huge = req(61, dec!(40000));
+    huge.qty = dec!(100000);
+    for (r, why) in [
+        (huge, "max qty"),
+        (market(62, dec!(0.00001)), "min notional"),
+        (market(63, dec!(200)), "market max qty"),
+        (req(64, dec!(300000)), "percent-price"),
+    ] {
+        let o = live.submit(r).await.unwrap();
+        assert_eq!(o.status, OrderStatus::Rejected, "{why}");
+        assert!(
+            o.reject_reason.as_deref().unwrap().contains(why),
+            "{why}: {:?}",
+            o.reject_reason
+        );
+    }
+    assert_eq!(ex.s.lock().unwrap().places, 0);
+    // Normal orders go out, up to MAX_NUM_ORDERS open.
+    assert_eq!(
+        live.submit(req(65, dec!(40000))).await.unwrap().status,
+        OrderStatus::New
+    );
+    assert_eq!(
+        live.submit(req(66, dec!(40000))).await.unwrap().status,
+        OrderStatus::New
+    );
+    let o = live.submit(req(67, dec!(40000))).await.unwrap();
+    assert!(o.reject_reason.unwrap().contains("open orders"));
+    assert_eq!(ex.s.lock().unwrap().places, 2);
+    // Not TRADING (HALT/BREAK): refused; cancels still work.
+    f.status = "BREAK".into();
+    live.set_filters(Some(f));
+    let o = live.submit(market(68, dec!(0.001))).await.unwrap();
+    assert!(o.reject_reason.unwrap().contains("BREAK"));
+    assert_eq!(ex.s.lock().unwrap().places, 2);
+    assert_eq!(live.cancel_all().await.unwrap().len(), 2);
+    live.shutdown().await;
+}
+
+/// A -1013 filter reject marks the rules stale; set_rules clears it.
+#[tokio::test]
+async fn filter_reject_marks_rules_stale() {
+    let ex = Arc::new(FakeExchange::default());
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+    assert!(!live.rules_stale());
+    ex.s.lock()
+        .unwrap()
+        .place_errors_before_store
+        .push(ExchangeError::Rejected {
+            code: -1013,
+            message: "Filter failure: PRICE_FILTER".into(),
+        });
+    let o = live.submit(req(70, dec!(40000))).await.unwrap();
+    assert_eq!(o.status, OrderStatus::Rejected);
+    assert!(live.rules_stale());
+    let mut r = rules();
+    r.tick_size = dec!(0.1);
+    live.set_rules(r.clone());
+    assert!(!live.rules_stale());
+    assert_eq!(live.rules(), r);
+    // The new tick applies at once.
+    let o = live.submit(req(71, dec!(40000.05))).await.unwrap();
+    assert_eq!(o.status, OrderStatus::Rejected);
     live.shutdown().await;
 }

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use makerbook_domain::{
     Balance, BookLevel, BookSnapshot, Candle, ClientOrderId, Decimal, DepthUpdate, ExchangeError,
     Fill, Interval, Liquidity, MarketEvent, Mode, Order, OrderStatus, OrderType, Price, Qty, Side,
-    Symbol, SymbolRules, TimeInForce, Trade, TsMs,
+    Symbol, SymbolFilters, SymbolRules, TimeInForce, Trade, TsMs,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -97,6 +97,17 @@ struct WsKline {
     closed: bool,
     #[serde(rename = "q")]
     quote_volume: String,
+}
+
+/// Whether `text` is a `serverShutdown` event (raw, combined-stream `data` or WS-API `event`
+/// wrapper). Binance sends it before closing the connection for maintenance; the client must
+/// reconnect as soon as possible, so it is treated as a disconnect.
+pub fn is_server_shutdown(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let ev = v.get("data").or_else(|| v.get("event")).unwrap_or(&v);
+    ev.get("e").and_then(Value::as_str) == Some("serverShutdown")
 }
 
 /// Parses one WebSocket text frame, combined (`{"stream":..,"data":..}`) or raw.
@@ -236,7 +247,70 @@ struct ExchangeInfo {
 #[derive(Deserialize)]
 struct ExchangeSymbol {
     symbol: String,
+    #[serde(default)]
+    status: String,
     filters: Vec<Value>,
+}
+
+fn filter_value<'a>(filters: &'a [Value], kind: &str, field: &str) -> Option<&'a Value> {
+    filters
+        .iter()
+        .find(|f| f.get("filterType").and_then(Value::as_str) == Some(kind))
+        .and_then(|f| f.get(field))
+}
+
+/// Parses a `GET /api/v3/exchangeInfo` body into `symbol`'s status and extra filters. A zero
+/// decimal (Binance's "disabled") or a missing filter is None.
+pub fn parse_symbol_filters(symbol: &Symbol, body: &str) -> Result<SymbolFilters, ExchangeError> {
+    let info: ExchangeInfo = serde_json::from_str(body).map_err(decode("exchangeInfo"))?;
+    let wanted = symbol.to_string();
+    let s = info
+        .symbols
+        .iter()
+        .find(|s| s.symbol == wanted)
+        .ok_or_else(|| ExchangeError::NotFound(wanted.clone()))?;
+    let opt = |kind: &str, field: &str| -> Result<Option<Decimal>, ExchangeError> {
+        match filter_field(&s.filters, kind, field) {
+            None => Ok(None),
+            Some(v) => {
+                let d = dec(field, &v)?.normalize();
+                Ok((d > Decimal::ZERO).then_some(d))
+            }
+        }
+    };
+    let flag = |kind: &str, field: &str| {
+        filter_value(&s.filters, kind, field)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let (min_notional, apply_min_to_market) = match opt("NOTIONAL", "minNotional")? {
+        Some(m) => (Some(m), flag("NOTIONAL", "applyMinToMarket")),
+        None => (
+            opt("MIN_NOTIONAL", "minNotional")?,
+            flag("MIN_NOTIONAL", "applyToMarket"),
+        ),
+    };
+    let max_num_orders = filter_value(&s.filters, "MAX_NUM_ORDERS", "maxNumOrders")
+        .and_then(Value::as_u64)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+    Ok(SymbolFilters {
+        status: s.status.clone(),
+        min_price: opt("PRICE_FILTER", "minPrice")?,
+        max_price: opt("PRICE_FILTER", "maxPrice")?,
+        max_qty: opt("LOT_SIZE", "maxQty")?,
+        market_min_qty: opt("MARKET_LOT_SIZE", "minQty")?,
+        market_max_qty: opt("MARKET_LOT_SIZE", "maxQty")?,
+        market_step_size: opt("MARKET_LOT_SIZE", "stepSize")?,
+        min_notional,
+        apply_min_to_market,
+        max_notional: opt("NOTIONAL", "maxNotional")?,
+        apply_max_to_market: flag("NOTIONAL", "applyMaxToMarket"),
+        bid_multiplier_up: opt("PERCENT_PRICE_BY_SIDE", "bidMultiplierUp")?,
+        bid_multiplier_down: opt("PERCENT_PRICE_BY_SIDE", "bidMultiplierDown")?,
+        ask_multiplier_up: opt("PERCENT_PRICE_BY_SIDE", "askMultiplierUp")?,
+        ask_multiplier_down: opt("PERCENT_PRICE_BY_SIDE", "askMultiplierDown")?,
+        max_num_orders,
+    })
 }
 
 fn filter_field(filters: &[Value], kind: &str, field: &str) -> Option<String> {
@@ -286,8 +360,14 @@ struct ApiError {
     msg: String,
 }
 
-/// Maps a non-success HTTP response: 429/418 → RateLimited, 5xx → Network, other 4xx →
-/// Rejected (Binance `code`/`msg` when the body has them), anything else → Network.
+/// Binance codes meaning "the request may or may not have been executed" (errors.md:
+/// -1006 unexpected response, -1007 timeout waiting for the backend). Whatever the HTTP status,
+/// they are an unknown outcome, never a rejection.
+pub const UNKNOWN_OUTCOME_CODES: [i64; 2] = [-1006, -1007];
+
+/// Maps a non-success HTTP response: 429/418 → RateLimited, 5xx → Network, -1006/-1007 (any
+/// status) → Network (outcome unknown), other 4xx → Rejected (Binance `code`/`msg` when the
+/// body has them), anything else → Network.
 pub fn map_http_error(status: u16, retry_after_s: Option<u64>, body: &str) -> ExchangeError {
     match status {
         429 | 418 => ExchangeError::RateLimited {
@@ -295,6 +375,9 @@ pub fn map_http_error(status: u16, retry_after_s: Option<u64>, body: &str) -> Ex
         },
         500..=599 => ExchangeError::Network(format!("http {status}")),
         400..=499 => match serde_json::from_str::<ApiError>(body) {
+            Ok(e) if UNKNOWN_OUTCOME_CODES.contains(&e.code) => {
+                ExchangeError::Network(format!("execution status unknown ({}): {}", e.code, e.msg))
+            }
             Ok(e) => ExchangeError::Rejected {
                 code: e.code,
                 message: e.msg,
@@ -914,6 +997,66 @@ mod tests {
         ));
     }
 
+    /// Checklist #1/#10: every relevant filter and the symbol status are parsed (zero =
+    /// disabled = None).
+    #[test]
+    fn symbol_filters_parse_all_relevant_filters() {
+        let f = parse_symbol_filters(&btc(), INFO).unwrap();
+        assert_eq!(f.status, "TRADING");
+        assert_eq!(f.max_qty, Some(dec!(9000)));
+        assert_eq!(f.min_price, Some(dec!(0.01)));
+        assert_eq!(f.max_price, Some(dec!(1000000)));
+        assert_eq!(f.market_min_qty, None);
+        assert_eq!(f.market_max_qty, Some(dec!(105)));
+        assert_eq!(f.market_step_size, None);
+        assert_eq!(f.min_notional, Some(dec!(5)));
+        assert!(f.apply_min_to_market);
+        assert_eq!(f.max_notional, Some(dec!(9000000)));
+        assert!(!f.apply_max_to_market);
+        assert_eq!(f.max_num_orders, None);
+        let more = INFO
+            .replace(r#""status":"TRADING""#, r#""status":"BREAK""#)
+            .replace(
+                r#"{"filterType":"ICEBERG_PARTS","limit":10}"#,
+                r#"{"filterType":"PERCENT_PRICE_BY_SIDE","bidMultiplierUp":"5","bidMultiplierDown":"0.2","askMultiplierUp":"5","askMultiplierDown":"0.2","avgPriceMins":5},{"filterType":"MAX_NUM_ORDERS","maxNumOrders":200}"#,
+            );
+        let f = parse_symbol_filters(&btc(), &more).unwrap();
+        assert_eq!(f.status, "BREAK");
+        assert!(!f.is_trading());
+        assert_eq!(f.bid_multiplier_up, Some(dec!(5)));
+        assert_eq!(f.ask_multiplier_down, Some(dec!(0.2)));
+        assert_eq!(f.max_num_orders, Some(200));
+        let legacy = INFO.replace(
+            r#"{"filterType":"NOTIONAL","minNotional":"5.00000000","applyMinToMarket":true,"maxNotional":"9000000.00000000","applyMaxToMarket":false,"avgPriceMins":5}"#,
+            r#"{"filterType":"MIN_NOTIONAL","minNotional":"10.0","applyToMarket":true,"avgPriceMins":5}"#,
+        );
+        let f = parse_symbol_filters(&btc(), &legacy).unwrap();
+        assert_eq!(
+            (f.min_notional, f.apply_min_to_market, f.max_notional),
+            (Some(dec!(10)), true, None)
+        );
+        assert!(matches!(
+            parse_symbol_filters(&Symbol::parse("ETHUSDT").unwrap(), INFO),
+            Err(ExchangeError::NotFound(_))
+        ));
+        assert!(parse_symbol_filters(&btc(), &INFO.replace("9000.00000000", "x")).is_err());
+    }
+
+    /// Was `server_shutdown_is_not_an_event` (checklist #5/#10): the event was ignored.
+    #[test]
+    fn server_shutdown_is_detected_in_every_wrapper() {
+        for t in [
+            r#"{"e":"serverShutdown","E":1700000000000}"#,
+            r#"{"stream":"btcusdt@trade","data":{"e":"serverShutdown","E":1}}"#,
+            r#"{"subscriptionId":0,"event":{"e":"serverShutdown","E":1}}"#,
+        ] {
+            assert!(is_server_shutdown(t), "{t}");
+        }
+        for t in [r#"{"e":"trade"}"#, "not json", r#"{"result":null,"id":1}"#] {
+            assert!(!is_server_shutdown(t), "{t}");
+        }
+    }
+
     #[test]
     fn http_errors() {
         assert_eq!(
@@ -950,6 +1093,26 @@ mod tests {
             map_http_error(302, None, ""),
             ExchangeError::Network(_)
         ));
+    }
+
+    /// -1006/-1007 mean "execution status unknown" with any HTTP status: never a rejection
+    /// (a Rejected submit is treated as definitely not placed).
+    #[test]
+    fn minus_1006_1007_with_4xx_are_unknown_outcome() {
+        for (status, code) in [(400, -1006), (408, -1007), (400, -1007), (429, -1007)] {
+            let body = format!(
+                r#"{{"code":{code},"msg":"Timeout waiting for response from backend server. Send status unknown; execution status unknown."}}"#
+            );
+            let e = map_http_error(status, None, &body);
+            if status == 429 {
+                assert!(matches!(e, ExchangeError::RateLimited { .. }), "{e:?}");
+            } else {
+                assert!(
+                    matches!(e, ExchangeError::Network(_)),
+                    "{status} {code}: {e:?}"
+                );
+            }
+        }
     }
 
     const ORDER_FULL: &str = include_str!("../../tests/fixtures/order_full.json");

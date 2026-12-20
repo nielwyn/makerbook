@@ -271,3 +271,19 @@ func (s *Store) InsertHaltEvent(ctx context.Context, action, reason string, user
 	err := s.q.InsertHaltEvent(ctx, db.InsertHaltEventParams{Action: action, Reason: reason, UserID: ptrNullUUID(userID)})
 	return mapErr("insert halt event", err)
 }
+
+// LastHaltAction returns the newest halt_events row's action ("halt" | "resume") and reason;
+// ("", "", nil) when there is none. The kill switch lives in engine memory, so this is what
+// survives an engine restart.
+func (s *Store) LastHaltAction(ctx context.Context) (action, reason string, err error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	r, err := s.q.LatestHaltEvent(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", mapErr("last halt action", err)
+	}
+	return r.Action, r.Reason, nil
+}

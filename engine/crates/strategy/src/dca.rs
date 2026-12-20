@@ -1,16 +1,19 @@
 //! Dollar-cost averaging.
 
+use std::collections::BTreeSet;
+
 use makerbook_domain::{
-    Candle, DcaParams, Decimal, Interval, Side, Signal, SignalSize, StrategyId, StrategyKind,
-    Symbol, TsMs, Urgency,
+    Candle, ClientOrderId, DcaParams, Decimal, Fill, Interval, Side, Signal, SignalSize,
+    StrategyId, StrategyKind, Symbol, TsMs, Urgency,
 };
 
 use crate::{accept_candle, Strategy, StrategyContext, StrategyError};
 
 /// Buys `quote_amount` on closed candles 1, 1+n, 1+2n… (n = `every_n_candles`) with a
-/// passive limit at `close · (1 − limit_offset_bps/10_000)`, until `max_buys` signals.
-/// A scheduled buy is skipped (the candle still counts) if the strategy has an open order
-/// or not enough free quote.
+/// passive limit at `close · (1 − limit_offset_bps/10_000)`, until `max_buys` buy orders
+/// have filled (at least partly). A buy that was rejected or canceled without a fill does not
+/// count. A scheduled buy is skipped (the candle still counts) if the strategy has an open
+/// order or not enough free quote.
 #[derive(Debug)]
 pub struct Dca {
     id: StrategyId,
@@ -18,7 +21,8 @@ pub struct Dca {
     interval: Interval,
     params: DcaParams,
     candles_seen: u64,
-    buys_emitted: u32,
+    /// Buy orders with at least one fill (what `max_buys` counts).
+    filled_buys: BTreeSet<ClientOrderId>,
     last_open_ms: Option<TsMs>,
 }
 
@@ -39,7 +43,7 @@ impl Dca {
             interval,
             params,
             candles_seen: 0,
-            buys_emitted: 0,
+            filled_buys: BTreeSet::new(),
             last_open_ms: None,
         })
     }
@@ -83,7 +87,8 @@ impl Strategy for Dca {
         if !(self.candles_seen - 1).is_multiple_of(every) {
             return Vec::new();
         }
-        if self.params.max_buys.is_some_and(|m| self.buys_emitted >= m) {
+        let filled = u32::try_from(self.filled_buys.len()).unwrap_or(u32::MAX);
+        if self.params.max_buys.is_some_and(|m| filled >= m) {
             return Vec::new();
         }
         if ctx.open_orders > 0 || ctx.quote_balance < self.params.quote_amount {
@@ -92,7 +97,6 @@ impl Strategy for Dca {
         let Some(limit) = self.limit_price(candle.close) else {
             return Vec::new();
         };
-        self.buys_emitted += 1;
         vec![Signal {
             strategy_id: self.id,
             symbol: self.symbol.clone(),
@@ -100,16 +104,22 @@ impl Strategy for Dca {
             size: SignalSize::QuoteAmount(self.params.quote_amount),
             limit_price: Some(limit),
             urgency: Urgency::Passive,
-            reason: format!("dca buy #{}", self.buys_emitted),
+            reason: format!("dca buy #{}", filled.saturating_add(1)),
             ts_ms: candle.close_time_ms,
         }]
+    }
+
+    fn on_fill(&mut self, fill: &Fill) {
+        if fill.side == Side::Buy {
+            self.filled_buys.insert(fill.client_order_id.clone());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{btc, candle, flat, sid};
+    use crate::test_util::{btc, buy_fill, candle, flat, sid};
     use rust_decimal_macros::dec;
 
     fn params(n: u32, max: Option<u32>) -> DcaParams {
@@ -121,6 +131,7 @@ mod tests {
         }
     }
 
+    /// Runs `n` candles; every signal fills at once (a distinct order per signal).
     fn run(s: &mut Dca, n: i64, open_orders: usize, balance: Decimal) -> Vec<Option<Signal>> {
         let pos = flat();
         let ctx = StrategyContext {
@@ -133,6 +144,9 @@ mod tests {
             .map(|i| {
                 let mut v = s.on_candle(&candle(i, dec!(100)), &ctx);
                 assert!(v.len() <= 1);
+                if !v.is_empty() {
+                    s.on_fill(&buy_fill(u32::try_from(i).unwrap() + 1_000));
+                }
                 v.pop()
             })
             .collect()
@@ -183,6 +197,36 @@ mod tests {
         let mut s = Dca::new(sid(), btc(), Interval::H1, params(1, Some(2))).unwrap();
         let out = run(&mut s, 5, 0, dec!(1000));
         assert_eq!(out.iter().filter(|o| o.is_some()).count(), 2);
+    }
+
+    /// Checklist #3: a rejected (never filled) buy does not use up one of `max_buys`.
+    #[test]
+    fn rejected_buy_does_not_count_against_max_buys() {
+        let mut s = Dca::new(sid(), btc(), Interval::H1, params(1, Some(2))).unwrap();
+        let pos = flat();
+        let ctx = StrategyContext {
+            position: &pos,
+            quote_balance: dec!(1000),
+            top_of_book: None,
+            open_orders: 0,
+        };
+        // Three buys rejected (no fill): each candle tries again as buy #1.
+        for i in 0..3 {
+            let sig = s.on_candle(&candle(i, dec!(100)), &ctx).pop().unwrap();
+            assert_eq!(sig.reason, "dca buy #1");
+        }
+        // Two fills (one partial fill twice for the same order counts once).
+        s.on_fill(&buy_fill(1));
+        s.on_fill(&buy_fill(1));
+        let sig = s.on_candle(&candle(3, dec!(100)), &ctx).pop().unwrap();
+        assert_eq!(sig.reason, "dca buy #2");
+        s.on_fill(&buy_fill(2));
+        assert!(s.on_candle(&candle(4, dec!(100)), &ctx).is_empty());
+        // Sell fills never count.
+        let mut sell = buy_fill(3);
+        sell.side = Side::Sell;
+        s.on_fill(&sell);
+        assert_eq!(s.filled_buys.len(), 2);
     }
 
     #[test]

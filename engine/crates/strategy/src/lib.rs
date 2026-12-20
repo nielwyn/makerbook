@@ -108,4 +108,22 @@ pub(crate) mod test_util {
     pub fn flat() -> Position {
         Position::flat(sid(), btc(), 0)
     }
+
+    /// A buy fill of order `mb{n}`.
+    pub fn buy_fill(n: u32) -> makerbook_domain::Fill {
+        makerbook_domain::Fill {
+            fill_id: format!("f{n}"),
+            client_order_id: makerbook_domain::ClientOrderId::parse(&format!("mb{n}")).unwrap(),
+            strategy_id: Some(sid()),
+            symbol: btc(),
+            side: makerbook_domain::Side::Buy,
+            price: Decimal::ONE,
+            qty: Decimal::ONE,
+            fee: Decimal::ZERO,
+            fee_asset: "USDT".into(),
+            liquidity: makerbook_domain::Liquidity::Maker,
+            mode: makerbook_domain::Mode::Paper,
+            ts_ms: 0,
+        }
+    }
 }

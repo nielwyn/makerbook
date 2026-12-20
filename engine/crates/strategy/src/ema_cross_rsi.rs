@@ -1,7 +1,7 @@
 //! EMA crossover gated by RSI.
 
 use makerbook_domain::{
-    Candle, Decimal, EmaCrossRsiParams, Interval, Side, Signal, SignalSize, StrategyId,
+    Candle, Decimal, EmaCrossRsiParams, Fill, Interval, Side, Signal, SignalSize, StrategyId,
     StrategyKind, Symbol, TsMs, Urgency,
 };
 use makerbook_indicators::{Ema, Indicator, Rsi};
@@ -12,6 +12,10 @@ use crate::{accept_candle, Strategy, StrategyContext, StrategyError};
 /// Buys `quote_amount` (passive) when EMA(fast) crosses above EMA(slow) and
 /// RSI ≤ `rsi_buy_max`; closes the position (urgent) when EMA(fast) crosses below EMA(slow)
 /// or RSI ≥ `rsi_sell_min`. At most one signal per candle.
+///
+/// An entry stays armed after the cross-up until a buy fills or EMA(fast) crosses back down:
+/// if the buy is rejected (e.g. post-only would cross) or canceled unfilled, the entry is
+/// tried again on the next candle while EMA(fast) > EMA(slow) and the RSI gate holds.
 #[derive(Debug)]
 pub struct EmaCrossRsi {
     id: StrategyId,
@@ -23,6 +27,8 @@ pub struct EmaCrossRsi {
     rsi: Rsi,
     prev: Option<(Decimal, Decimal)>,
     last_open_ms: Option<TsMs>,
+    /// Cross-up seen and no buy filled since (cleared by a buy fill or a cross-down).
+    entry_armed: bool,
 }
 
 impl EmaCrossRsi {
@@ -49,6 +55,7 @@ impl EmaCrossRsi {
             params,
             prev: None,
             last_open_ms: None,
+            entry_armed: false,
         })
     }
 
@@ -110,6 +117,13 @@ impl Strategy for EmaCrossRsi {
         };
         let up = pf <= ps && f > s;
         let down = pf >= ps && f < s;
+        if up {
+            self.entry_armed = true;
+        }
+        if down {
+            self.entry_armed = false;
+        }
+        let enter = up || (self.entry_armed && f > s);
         let p = &self.params;
         let r2 = r.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
         let (fp, sp) = (p.fast_period, p.slow_period);
@@ -118,8 +132,12 @@ impl Strategy for EmaCrossRsi {
             return Vec::new();
         }
         if ctx.position.is_flat() {
-            if up && r <= p.rsi_buy_max && ctx.quote_balance >= p.quote_amount {
-                let reason = format!("ema {fp}/{sp} cross up, rsi {r2:.2}");
+            if enter && r <= p.rsi_buy_max && ctx.quote_balance >= p.quote_amount {
+                let reason = if up {
+                    format!("ema {fp}/{sp} cross up, rsi {r2:.2}")
+                } else {
+                    format!("ema {fp}/{sp} above (entry retry), rsi {r2:.2}")
+                };
                 return vec![self.signal(candle, Side::Buy, reason)];
             }
         } else if ctx.position.qty > Decimal::ZERO {
@@ -134,12 +152,18 @@ impl Strategy for EmaCrossRsi {
         }
         Vec::new()
     }
+
+    fn on_fill(&mut self, fill: &Fill) {
+        if fill.side == Side::Buy {
+            self.entry_armed = false;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{btc, candle, flat, sid};
+    use crate::test_util::{btc, buy_fill, candle, flat, sid};
     use makerbook_domain::Position;
     use rust_decimal_macros::dec;
 
@@ -191,7 +215,10 @@ mod tests {
             assert!(sigs.len() <= 1);
             for sig in &sigs {
                 pos = match sig.side {
-                    Side::Buy => holding(),
+                    Side::Buy => {
+                        s.on_fill(&buy_fill(u32::try_from(i).unwrap()));
+                        holding()
+                    }
                     Side::Sell => flat(),
                 };
             }
@@ -296,6 +323,65 @@ mod tests {
             pos = holding(); // stays holding regardless of sells
         }
         assert_eq!(buys, 0);
+    }
+
+    /// Was `rejected_entry_is_not_retried_next_candle` (checklist #3): a rejected entry was
+    /// dropped (buys only on the cross-up candle). Now it is retried on the next candles while
+    /// fast > slow, until a buy fills.
+    #[test]
+    fn rejected_entry_is_retried_next_candle() {
+        let mut s =
+            EmaCrossRsi::new(sid(), btc(), Interval::H1, params(dec!(99), dec!(100))).unwrap();
+        let pos = flat();
+        let ctx = StrategyContext {
+            position: &pos,
+            quote_balance: dec!(1000),
+            top_of_book: None,
+            open_orders: 0,
+        };
+        let closes = rise_then_fall();
+        let mut buys = Vec::new();
+        for (i, c) in closes.iter().enumerate() {
+            for sig in s.on_candle(&candle(i as i64, *c), &ctx) {
+                assert_eq!(sig.side, Side::Buy);
+                buys.push((i, sig.reason));
+                if buys.len() == 3 {
+                    // The third try fills: no more entries until the next cross-up.
+                    s.on_fill(&buy_fill(1));
+                }
+            }
+        }
+        assert_eq!(buys.len(), 3, "{buys:?}");
+        assert_eq!(buys[1].0, buys[0].0 + 1, "retried on the next candle");
+        assert_eq!(buys[2].0, buys[0].0 + 2);
+        assert!(buys[0].1.contains("cross up"), "{}", buys[0].1);
+        assert!(buys[1].1.contains("entry retry"), "{}", buys[1].1);
+    }
+
+    /// A cross-down disarms a pending entry.
+    #[test]
+    fn cross_down_disarms_entry() {
+        let mut s =
+            EmaCrossRsi::new(sid(), btc(), Interval::H1, params(dec!(99), dec!(100))).unwrap();
+        let pos = flat();
+        let ctx = StrategyContext {
+            position: &pos,
+            quote_balance: dec!(1000),
+            top_of_book: None,
+            open_orders: 0,
+        };
+        let mut buys = 0;
+        let mut first_buy = None;
+        for (i, c) in rise_then_fall().iter().enumerate() {
+            let n = s.on_candle(&candle(i as i64, *c), &ctx).len();
+            if n > 0 && first_buy.is_none() {
+                first_buy = Some(i);
+            }
+            buys += n;
+        }
+        // Retried every candle of the up-leg, never after the cross-down.
+        assert!(buys > 1);
+        assert!(!s.entry_armed);
     }
 
     #[test]

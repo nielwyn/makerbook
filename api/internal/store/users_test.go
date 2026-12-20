@@ -30,11 +30,20 @@ func TestBootstrapAndUserByEmail(t *testing.T) {
 	if _, err := s.UserByEmail(ctx, "second@example.com"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second: %v", err)
 	}
+	if a, r, err := s.LastHaltAction(ctx); err != nil || a != "" || r != "" {
+		t.Fatalf("no halt yet: %q %q %v", a, r, err)
+	}
 	if err := s.InsertHaltEvent(ctx, "halt", "test", &u.ID); err != nil {
 		t.Fatal(err)
 	}
+	if a, r, err := s.LastHaltAction(ctx); err != nil || a != "halt" || r != "test" {
+		t.Fatalf("after halt: %q %q %v", a, r, err)
+	}
 	if err := s.InsertHaltEvent(ctx, "resume", "test", nil); err != nil {
 		t.Fatal(err)
+	}
+	if a, _, err := s.LastHaltAction(ctx); err != nil || a != "resume" {
+		t.Fatalf("after resume: %q %v", a, err)
 	}
 	if err := s.InsertHaltEvent(ctx, "bogus", "test", nil); err == nil {
 		t.Fatal("bad action accepted")

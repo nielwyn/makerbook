@@ -48,6 +48,7 @@ pub mod backtest;
 pub mod error;
 pub mod event;
 pub mod exchange;
+pub mod filters;
 pub mod market;
 pub mod order;
 pub mod position;
@@ -67,6 +68,7 @@ pub use backtest::{BacktestMetrics, BacktestStatus, EquityPoint};
 pub use error::DomainError;
 pub use event::{EngineEvent, EventPayload};
 pub use exchange::{Balance, Exchange, ExchangeError, MarketData, MarketStream, StreamKind};
+pub use filters::{FilterOrder, SymbolFilters};
 pub use market::{BookLevel, BookSnapshot, Candle, DepthUpdate, MarketEvent, TopOfBook, Trade};
 pub use order::{
     ClientOrderId, Fill, Liquidity, Mode, Order, OrderRequest, OrderStatus, OrderType, Side,

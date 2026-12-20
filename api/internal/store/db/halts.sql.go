@@ -25,3 +25,19 @@ func (q *Queries) InsertHaltEvent(ctx context.Context, arg InsertHaltEventParams
 	_, err := q.db.Exec(ctx, insertHaltEvent, arg.Action, arg.Reason, arg.UserID)
 	return err
 }
+
+const latestHaltEvent = `-- name: LatestHaltEvent :one
+SELECT action, reason FROM halt_events ORDER BY id DESC LIMIT 1
+`
+
+type LatestHaltEventRow struct {
+	Action string
+	Reason string
+}
+
+func (q *Queries) LatestHaltEvent(ctx context.Context) (LatestHaltEventRow, error) {
+	row := q.db.QueryRow(ctx, latestHaltEvent)
+	var i LatestHaltEventRow
+	err := row.Scan(&i.Action, &i.Reason)
+	return i, err
+}
