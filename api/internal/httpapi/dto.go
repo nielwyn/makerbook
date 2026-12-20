@@ -64,6 +64,9 @@ type haltOut struct {
 type healthOut struct {
 	Status string `json:"status"`
 	Engine any    `json:"engine"`
+	// Venue is "testnet" or "mainnet" (C8 MAKERBOOK_VENUE); the UI shows the real-money banner on
+	// mainnet (approved 2026-12-20).
+	Venue string `json:"venue"`
 }
 
 // itemsOut is an unpaginated list.

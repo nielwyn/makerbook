@@ -44,6 +44,12 @@ func (a *api) decodeStrategy(w http.ResponseWriter, r *http.Request) (store.Stra
 		badRequest(w, err.Error())
 		return store.StrategyIn{}, false
 	}
+	if a.Cfg.IsMainnet() {
+		if err := validateMainnet(in.Kind, in.Symbol, in.Mode, in.InitialQuoteBalance); err != nil {
+			badRequest(w, err.Error())
+			return store.StrategyIn{}, false
+		}
+	}
 	return in, true
 }
 
@@ -183,6 +189,21 @@ func (a *api) startStrategy(w http.ResponseWriter, r *http.Request) {
 	if a.Status.Get().Halted {
 		conflict(w, "engine is halted")
 		return
+	}
+	if a.Cfg.IsMainnet() && st.Mode == "live" {
+		if err := validateMainnet(st.Kind, st.Symbol, st.Mode, st.InitialQuoteBalance); err != nil {
+			badRequest(w, err.Error())
+			return
+		}
+		busy, err := a.liveStrategyActive(r.Context(), userID(r), st.ID)
+		if err != nil {
+			internal(w, a.Log, r, "list strategies", err)
+			return
+		}
+		if busy {
+			conflict(w, "mainnet (real money): another live strategy is already running (only one allowed)")
+			return
+		}
 	}
 	req, err := a.startRequest(r.Context(), st)
 	if err != nil {

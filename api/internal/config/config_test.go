@@ -26,7 +26,7 @@ func TestLoadDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{APIListen: "127.0.0.1:8080", EngineAddr: "127.0.0.1:50051", DatabaseURL: "postgres://x",
-		CORSOrigin: "http://localhost:5173", LogLevel: "info", LogFormat: "json", DefaultMode: "paper"}
+		CORSOrigin: "http://localhost:5173", LogLevel: "info", LogFormat: "json", DefaultMode: "paper", Venue: "testnet"}
 	if c.KeyEncryptionKey != testKEK {
 		t.Fatal("key encryption key not loaded")
 	}
@@ -54,6 +54,12 @@ func TestLoadOverridesAndErrors(t *testing.T) {
 			m["MAKERBOOK_BOOTSTRAP_PASSWORD"] = "pw"
 		}, ""},
 		{"missing db", func(m map[string]string) { delete(m, "MAKERBOOK_DATABASE_URL") }, "DATABASE_URL"},
+		{"mainnet without allow", func(m map[string]string) { m["MAKERBOOK_VENUE"] = "mainnet" }, "MAKERBOOK_ALLOW_MAINNET=1"},
+		{"mainnet allow not 1", func(m map[string]string) {
+			m["MAKERBOOK_VENUE"] = "mainnet"
+			m["MAKERBOOK_ALLOW_MAINNET"] = "true"
+		}, "MAKERBOOK_ALLOW_MAINNET=1"},
+		{"bad venue", func(m map[string]string) { m["MAKERBOOK_VENUE"] = "prod" }, "testnet or mainnet"},
 		{"missing jwt", func(m map[string]string) { delete(m, "MAKERBOOK_JWT_SECRET") }, "JWT_SECRET is required"},
 		{"short jwt", func(m map[string]string) { m["MAKERBOOK_JWT_SECRET"] = "short" }, "at least 32"},
 		{"missing kek", func(m map[string]string) { delete(m, "MAKERBOOK_KEY_ENCRYPTION_KEY") }, "KEY_ENCRYPTION_KEY is required"},
@@ -93,6 +99,32 @@ func TestStringRedacts(t *testing.T) {
 	for _, s := range []string{fmt.Sprint(c), fmt.Sprintf("%#v", c), fmt.Sprintf("%+v", c)} {
 		if strings.Contains(s, testJWT) || strings.Contains(s, "hunter2") || strings.Contains(s, "pw@h") || strings.Contains(s, testKEK) {
 			t.Fatalf("secret leaked: %s", s)
+		}
+	}
+}
+
+func TestIsMainnet(t *testing.T) {
+	if (Config{Venue: VenueTestnet}).IsMainnet() || (Config{}).IsMainnet() || !(Config{Venue: VenueMainnet}).IsMainnet() {
+		t.Fatal("IsMainnet")
+	}
+}
+
+func TestVenueOptIn(t *testing.T) {
+	tests := []struct {
+		venue, allow, want string
+	}{
+		{"", "", VenueTestnet},
+		{"testnet", "", VenueTestnet},
+		{"", "1", VenueTestnet},
+		{"mainnet", "1", VenueMainnet},
+	}
+	for _, tt := range tests {
+		c, err := Load(env(map[string]string{
+			"MAKERBOOK_DATABASE_URL": "postgres://x", "MAKERBOOK_JWT_SECRET": testJWT, "MAKERBOOK_KEY_ENCRYPTION_KEY": testKEK,
+			"MAKERBOOK_VENUE": tt.venue, "MAKERBOOK_ALLOW_MAINNET": tt.allow,
+		}))
+		if err != nil || c.Venue != tt.want {
+			t.Fatalf("%+v: venue %q err %v", tt, c.Venue, err)
 		}
 	}
 }
