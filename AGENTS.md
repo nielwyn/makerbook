@@ -17,7 +17,7 @@ Never read other step files, README.md, DISPATCH.md. Read existing source only w
 - Never edit proto/engine.proto, api/migrations/*.sql, contracts/*. Need a change → Stop. (Step 08a adds api/migrations/embed.go.)
 - Names/signatures exactly as in 00 naming, contracts, step Interfaces.
 - Out-of-scope items → report as follow-ups.
-- Safety: money never float · live never default · no real keys anywhere · trading endpoints testnet only · no code path that moves funds out (withdraw/transfer).
+- Safety: money never float · live never default · no real keys anywhere · trading endpoints testnet only, except the approved mainnet venue (2026-12-20: trend_vol/BTCUSDT, compiled 25 USDT cap, double env opt-in; mainnet trading hosts only in engine/crates/market/src/binance/venue.rs) · no code path that moves funds out (withdraw/transfer).
 
 ## Loop (each task, in order)
 implement → fast check (01 §11) → fix until green → next. Tests alongside code; ≥1 test per public fn in Interfaces.

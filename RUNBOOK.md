@@ -103,3 +103,69 @@ the DB and in every backup are unreadable) and the ntfy topic. Keep one offline 
 | Strategy start "no testnet credentials" | No key in Settings, or the engine restarted before the API pushed it: wait 10 s, retry. |
 | `make up` (normal stack) fails | `.env` only holds testnet keys now; run `make env` into a fresh file or use staging. |
 | No phone alerts | `MAKERBOOK_NTFY_TOPIC` empty, or phone not subscribed; send a test from Grafana. |
+
+## 9. Prod (real money)
+Approved 2026-12-20 ("yes, approve real money with $25 cap"). Binance spot **mainnet**, compose
+project `makerbook-prod`: UI http://localhost:3200, API http://localhost:8280/api/health
+(`"venue":"mainnet"`), Grafana http://localhost:3201, Prometheus http://localhost:9290. Own DB
+volume (`makerbook-prod_pgdata`). Staging/testnet are untouched. Every page shows a red
+**MAINNET — REAL MONEY** banner.
+
+Compiled limits (the engine enforces them; the API repeats them with friendly errors):
+- Live only `trend_vol` on `BTCUSDT`, one live strategy at a time, `initial_quote_balance` ≤ 25.
+- At most **25 USDT at risk** across all strategies: position value at the last close + open buy
+  orders + the new buy. A buy above that is refused (`risk_rejected`, "mainnet cap"). Sells
+  (exits) are always allowed. `MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE` in `.env.prod` can only lower it.
+- The bot never uses more than its own allocation, even if the account holds more. Still: keep only
+  about 30 USDT on the account.
+- Paper strategies work as usual on this stack.
+
+### 1. Create the Binance API key (on www.binance.com, logged in, 2FA on)
+1. Profile → API Management → Create API → "System generated" (HMAC). Label e.g. `makerbook`.
+2. Edit restrictions: **Enable Reading** + **Enable Spot & Margin Trading** only. Withdrawals OFF,
+   Margin OFF, Futures OFF, Universal Transfer OFF, Options OFF.
+3. **Restrict access to trusted IPs only**: add this machine's public IP (`curl -s ifconfig.me`).
+   Without it the engine refuses the key. If your home IP changes, the key stops working: the
+   hourly check fails → engine halts + `[PROD]` alert; add the new IP on Binance, then save the key
+   again in Settings.
+4. Profile → Settings / Dashboard: **turn OFF "Using BNB to pay for fees"** (fees then come out of
+   BTC/USDT, which the bot accounts for).
+5. Copy key + secret straight into the prod UI (step 3 below). Never into a file, chat or terminal.
+
+### 2. Start prod
+1. `make prod-env` (once): writes `.env.prod` with fresh secrets, `MAKERBOOK_VENUE=mainnet`,
+   `MAKERBOOK_ALLOW_MAINNET=1`, the ntfy topic from `.env.staging` (alerts titled `[PROD] …`).
+   No exchange keys. Back it up offline like `.env.staging` (section 5).
+2. `make prod-up` (builds `:prod` images; one at a time with `nice` if memory is tight).
+3. Check http://localhost:8280/api/health shows `"venue":"mainnet"` and the UI shows the banner.
+   Log in with `MAKERBOOK_BOOTSTRAP_EMAIL` / `_PASSWORD` from `.env.prod`.
+
+### 3. Enter the key
+Settings → Exchange credentials → label + key + secret → Save. The engine calls Binance's
+read-only key-permission endpoint and refuses (key not saved, reason shown) unless: withdrawals off,
+internal/universal transfer off, margin off, futures off, spot trading on, IP-restricted. It re-checks
+every hour; a failure halts trading and sends an "Engine halted" `[PROD]` alert.
+
+### 4. Start trend_vol with ≤ 25 USDT
+Strategies → New: kind `trend_vol`, symbol `BTCUSDT`, interval `1d`, mode `live`, params as the paper
+trial (sma 50, target_vol 0.4, vol_lookback 30, band 0.10), initial quote balance **≤ 25**, risk
+limits small (e.g. max order 25, max position 25). Save → Start. Watch Orders/Fills.
+It trades at most once a day (daily close, UTC). Expect long periods with no order.
+
+### 5. Kill switch
+HALT (top bar) cancels open orders and stops the strategy, exactly as in section 3. Last resort
+(UI/engine down): on www.binance.com → Orders → Open orders → cancel; and delete the API key.
+
+### 6. Stop and take the money out (manually, on www.binance.com)
+The bot cannot move funds and never will. To stop for good:
+1. UI: stop the strategy (cancel open orders) or HALT.
+2. Optional: on www.binance.com Spot → BTC/USDT, sell the BTC yourself.
+3. API Management → delete the `makerbook` key.
+4. `make prod-backup` (keeps the trade history), then `make prod-down`.
+5. Withdraw from Wallet → Spot → Withdraw (with 2FA) as you normally would.
+
+### Prod files
+- Backups: `make prod-backup` → `backups/makerbook-prod-*.dump` (needs `.env.prod`'s
+  `MAKERBOOK_KEY_ENCRYPTION_KEY` to read the stored key; deleting the key on Binance makes it useless).
+- Logs: `docker logs makerbook-prod-engine-1 --since 30m` (keys never logged).
+- Anything beyond this approval (more money, other strategies/symbols) needs a new approval.

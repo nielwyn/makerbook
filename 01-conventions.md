@@ -82,7 +82,8 @@
 ## §9 Config, secrets, safety
 - Env vars MAKERBOOK_* per C8; new vars only if the step names them.
 - Default mode paper. Live = engine `--live` AND MAKERBOOK_LIVE_ENABLED=true, else MODE_LIVE refused.
-- Trading host testnet.binance.vision only; trading client rejects any other host at construction. No mainnet trading in this plan. Market-data endpoints (public WS/REST, data.binance.vision) may be mainnet.
+- Trading host testnet.binance.vision only; trading client rejects any other host at construction. Market-data endpoints (public WS/REST, data.binance.vision) may be mainnet.
+- Approved exception (2026-12-20, "yes, approve real money with $25 cap"): Binance spot mainnet trading ONLY via `engine/crates/market/src/binance/venue.rs` (the one module naming the mainnet trading hosts), only with MAKERBOOK_VENUE=mainnet AND MAKERBOOK_ALLOW_MAINNET=1, only trend_vol on BTCUSDT, one live strategy, compiled cap 25 USDT at risk (engine/bin/engine/src/mainnet.rs), key must pass the apiRestrictions check (no withdrawals/transfers/margin/futures, IP-restricted). Anything beyond needs a new approval.
 - No code path, method, endpoint or RPC moves funds out (withdraw/transfer). Keys trade-only.
 - Secrets never in logs, errors, Debug, fixtures, commits, UI. Secret-holding types: manual Debug printing "***".
 - .env gitignored; only .env.example (placeholders) committed.
@@ -90,7 +91,11 @@
   ```
   git diff | grep -nE '\b(f32|f64|float32|float64|parseFloat)\b'
   git diff | grep -nE 'api\.binance\.com/api/v3/(order|account)'
+  # mainnet hosts: allowed only in the venue module; any hit elsewhere must be justified or removed
+  git diff -- . ':(exclude)engine/crates/market/src/binance/venue.rs' | grep -nE '^\+.*(api|stream|ws-api)\.binance\.com'
   git diff -- '*.rs' '*.go' '*.ts' '*.svelte' | grep -niE 'withdraw|transfer'
+  # same, minus the read-only key-permission flags and the user warnings (expected hits):
+  git diff -- '*.rs' '*.go' '*.ts' '*.svelte' | grep -niE 'withdraw|transfer' | grep -viE 'enable_?withdrawals|enable_?internal_?transfer|permits_?universal_?transfer|withdrawals must be off|no withdrawals|universal/internal transfer permissions'
   git diff | grep -nE '(api_?key|secret)\s*[:=]\s*"[A-Za-z0-9]{16,}'
   ```
 

@@ -17,7 +17,7 @@ CredentialIn {exchange,label,api_key,api_secret}       // testnet always true
 ```
 Routes (method path: body → response; notes)
 - POST /api/auth/login: {email,password} → {token,expires_ms}; 401 same msg for unknown user/wrong pw
-- GET /api/health: → {status:"ok",engine:EngineStatus}; no auth
+- GET /api/health: → {status:"ok",engine:EngineStatus,venue:"testnet"|"mainnet"}; no auth (venue added 2026-12-20 for the UI real-money banner, approved mainnet scope)
 - GET /api/status: → EngineStatus
 - GET /api/strategies: → {items:[Strategy]}
 - POST /api/strategies: StrategyIn → Strategy 201; 400 on invalid params/risk
