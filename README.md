@@ -2,36 +2,7 @@
 BTC/USDT trading bot: Rust engine (market data, indicators, strategies, risk, execution, backtest) · Go API (net/http, goose, pgxpool + sqlc, only DB writer) · SvelteKit UI · PostgreSQL. Paper mode by default; live = Binance testnet, opt-in. Not financial advice.
 
 ## Overview
-```mermaid
-flowchart LR
-    you(["You (browser)"])
-
-    subgraph stack["docker compose"]
-        web["Web UI<br/>SvelteKit · :3000"]
-        api["API · Go<br/>login, strategies, orders,<br/>backtests, credentials"]
-        db[("PostgreSQL<br/>orders · fills · positions<br/>candles · backtests")]
-        subgraph engine["Engine · Rust"]
-            md["Market data<br/>book · candles"]
-            strat["Strategies<br/>DCA · EMA×RSI"]
-            risk["Risk checks<br/>+ kill switch"]
-            exec["Executor<br/>paper (default) · live (opt-in)"]
-            bt["Backtester"]
-            md --> strat --> risk --> exec
-        end
-        prom["Prometheus"] --> graf["Grafana<br/>dashboard + alerts"]
-    end
-
-    pub["Binance public data<br/>prices (read-only)"]
-    testnet["Binance TESTNET<br/>orders (fake money)"]
-
-    you --> web -->|HTTP + WebSocket| api
-    api -->|only writer| db
-    api <-->|gRPC: commands + events| engine
-    pub --> md
-    exec -->|live only| testnet
-    prom -. metrics .-> api
-    prom -. metrics .-> engine
-```
+<img src="docs/overview.svg" alt="makerbook overview" width="100%">
 
 Agents: start at AGENTS.md. Dispatcher: DISPATCH.md.
 

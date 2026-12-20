@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 930" width="1000" height="930" font-family="Helvetica, Arial, sans-serif">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#334155"/></marker>
+<marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="930" fill="#ffffff"/>
+<rect x="30" y="115" width="940" height="650" rx="18" fill="#f8fafc" stroke="#94a3b8" stroke-width="2" stroke-dasharray="10 7"/>
+<text x="320" y="145" text-anchor="start" font-size="18" fill="#64748b">docker compose</text>
+<rect x="50" y="480" width="900" height="265" rx="16" fill="#fff7ed" stroke="#ea580c" stroke-width="2"/>
+<text x="70" y="512" font-size="22" font-weight="bold" fill="#9a3412">Engine · Rust</text>
+<rect x="60" y="20" width="240" height="60" rx="12" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+<text x="180.0" y="58.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">You (browser)</text>
+<rect x="60" y="165" width="240" height="90" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="180.0" y="206.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Web UI</text>
+<text x="180.0" y="230.0" text-anchor="middle" font-size="18" fill="#334155">SvelteKit · :3000</text>
+<rect x="420" y="155" width="280" height="110" rx="12" fill="#e0f2fe" stroke="#0369a1" stroke-width="2"/>
+<text x="560.0" y="194.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">API · Go</text>
+<text x="560.0" y="218.0" text-anchor="middle" font-size="18" fill="#334155">login, strategies, orders,</text>
+<text x="560.0" y="242.0" text-anchor="middle" font-size="18" fill="#334155">backtests, credentials</text>
+<rect x="760" y="165" width="180" height="80" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="850.0" y="201.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Grafana</text>
+<text x="850.0" y="225.0" text-anchor="middle" font-size="18" fill="#334155">dashboard + alerts</text>
+<rect x="760" y="300" width="180" height="60" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="850.0" y="338.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Prometheus</text>
+<rect x="60" y="300" width="270" height="110" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="195.0" y="339.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">PostgreSQL</text>
+<text x="195.0" y="363.0" text-anchor="middle" font-size="18" fill="#334155">orders · fills · positions</text>
+<text x="195.0" y="387.0" text-anchor="middle" font-size="18" fill="#334155">candles · backtests</text>
+<rect x="75" y="540" width="190" height="90" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="170.0" y="581.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Market data</text>
+<text x="170.0" y="605.0" text-anchor="middle" font-size="18" fill="#334155">book · candles</text>
+<rect x="298" y="540" width="190" height="90" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="393.0" y="581.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Strategies</text>
+<text x="393.0" y="605.0" text-anchor="middle" font-size="18" fill="#334155">DCA · EMA×RSI</text>
+<rect x="521" y="540" width="190" height="90" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="616.0" y="581.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Risk checks</text>
+<text x="616.0" y="605.0" text-anchor="middle" font-size="18" fill="#334155">+ kill switch</text>
+<rect x="744" y="530" width="190" height="110" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="839.0" y="569.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Executor</text>
+<text x="839.0" y="593.0" text-anchor="middle" font-size="18" fill="#334155">paper (default)</text>
+<text x="839.0" y="617.0" text-anchor="middle" font-size="18" fill="#334155">live (opt-in)</text>
+<rect x="298" y="662" width="190" height="60" rx="12" fill="#ffffff" stroke="#334155" stroke-width="2"/>
+<text x="393.0" y="700.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Backtester</text>
+<rect x="60" y="810" width="300" height="90" rx="12" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+<text x="210.0" y="851.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Binance public data</text>
+<text x="210.0" y="875.0" text-anchor="middle" font-size="18" fill="#334155">prices (read-only)</text>
+<rect x="620" y="810" width="320" height="90" rx="12" fill="#fef9c3" stroke="#a16207" stroke-width="2"/>
+<text x="780.0" y="851.0" text-anchor="middle" font-size="22" font-weight="bold" fill="#0f172a">Binance TESTNET</text>
+<text x="780.0" y="875.0" text-anchor="middle" font-size="18" fill="#334155">orders (fake money)</text>
+<path d="M180,80 L180,163" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<path d="M300,210 L418,210" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="360" y="198" text-anchor="middle" font-size="18" fill="#1e293b">HTTP</text>
+<text x="360" y="236" text-anchor="middle" font-size="18" fill="#1e293b">+ WebSocket</text>
+<path d="M450,267 L450,355 L332,355" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="460" y="340" text-anchor="start" font-size="18" fill="#1e293b">only writer</text>
+<path d="M590,267 L590,478" fill="none" stroke="#334155" stroke-width="2.5" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="602" y="410" text-anchor="start" font-size="18" fill="#1e293b">gRPC</text>
+<text x="602" y="434" text-anchor="start" font-size="18" fill="#1e293b">commands + events</text>
+<path d="M265,585 L296,585" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<path d="M488,585 L519,585" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<path d="M711,585 L742,585" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<path d="M850,298 L850,247" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<path d="M760,330 L730,330 L730,215 L702,215" fill="none" stroke="#64748b" stroke-width="2.5" stroke-dasharray="8 6" marker-end="url(#g)"/>
+<text x="738" y="282" text-anchor="start" font-size="18" fill="#475569">metrics</text>
+<path d="M850,360 L850,478" fill="none" stroke="#64748b" stroke-width="2.5" stroke-dasharray="8 6" marker-end="url(#g)"/>
+<text x="860" y="430" text-anchor="start" font-size="18" fill="#475569">metrics</text>
+<path d="M170.0,808 L170.0,632" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<path d="M839.0,642 L839.0,808" fill="none" stroke="#334155" stroke-width="2.5" marker-end="url(#a)"/>
+<text x="851.0" y="796" text-anchor="start" font-size="18" fill="#1e293b">live only</text>
+</svg>
