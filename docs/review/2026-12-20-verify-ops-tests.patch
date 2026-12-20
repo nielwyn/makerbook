@@ -1,0 +1,361 @@
+diff --git a/engine/crates/exec/tests/live_fake.rs b/engine/crates/exec/tests/live_fake.rs
+index acf1854..6b503f6 100644
+--- a/engine/crates/exec/tests/live_fake.rs
++++ b/engine/crates/exec/tests/live_fake.rs
+@@ -30,6 +30,10 @@ struct State {
+     places: usize,
+     cancels: usize,
+     next_id: u64,
++    /// verify-ops: cancels return 429 RateLimited while this is > 0 (decremented per call).
++    rate_limited_cancels: usize,
++    /// verify-ops: errors returned (front first) by the next cancels.
++    cancel_errors: Vec<ExchangeError>,
+ }
+ 
+ #[derive(Default)]
+@@ -136,6 +140,13 @@ impl Exchange for FakeExchange {
+     async fn cancel_order(&self, _: &Symbol, id: &ClientOrderId) -> Result<Order, ExchangeError> {
+         let mut s = self.s.lock().unwrap();
+         s.cancels += 1;
++        if !s.cancel_errors.is_empty() {
++            return Err(s.cancel_errors.remove(0));
++        }
++        if s.rate_limited_cancels > 0 {
++            s.rate_limited_cancels -= 1;
++            return Err(ExchangeError::RateLimited { retry_after_ms: Some(1_000) });
++        }
+         match s.orders.get_mut(id) {
+             Some(o) if o.status.is_open() => {
+                 o.status = OrderStatus::Canceled;
+@@ -500,3 +511,83 @@ async fn unowned_lists_leftover_orders_with_their_fills_until_claimed() {
+     assert_eq!(u[0].0.client_order_id, a.client_order_id);
+     live.shutdown().await;
+ }
++
++
++// ---------------------------------------------------------------- verify-ops (test-only)
++
++/// Item 7/12: a 429 on the cancel during halt (cancel_all) is logged and dropped: the order
++/// stays open on the exchange, cancel_all reports 0 canceled, and nothing retries it — not
++/// even the next periodic reconcile.
++#[tokio::test]
++async fn verify_ops_halt_cancel_under_rate_limit_leaves_order_open() {
++    let ex = Arc::new(FakeExchange::default());
++    let kill = KillSwitch::new();
++    let live = start(Arc::clone(&ex), kill.clone()).await;
++    let r = req(1, dec!(40000));
++    live.submit(r.clone()).await.unwrap();
++    ex.s.lock().unwrap().rate_limited_cancels = 1;
++    kill.halt();
++    let canceled = live.cancel_all().await.unwrap();
++    // Reconcile while halted (what the 60 s loop does) must not re-issue the cancel.
++    live.reconcile().await.unwrap();
++    let remote = ex.order(&r.client_order_id);
++    let cancels = ex.s.lock().unwrap().cancels;
++    eprintln!(
++        "verify-ops: cancel_all returned {} orders, remote status {}, cancel calls {}, local open {}",
++        canceled.len(),
++        remote.status,
++        cancels,
++        live.open_orders().await.unwrap().len()
++    );
++    live.shutdown().await;
++    assert!(
++        remote.status != OrderStatus::New,
++        "GAP: after halt + 429 on cancel the order is still {} on the exchange ({} cancel call(s), no retry)",
++        remote.status,
++        cancels
++    );
++}
++
++/// Item 7: a 429 with Retry-After on submit does not stop the next exchange call: the very
++/// next submit goes straight to place_order (no shared back-off / governor).
++#[tokio::test]
++async fn verify_ops_no_backoff_after_rate_limit() {
++    let ex = Arc::new(FakeExchange::default());
++    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
++    // Simulate: cancel got 429 Retry-After 1 s; immediately submit again.
++    ex.s.lock().unwrap().rate_limited_cancels = 1;
++    let r1 = req(1, dec!(40000));
++    live.submit(r1.clone()).await.unwrap();
++    let _ = live.cancel(&btc(), &r1.client_order_id).await;
++    let before = ex.s.lock().unwrap().places;
++    live.submit(req(2, dec!(40000))).await.unwrap();
++    let after = ex.s.lock().unwrap().places;
++    live.shutdown().await;
++    assert_eq!(
++        after,
++        before,
++        "GAP: place_order was called {} time(s) inside the Retry-After window",
++        after - before
++    );
++}
++
++/// Item 9/12: a -1021 (clock skew) on the halt cancel is classified "already gone"
++/// (Rejected -> NotOpen) and silently skipped: no warning, order stays open.
++#[tokio::test]
++async fn verify_ops_halt_cancel_minus_1021_silently_skipped() {
++    let ex = Arc::new(FakeExchange::default());
++    let kill = KillSwitch::new();
++    let live = start(Arc::clone(&ex), kill.clone()).await;
++    let r = req(1, dec!(40000));
++    live.submit(r.clone()).await.unwrap();
++    ex.s.lock().unwrap().cancel_errors.push(ExchangeError::Rejected {
++        code: -1021,
++        message: "Timestamp for this request is outside of the recvWindow.".into(),
++    });
++    kill.halt();
++    let canceled = live.cancel_all().await.unwrap();
++    let remote = ex.order(&r.client_order_id);
++    eprintln!("verify-ops: -1021 on halt cancel: cancel_all {} orders, remote {}", canceled.len(), remote.status);
++    live.shutdown().await;
++    assert!(remote.status != OrderStatus::New, "GAP: order still {} after halt (-1021 on cancel)", remote.status);
++}
+diff --git a/engine/crates/market/src/binance/trade.rs b/engine/crates/market/src/binance/trade.rs
+index c7774d7..eab5b56 100644
+--- a/engine/crates/market/src/binance/trade.rs
++++ b/engine/crates/market/src/binance/trade.rs
+@@ -986,4 +986,50 @@ pub(crate) mod tests {
+         assert!(reqs[1].starts_with("GET /api/v3/myTrades?symbol=BTCUSDT&startTime="));
+         assert!(reqs[2].starts_with("GET /api/v3/order?symbol=BTCUSDT&orderId=31&"));
+     }
++
++    // ------------------------------------------------------------ verify-ops (test-only)
++
++    /// Item 9: a -1021 on a cancel is surfaced as an error (no automatic re-sign + retry);
++    /// the offset is invalidated so the *next* call resyncs.
++    #[tokio::test]
++    async fn verify_ops_cancel_minus_1021_is_not_retried() {
++        let s = stub(vec![
++            Reply {
++                delay_ms: 0,
++                status: 400,
++                body: r#"{"code":-1021,"msg":"Timestamp for this request is outside of the recvWindow."}"#.into(),
++            },
++            ok(ORDER_FULL),
++        ])
++        .await;
++        let c = client(&s.url, 2_000);
++        let r = c.cancel_order(&req().symbol, &req().client_order_id).await;
++        let n = s.requests.lock().unwrap().len();
++        eprintln!("verify-ops: cancel after -1021 -> {:?}, exchange calls {n}", r.as_ref().map(|o| o.status));
++        assert!(c.time.current().is_none(), "offset must be invalidated");
++        assert!(r.is_ok(), "GAP: cancel failed on -1021 and was not retried ({n} call)");
++    }
++
++    /// Item 7: after a 429 with Retry-After the client sends the next signed request at once
++    /// (no shared back-off). Also: the used-weight header is never read.
++    #[tokio::test]
++    async fn verify_ops_429_does_not_gate_next_request() {
++        let s = stub(vec![
++            Reply {
++                delay_ms: 0,
++                status: 429,
++                body: r#"{"code":-1003,"msg":"Too many requests"}"#.into(),
++            },
++            ok("[]"),
++        ])
++        .await;
++        let c = client(&s.url, 2_000);
++        let e = c.place_order(&req()).await.unwrap_err();
++        let t = Instant::now();
++        let next = c.open_orders(&req().symbol).await;
++        let n = s.requests.lock().unwrap().len();
++        eprintln!("verify-ops: after {e:?}, next call {:?} sent after {:?}, calls {n}", next.as_ref().map(Vec::len), t.elapsed());
++        assert!(next.is_err() && n == 1, "GAP: request #{n} went out {:?} after a 429", t.elapsed());
++    }
++
+ }
+diff --git a/engine/crates/risk/tests/verify_ops.rs b/engine/crates/risk/tests/verify_ops.rs
+new file mode 100644
+index 0000000..9408683
+--- /dev/null
++++ b/engine/crates/risk/tests/verify_ops.rs
+@@ -0,0 +1,122 @@
++//! verify-ops (test-only): risk behaviour on fee dust, order rate and daily-loss reset.
++use makerbook_domain::{
++    BookLevel, ClientOrderId, FeeSchedule, Mode, Position, RiskLimits, Side, Signal, SignalSize,
++    StrategyId, Symbol, SymbolRules, TopOfBook, Urgency,
++};
++use makerbook_risk::{KillSwitch, RejectCode, RiskInput, RiskManager};
++use rust_decimal_macros::dec;
++
++fn btc() -> Symbol {
++    Symbol::parse("BTCUSDT").unwrap()
++}
++
++fn sid() -> StrategyId {
++    "00000000-0000-0000-0000-000000000001".parse().unwrap()
++}
++
++fn limits() -> RiskLimits {
++    RiskLimits {
++        max_order_quote: dec!(200),
++        max_position_quote: dec!(400),
++        max_daily_loss_quote: dec!(10),
++        max_drawdown_pct: dec!(50),
++        max_open_orders: 1,
++    }
++}
++
++fn fees() -> FeeSchedule {
++    FeeSchedule { maker_bps: dec!(10), taker_bps: dec!(10) }
++}
++
++fn rules() -> SymbolRules {
++    SymbolRules::new(btc(), dec!(0.01), dec!(0.00001), dec!(0.00001), dec!(5)).unwrap()
++}
++
++fn tob() -> TopOfBook {
++    TopOfBook {
++        symbol: btc(),
++        bid: BookLevel { price: dec!(100000), qty: dec!(1) },
++        ask: BookLevel { price: dec!(100000.01), qty: dec!(1) },
++        ts_ms: 0,
++    }
++}
++
++fn sig(side: Side, size: SignalSize) -> Signal {
++    Signal {
++        strategy_id: sid(),
++        symbol: btc(),
++        side,
++        size,
++        limit_price: None,
++        urgency: Urgency::Urgent,
++        reason: "t".into(),
++        ts_ms: 0,
++    }
++}
++
++/// Item 8: closing a sub-step BTC dust position is rejected forever.
++#[test]
++fn verify_ops_dust_close_rejected() {
++    let rm = RiskManager::new(limits(), fees(), KillSwitch::new(), dec!(1000), 0).unwrap();
++    let (rules, tob) = (rules(), tob());
++    let mut pos = Position::flat(sid(), btc(), 0);
++    pos.qty = dec!(0.00000877);
++    let s = sig(Side::Sell, SignalSize::ClosePosition);
++    let input = RiskInput {
++        signal: &s,
++        position: &pos,
++        quote_available: dec!(1000),
++        open_orders: 0,
++        top_of_book: Some(&tob),
++        mark_price: dec!(100000),
++        rules: &rules,
++    };
++    let r = rm.check(&input, ClientOrderId::new_random(), Mode::Live, 0);
++    eprintln!("verify-ops: close dust -> {r:?}");
++    assert_eq!(r.unwrap_err().code, RejectCode::BelowMinimum);
++}
++
++/// Item 12: no order-rate cap. Market orders fill at once (open_orders stays 0), so
++/// max_open_orders never bounds the number of orders sent.
++#[test]
++fn verify_ops_no_order_rate_limit() {
++    let rm = RiskManager::new(limits(), fees(), KillSwitch::new(), dec!(1000), 0).unwrap();
++    let (rules, tob) = (rules(), tob());
++    let flat = Position::flat(sid(), btc(), 0);
++    let mut held = flat.clone();
++    held.qty = dec!(0.001);
++    let mut ok = 0;
++    for i in 0..1000 {
++        let (s, p) = if i % 2 == 0 {
++            (sig(Side::Buy, SignalSize::QuoteAmount(dec!(100))), &flat)
++        } else {
++            (sig(Side::Sell, SignalSize::ClosePosition), &held)
++        };
++        let input = RiskInput {
++            signal: &s,
++            position: p,
++            quote_available: dec!(1000),
++            open_orders: 0,
++            top_of_book: Some(&tob),
++            mark_price: dec!(100000),
++            rules: &rules,
++        };
++        if rm.check(&input, ClientOrderId::new_random(), Mode::Live, 0).is_ok() {
++            ok += 1;
++        }
++    }
++    eprintln!("verify-ops: {ok}/1000 back-to-back orders accepted at the same ts");
++    assert!(ok < 1000, "GAP: no order-rate breaker ({ok} accepted in one ms)");
++}
++
++/// Item 12: the daily-loss budget belongs to one RiskManager: a fresh one (strategy or
++/// engine restart, same UTC day) counts loss from the current equity again.
++#[test]
++fn verify_ops_daily_loss_resets_on_restart() {
++    let mut rm = RiskManager::new(limits(), fees(), KillSwitch::new(), dec!(1000), 0).unwrap();
++    assert!(rm.on_mark(dec!(992), 1_000).is_none()); // lost 8 of 10
++    let mut rm2 = RiskManager::new(limits(), fees(), KillSwitch::new(), dec!(992), 2_000).unwrap();
++    let b = rm2.on_mark(dec!(984), 3_000); // 16 lost today
++    eprintln!("verify-ops: after restart, 16 lost same day -> breach {b:?}");
++    assert!(b.is_some(), "GAP: daily loss 16 > 10 not detected after restart");
++}
+diff --git a/engine/crates/strategy/src/ema_cross_rsi.rs b/engine/crates/strategy/src/ema_cross_rsi.rs
+index d0a24dc..43f3e97 100644
+--- a/engine/crates/strategy/src/ema_cross_rsi.rs
++++ b/engine/crates/strategy/src/ema_cross_rsi.rs
+@@ -313,4 +313,60 @@ mod tests {
+             assert!(s.on_candle(&candle(i as i64, *c), &ctx).is_empty());
+         }
+     }
++
++    /// verify-ops item 8: live Binance charges the buy fee in BTC, so after a ClosePosition
++    /// sell (rounded down to step) a sub-step dust qty remains. The strategy treats that as
++    /// "holding": it never buys again (sells of dust are rejected BelowMinimum by risk).
++    #[test]
++    fn verify_ops_btc_fee_dust_blocks_rebuy() {
++        use makerbook_domain::{ClientOrderId, Fill, Liquidity, Mode};
++        let fill = |side, qty, fee, asset: &str| Fill {
++            fill_id: "1".into(),
++            client_order_id: ClientOrderId::parse("mb1").unwrap(),
++            strategy_id: None,
++            symbol: btc(),
++            side,
++            price: dec!(1000),
++            qty,
++            fee,
++            fee_asset: asset.into(),
++            liquidity: Liquidity::Maker,
++            mode: Mode::Live,
++            ts_ms: 1,
++        };
++        // Buy 0.00123 BTC, 0.1 % fee taken in BTC (Binance default without BNB).
++        let mut pos = flat();
++        pos.apply_fill(&fill(Side::Buy, dec!(0.00123), dec!(0.00000123), "BTC")).unwrap();
++        // Sell what the 0.00001 step allows (risk ClosePosition rounds down).
++        let step = dec!(0.00001);
++        let sellable = (pos.qty / step).floor() * step;
++        pos.apply_fill(&fill(Side::Sell, sellable, dec!(0.1), "USDT")).unwrap();
++        let dust = pos.clone();
++        eprintln!("verify-ops: dust after round trip = {} BTC, is_flat = {}", dust.qty, dust.is_flat());
++
++        let run = |after_sell: &Position| {
++            let mut s = EmaCrossRsi::new(sid(), btc(), Interval::H1, params(dec!(99), dec!(100))).unwrap();
++            let mut p = flat();
++            let mut buys = 0;
++            let closes: Vec<Decimal> = rise_then_fall().into_iter().chain(rise_then_fall()).chain(rise_then_fall()).collect();
++            for (i, c) in closes.iter().enumerate() {
++                let ctx = StrategyContext { position: &p, quote_balance: dec!(1000), top_of_book: None, open_orders: 0 };
++                for sig in s.on_candle(&candle(i as i64, *c), &ctx) {
++                    match sig.side {
++                        Side::Buy => { buys += 1; p = holding(); }
++                        // A dust sell is rejected by risk (BelowMinimum): position unchanged.
++                        Side::Sell if p.qty < step => {}
++                        Side::Sell => p = after_sell.clone(),
++                    }
++                }
++            }
++            buys
++        };
++        let clean = run(&flat());
++        let with_dust = run(&dust);
++        eprintln!("verify-ops: buys with clean exit = {clean}, with BTC-fee dust = {with_dust}");
++        assert!(dust.qty > Decimal::ZERO && dust.qty < step);
++        assert_eq!(with_dust, clean, "GAP: dust {} BTC stops re-entry ({with_dust} buys vs {clean})", dust.qty);
++    }
++
+ }
