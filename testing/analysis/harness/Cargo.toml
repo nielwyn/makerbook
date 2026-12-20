@@ -1,0 +1,17 @@
+[package]
+name = "bt-harness"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+makerbook-backtest = { path = "../../../engine/crates/backtest" }
+makerbook-domain = { path = "../../../engine/crates/domain" }
+makerbook-strategy = { path = "../../../engine/crates/strategy" }
+rust_decimal = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = false
