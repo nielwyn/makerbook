@@ -312,6 +312,16 @@ impl pb::engine_service_server::EngineService for EngineGrpc {
         request: Request<pb::SetExchangeCredentialsRequest>,
     ) -> Result<Response<pb::SetExchangeCredentialsResponse>, Status> {
         self.engine.set_credentials(request.get_ref()).await?;
+        // C4 §4: watch orders left by an earlier run without waiting for a live strategy.
+        let engine = Arc::clone(&self.engine);
+        tokio::spawn(async move {
+            if let Err(e) = engine.warm_live().await {
+                tracing::warn!(
+                    error = e.message(),
+                    "live warm-up failed; retried on next live start"
+                );
+            }
+        });
         Ok(Response::new(pb::SetExchangeCredentialsResponse {}))
     }
 }

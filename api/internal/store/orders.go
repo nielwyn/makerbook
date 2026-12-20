@@ -159,20 +159,18 @@ func applyPosition(ctx context.Context, q *db.Queries, p Position) (bool, error)
 	return n == 1, nil
 }
 
-// OpenClientOrderIDs returns the client_order_ids of the strategy's orders with an open
-// status (IsOpenStatus), sorted. Sent as StartStrategy owned_client_order_ids for live starts.
-func (s *Store) OpenClientOrderIDs(ctx context.Context, strategyID uuid.UUID) ([]string, error) {
+// OwnedClientOrderIDs returns, sorted, the client_order_ids a live start hands the engine as
+// StartStrategy owned_client_order_ids (C4 §4): the strategy's open orders, plus its orders
+// with a fill newer than the stored position (fills recorded while no strategy owned them).
+func (s *Store) OwnedClientOrderIDs(ctx context.Context, strategyID uuid.UUID) ([]string, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
-	rows, err := s.q.ListOpenClientOrderIDs(ctx, uuid.NullUUID{UUID: strategyID, Valid: true})
+	ids, err := s.q.ListOwnedClientOrderIDs(ctx, uuid.NullUUID{UUID: strategyID, Valid: true})
 	if err != nil {
-		return nil, mapErr("list open client order ids", err)
+		return nil, mapErr("list owned client order ids", err)
 	}
-	ids := make([]string, 0, len(rows))
-	for _, r := range rows {
-		if IsOpenStatus(r.Status) {
-			ids = append(ids, r.ClientOrderID)
-		}
+	if ids == nil {
+		ids = []string{}
 	}
 	return ids, nil
 }

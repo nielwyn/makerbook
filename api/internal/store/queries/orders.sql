@@ -25,10 +25,22 @@ SELECT client_order_id FROM orders
 WHERE status IN ('pending_new', 'new', 'partially_filled')
 ORDER BY client_order_id;
 
--- name: ListOpenClientOrderIDs :many
-SELECT client_order_id, status FROM orders
-WHERE strategy_id = $1 AND status IN ('pending_new', 'new', 'partially_filled')
-ORDER BY client_order_id;
+-- name: ListOwnedClientOrderIDs :many
+-- C4 §4: the strategy's open orders, plus orders with a fill newer than the stored position
+-- (recorded while no strategy owned them, so not yet in the position).
+SELECT o.client_order_id FROM orders o
+WHERE o.strategy_id = $1
+  AND (o.status IN ('pending_new', 'new', 'partially_filled')
+       OR EXISTS (
+           SELECT 1 FROM fills f
+           WHERE f.client_order_id = o.client_order_id
+             AND f.ts > COALESCE((SELECT p.updated_at FROM positions p
+                                  WHERE p.strategy_id = o.strategy_id AND p.symbol = o.symbol),
+                                 '-infinity'::timestamptz)))
+ORDER BY o.client_order_id;
+
+-- name: GetOrderStrategyID :one
+SELECT strategy_id FROM orders WHERE client_order_id = $1;
 
 -- name: ListOrders :many
 SELECT o.* FROM orders o

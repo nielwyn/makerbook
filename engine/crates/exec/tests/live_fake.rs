@@ -465,3 +465,38 @@ async fn owned_before_first_sight_is_attributed_on_arrival() {
     assert_eq!(owner_of(&evs[0]), Some(strategy(3)));
     live.stop_background();
 }
+
+#[tokio::test]
+async fn unowned_lists_leftover_orders_with_their_fills_until_claimed() {
+    let ex = Arc::new(FakeExchange::default());
+    let (a, b) = (req(30, dec!(40000)), req(31, dec!(40000)));
+    ex.place_order(&a).await.unwrap();
+    ex.place_order(&b).await.unwrap();
+    // B partially filled while no engine was running.
+    ex.fill(&b.client_order_id, 600, dec!(0.001), T0 + 1);
+    let live = start(Arc::clone(&ex), KillSwitch::new()).await;
+
+    let u = live.unowned();
+    assert_eq!(u.len(), 2);
+    assert_eq!(u[0].0.client_order_id, a.client_order_id);
+    assert!(u[0].1.is_empty());
+    assert_eq!(u[1].0.client_order_id, b.client_order_id);
+    assert_eq!(u[1].0.status, OrderStatus::PartiallyFilled);
+    assert_eq!(
+        u[1].1
+            .iter()
+            .map(|f| f.fill_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["600"]
+    );
+    assert!(u
+        .iter()
+        .all(|(o, fs)| o.strategy_id.is_none() && fs.iter().all(|f| f.strategy_id.is_none())));
+
+    // Claimed orders leave the list.
+    live.set_owned(strategy(1), vec![b.client_order_id.clone()]);
+    let u = live.unowned();
+    assert_eq!(u.len(), 1);
+    assert_eq!(u[0].0.client_order_id, a.client_order_id);
+    live.shutdown().await;
+}

@@ -138,6 +138,11 @@ impl OrderState {
         self.orders.get(id)
     }
 
+    /// Every known order, in client_order_id order.
+    pub fn orders(&self) -> impl Iterator<Item = &Order> + '_ {
+        self.orders.values()
+    }
+
     /// Open orders sorted by (created_ms, client_order_id).
     pub fn open_orders(&self) -> Vec<Order> {
         let mut v: Vec<Order> = self
