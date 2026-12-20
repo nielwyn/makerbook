@@ -22,7 +22,9 @@ use makerbook_exec::{Clock, ExecError, ExecEvent, Executor, LiveExecutor, PaperE
 use makerbook_market::{
     Backoff, MarketFeed, MarketFeedHandle, UserDataSource, UserStreamEvent, WsObserver,
 };
-use makerbook_risk::{KillSwitch, RejectCode, RiskInput, RiskManager};
+use makerbook_risk::{
+    strategy_view, KillSwitch, RejectCode, RiskCarry, RiskGuards, RiskInput, RiskManager,
+};
 use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -112,6 +114,8 @@ struct Shared {
     state: StrategyState,
     position: Position,
     open_orders: BTreeMap<ClientOrderId, Order>,
+    /// Loss/drawdown state for the next start of this strategy in this engine process.
+    risk_carry: Option<RiskCarry>,
 }
 
 struct StopCmd {
@@ -555,7 +559,9 @@ impl Engine {
             state: StrategyState::Starting,
             position: position.clone(),
             open_orders: BTreeMap::new(),
+            risk_carry: None,
         }));
+        let risk_carry;
         {
             let mut map = lock(&self.strategies);
             if map
@@ -566,6 +572,9 @@ impl Engine {
                     "strategy {id} is already running"
                 )));
             }
+            // A restart (same engine process) continues today's loss and the drawdown peak.
+            risk_carry = map.get(&id).and_then(|e| lock(&e.shared).risk_carry);
+            lock(&shared).risk_carry = risk_carry;
             map.insert(
                 id,
                 StrategyEntry {
@@ -597,6 +606,7 @@ impl Engine {
                 owned_ids,
                 strategy,
                 limits,
+                risk_carry,
                 position,
                 quote_balance,
                 &shared,
@@ -631,6 +641,7 @@ impl Engine {
         owned_ids: Vec<ClientOrderId>,
         mut strategy: Box<dyn Strategy>,
         limits: RiskLimits,
+        risk_carry: Option<RiskCarry>,
         position: Position,
         quote_balance: Decimal,
         shared: &Arc<Mutex<Shared>>,
@@ -705,14 +716,23 @@ impl Engine {
         }
         let mark = last_close.unwrap_or(position.avg_entry_price);
         let equity = quote_balance + position.qty * mark;
-        let risk = RiskManager::new(
+        let risk_now = self.clock.now_ms();
+        let mut risk = RiskManager::new(
             limits,
             self.config.fees.clone(),
             self.kill.clone(),
             equity,
-            self.clock.now_ms(),
+            risk_now,
         )
-        .map_err(|e| fail(Status::invalid_argument(e.to_string())))?;
+        .map_err(|e| fail(Status::invalid_argument(e.to_string())))?
+        // Same guards as backtests (backtest_svc.rs).
+        .with_guards(RiskGuards::default());
+        if let Some(c) = &risk_carry {
+            risk.restore(c, risk_now);
+        }
+        if let Some(close) = last_close {
+            risk.on_close(close);
+        }
 
         if self.kill.is_halted() {
             return Err((
@@ -1330,6 +1350,8 @@ fn reject_code(c: RejectCode) -> &'static str {
         RejectCode::MaxPosition => "max_position",
         RejectCode::InsufficientBalance => "insufficient_balance",
         RejectCode::RuleViolation => "rule_violation",
+        RejectCode::OrderRate => "order_rate",
+        RejectCode::PriceBand => "price_band",
     }
 }
 
@@ -1421,6 +1443,7 @@ impl StrategyTask {
         let mut s = lock(&self.shared);
         s.position = self.position.clone();
         s.open_orders = self.open.clone();
+        s.risk_carry = Some(self.risk.carry());
     }
 
     /// Returns false when the task must exit.
@@ -1436,13 +1459,15 @@ impl StrategyTask {
         // Apply any executor events that happened before this candle.
         self.drain(exec_rx);
         let equity = self.quote_balance + self.position.qty * c.close;
+        self.risk.on_close(c.close);
         if let Some(breach) = self.risk.on_mark(equity, c.close_time_ms) {
-            self.fail(breach.reason, exec_rx).await;
-            return false;
+            self.on_breach(breach.reason, exec_rx).await;
         }
         let tob = self.tob.borrow().clone();
+        // Untradable fee dust counts as flat for the strategy.
+        let view = strategy_view(&self.position, &self.rules, c.close);
         let ctx = StrategyContext {
-            position: &self.position,
+            position: &view,
             quote_balance: self.quote_balance - self.reserved(),
             top_of_book: tob.as_ref(),
             open_orders: self.open.len(),
@@ -1585,6 +1610,16 @@ impl StrategyTask {
         }
         if f.fee_asset == self.symbol.quote() {
             self.quote_balance -= f.fee;
+        } else if f.fee_asset != self.symbol.base() {
+            // E.g. BNB: no price for it here, so it is not converted into quote PnL. Flag it
+            // rather than count it as zero.
+            tracing::warn!(
+                strategy_id = %self.id,
+                client_order_id = f.client_order_id.as_str(),
+                fee = %f.fee,
+                fee_asset = %f.fee_asset,
+                "fee in a non-symbol asset is not converted to quote (unconverted)"
+            );
         }
         self.strategy.on_fill(f);
     }
@@ -1636,6 +1671,33 @@ impl StrategyTask {
         if let Some(c) = cmd {
             let _ = c.reply.send(canceled);
         }
+    }
+
+    /// Breach policy (same as the backtest runner): stop new entries (cancel open buys; risk
+    /// now rejects buys) and keep running so the strategy can still exit.
+    async fn on_breach(&mut self, reason: String, exec_rx: &mut broadcast::Receiver<ExecEvent>) {
+        tracing::warn!(strategy_id = %self.id, %reason, "risk breach: entries blocked, exits allowed");
+        self.drain(exec_rx);
+        let buys: Vec<ClientOrderId> = self
+            .open
+            .values()
+            .filter(|o| o.side == Side::Buy)
+            .map(|o| o.client_order_id.clone())
+            .collect();
+        for id in buys {
+            if let Err(e) = self.exec.cancel(&self.symbol, &id).await {
+                tracing::debug!(client_order_id = id.as_str(), error = %e, "breach cancel skipped");
+            }
+        }
+        self.drain(exec_rx);
+        self.em.status(
+            self.id,
+            StrategyState::Running,
+            Some(format!(
+                "risk breach: {reason}; entries blocked, exits allowed"
+            )),
+        );
+        self.sync_shared();
     }
 
     async fn fail(&mut self, reason: String, exec_rx: &mut broadcast::Receiver<ExecEvent>) {
@@ -2037,11 +2099,94 @@ mod tests {
             RejectCode::MaxPosition,
             RejectCode::InsufficientBalance,
             RejectCode::RuleViolation,
+            RejectCode::OrderRate,
+            RejectCode::PriceBand,
         ] {
             assert_eq!(
                 serde_json::to_string(&c).unwrap(),
                 format!("\"{}\"", reject_code(c))
             );
         }
+    }
+
+    /// Waits for the first event matching `f`.
+    async fn wait_for(
+        events: &mut broadcast::Receiver<makerbook_domain::EngineEvent>,
+        f: impl Fn(&EventPayload) -> bool,
+    ) -> EventPayload {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let e = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("event within 10 s")
+                .unwrap();
+            if f(&e.payload) {
+                return e.payload;
+            }
+        }
+    }
+
+    fn rejected(p: &EventPayload) -> bool {
+        matches!(p, EventPayload::RiskRejected { .. })
+    }
+
+    /// Review item 12/23: a strategy restart on the same UTC day keeps counting the day's loss,
+    /// and a breach blocks entries but keeps the strategy running (exits allowed), like the
+    /// backtest.
+    #[tokio::test]
+    async fn daily_loss_carries_over_restart_and_breach_keeps_running() {
+        let md = Arc::new(FakeMd::default());
+        let engine = engine_with(md.clone(), 0, T0);
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        let id = "0190a1b2-c3d4-7e5f-8a9b-000000000010";
+        let mut req = paper_dca_req(id);
+        req.risk_limits.as_mut().unwrap().max_daily_loss_quote = "5".into();
+        // Holding 0.1 BTC: equity moves with the close.
+        req.initial_position = Some(pb::Position {
+            strategy_id: id.into(),
+            symbol: "BTCUSDT".into(),
+            qty: "0.1".into(),
+            avg_entry_price: "40000".into(),
+            realized_pnl: "0".into(),
+            fees_paid_quote: "0".into(),
+            updated_ms: T0,
+        });
+        engine.start_strategy(req.clone()).await.unwrap();
+        md.candle(0, dec!(39960)); // equity 4996: lost 4 of 5
+                                   // The signal is emitted after the mark was taken.
+        wait_for(&mut events, |p| matches!(p, EventPayload::Signal(_))).await;
+        let sid: StrategyId = id.parse().unwrap();
+        engine.stop_strategy(sid, true).await.unwrap();
+
+        // Restart: equity is 5000 again (mark = avg entry) but 4 is already lost today.
+        engine.start_strategy(req).await.unwrap();
+        md.candle(1, dec!(39980)); // equity 4998: 2 since restart, 6 today > 5
+        let p = wait_for(&mut events, |p| {
+            matches!(
+                p,
+                EventPayload::StrategyStatus {
+                    message: Some(_),
+                    ..
+                }
+            ) || rejected(p)
+        })
+        .await;
+        let EventPayload::StrategyStatus { state, message, .. } = p else {
+            panic!("expected a breach status before any rejection, got {p:?}");
+        };
+        assert_eq!(state, StrategyState::Running);
+        let msg = message.unwrap();
+        assert!(
+            msg.contains("daily loss 6.0 > max_daily_loss_quote 5"),
+            "{msg}"
+        );
+        assert!(msg.contains("entries blocked, exits allowed"), "{msg}");
+        // Still running; the next buy is refused as tripped.
+        let p = wait_for(&mut events, rejected).await;
+        let EventPayload::RiskRejected { reason, .. } = p else {
+            unreachable!()
+        };
+        assert_eq!(reason, "strategy tripped by risk breach");
+        assert!(engine.is_running(sid));
     }
 }
