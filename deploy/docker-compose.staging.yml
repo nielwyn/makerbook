@@ -40,3 +40,5 @@ volumes:
     name: makerbook-staging_pgdata
   grafana-data:
     name: makerbook-staging_grafana-data
+  prometheus-data:
+    name: makerbook-staging_prometheus-data

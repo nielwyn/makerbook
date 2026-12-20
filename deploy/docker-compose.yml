@@ -14,8 +14,17 @@
 # and add `-f deploy/docker-compose.live.yml` to the compose command. Testnet only, trade-only keys.
 name: makerbook
 
+# Docker log rotation for every service: at most 5 × 10 MB of json-file logs per container
+# (docker logs still works). Without it the json logs grow until the disk is full.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   postgres:
+    logging: *default-logging
     image: postgres:17
     restart: unless-stopped
     environment:
@@ -32,6 +41,7 @@ services:
       start_period: 10s
 
   engine:
+    logging: *default-logging
     build:
       context: ../engine
       additional_contexts:
@@ -61,6 +71,7 @@ services:
       start_period: 10s
 
   api:
+    logging: *default-logging
     build:
       context: ../api
     image: makerbook-api:local
@@ -93,6 +104,7 @@ services:
       start_period: 20s
 
   web:
+    logging: *default-logging
     build:
       context: ../web
       additional_contexts:
@@ -112,10 +124,12 @@ services:
       start_period: 10s
 
   prometheus:
+    logging: *default-logging
     image: prom/prometheus:v3.17.0
     restart: unless-stopped
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus   # named: metrics history (and alert look-back) survives recreate
     ports:
       - "127.0.0.1:9090:9090"
     healthcheck:
@@ -126,6 +140,7 @@ services:
       start_period: 10s
 
   grafana:
+    logging: *default-logging
     image: grafana/grafana:13.4.0
     # Refuse to start without an admin password (otherwise Grafana falls back to its default login).
     # MAKERBOOK_NTFY_URL feeds provisioning/alerting/ntfy.yml: ntfy.sh topic, or a local dead end when unset.
@@ -155,3 +170,4 @@ services:
 volumes:
   pgdata:
   grafana-data:
+  prometheus-data:
