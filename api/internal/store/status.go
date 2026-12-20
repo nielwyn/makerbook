@@ -23,9 +23,19 @@ func IsOpenStatus(status string) bool {
 	return ok
 }
 
-// shouldApplyOrder is the C4 rule 5 order upsert test.
+// CanReopen reports whether a written-off order (rejected or expired) may move to to because
+// the engine reports it reappeared on the exchange (C1 reopen, approved 2026-12-20).
+// filled and canceled stay final.
+func CanReopen(from, to string) bool {
+	if from != "rejected" && from != "expired" {
+		return false
+	}
+	return to == "new" || to == "partially_filled" || to == "filled"
+}
+
+// shouldApplyOrder is the C4 rule 5 order upsert test (plus the C1 reopen exception).
 func shouldApplyOrder(storedStatus string, storedUpdatedMs int64, newStatus string, newUpdatedMs int64) bool {
-	if CanTransition(storedStatus, newStatus) {
+	if CanTransition(storedStatus, newStatus) || CanReopen(storedStatus, newStatus) {
 		return true
 	}
 	return storedStatus == newStatus && newUpdatedMs >= storedUpdatedMs

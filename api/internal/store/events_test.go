@@ -333,3 +333,51 @@ func TestReconcile(t *testing.T) {
 		t.Fatal("nil status")
 	}
 }
+
+func TestApplyEventReopenWrittenOff(t *testing.T) {
+	s, pool := testDB(t)
+	user := seedUser(t, pool, "a@b.c")
+	st := seedStrategy(t, s, user, "s1")
+	step := func(e *evSeq, status enginepb.OrderStatus, filled string, ms int64, want string) {
+		t.Helper()
+		e.apply(orderEv(st.ID, status, filled, ms))
+		if got, _, _ := orderRow(t, pool); got != want {
+			t.Fatalf("after %s@%d: status %s, want %s", status, ms, got, want)
+		}
+	}
+	clear := func() {
+		t.Helper()
+		if _, err := pool.Exec(context.Background(), "DELETE FROM orders"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &evSeq{t: t, s: s}
+
+	// rejected → new → filled
+	step(e, enginepb.OrderStatus_ORDER_STATUS_PENDING_NEW, "0", 1000, "pending_new")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_REJECTED, "0", 1100, "rejected")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_NEW, "0", 1200, "new")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_FILLED, "0.002", 1300, "filled")
+	if _, f, _ := orderRow(t, pool); f != "0.002000000000000000" {
+		t.Fatalf("filled_qty %s", f)
+	}
+
+	// expired → partially_filled → filled
+	clear()
+	step(e, enginepb.OrderStatus_ORDER_STATUS_NEW, "0", 1000, "new")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_EXPIRED, "0", 1100, "expired")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_PARTIALLY_FILLED, "0.001", 1200, "partially_filled")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_FILLED, "0.002", 1300, "filled")
+
+	// canceled → new stays canceled
+	clear()
+	step(e, enginepb.OrderStatus_ORDER_STATUS_NEW, "0", 1000, "new")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_CANCELED, "0", 1100, "canceled")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_NEW, "0", 1200, "canceled")
+
+	// filled → new stays filled
+	clear()
+	step(e, enginepb.OrderStatus_ORDER_STATUS_NEW, "0", 1000, "new")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_FILLED, "0.002", 1100, "filled")
+	step(e, enginepb.OrderStatus_ORDER_STATUS_NEW, "0", 1200, "filled")
+}

@@ -10,6 +10,7 @@ Binds engine (06, 07, 10) and API (08). Proto = `proto/engine.proto` (C5). Schem
 5. Idempotent writes (API):
    - engine_events: ON CONFLICT (engine_run_id, seq) DO NOTHING; payload = the C7 WS `data` object of that event.
    - orders: upsert by client_order_id; apply only if stored.status.can_transition_to(new) or (same status and new.updated_ms >= stored).
+     Reopen (approved 2026-12-20): also apply if stored.status is rejected|expired and new.status is new|partially_filled|filled (C1 reopen: the engine's order_update for a written-off order that reappeared). filled/canceled rows never change status.
    - fills: ON CONFLICT (client_order_id, fill_id) DO NOTHING.
    - positions: upsert (strategy_id, symbol) only if new.updated_ms >= stored.
    - other natural keys: candles (symbol, interval, open_time), backtest_equity (run_id, ts), backtest_fills (run_id, seq).
