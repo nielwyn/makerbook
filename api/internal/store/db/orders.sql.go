@@ -41,6 +41,17 @@ func (q *Queries) GetOrderForUpdate(ctx context.Context, clientOrderID string) (
 	return i, err
 }
 
+const getOrderStrategyID = `-- name: GetOrderStrategyID :one
+SELECT strategy_id FROM orders WHERE client_order_id = $1
+`
+
+func (q *Queries) GetOrderStrategyID(ctx context.Context, clientOrderID string) (uuid.NullUUID, error) {
+	row := q.db.QueryRow(ctx, getOrderStrategyID, clientOrderID)
+	var strategy_id uuid.NullUUID
+	err := row.Scan(&strategy_id)
+	return strategy_id, err
+}
+
 const insertOrder = `-- name: InsertOrder :execrows
 INSERT INTO orders (client_order_id, exchange_order_id, strategy_id, symbol, side, order_type, time_in_force,
                     price, qty, filled_qty, avg_fill_price, status, mode, reject_reason, created_at, updated_at)
@@ -90,37 +101,6 @@ func (q *Queries) InsertOrder(ctx context.Context, arg InsertOrderParams) (int64
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const listOpenClientOrderIDs = `-- name: ListOpenClientOrderIDs :many
-SELECT client_order_id, status FROM orders
-WHERE strategy_id = $1 AND status IN ('pending_new', 'new', 'partially_filled')
-ORDER BY client_order_id
-`
-
-type ListOpenClientOrderIDsRow struct {
-	ClientOrderID string
-	Status        string
-}
-
-func (q *Queries) ListOpenClientOrderIDs(ctx context.Context, strategyID uuid.NullUUID) ([]ListOpenClientOrderIDsRow, error) {
-	rows, err := q.db.Query(ctx, listOpenClientOrderIDs, strategyID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListOpenClientOrderIDsRow
-	for rows.Next() {
-		var i ListOpenClientOrderIDsRow
-		if err := rows.Scan(&i.ClientOrderID, &i.Status); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const listOpenOrderIDs = `-- name: ListOpenOrderIDs :many
@@ -207,6 +187,41 @@ func (q *Queries) ListOrders(ctx context.Context, arg ListOrdersParams) ([]Order
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnedClientOrderIDs = `-- name: ListOwnedClientOrderIDs :many
+SELECT o.client_order_id FROM orders o
+WHERE o.strategy_id = $1
+  AND (o.status IN ('pending_new', 'new', 'partially_filled')
+       OR EXISTS (
+           SELECT 1 FROM fills f
+           WHERE f.client_order_id = o.client_order_id
+             AND f.ts > COALESCE((SELECT p.updated_at FROM positions p
+                                  WHERE p.strategy_id = o.strategy_id AND p.symbol = o.symbol),
+                                 '-infinity'::timestamptz)))
+ORDER BY o.client_order_id
+`
+
+// C4 §4: the strategy's open orders, plus orders with a fill newer than the stored position
+// (recorded while no strategy owned them, so not yet in the position).
+func (q *Queries) ListOwnedClientOrderIDs(ctx context.Context, strategyID uuid.NullUUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, listOwnedClientOrderIDs, strategyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var client_order_id string
+		if err := rows.Scan(&client_order_id); err != nil {
+			return nil, err
+		}
+		items = append(items, client_order_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

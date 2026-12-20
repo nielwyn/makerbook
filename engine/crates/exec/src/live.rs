@@ -569,6 +569,30 @@ impl LiveExecutor {
         self.core.set_owned(strategy, ids);
     }
 
+    /// Known orders that no strategy owns, each with the fills kept for it (oldest first),
+    /// sorted by (created_ms, client_order_id). Orders left by an earlier engine run show up
+    /// here (C4 §4); their later events carry no strategy_id.
+    pub fn unowned(&self) -> Vec<(Order, Vec<Fill>)> {
+        let book = self.core.lock();
+        let mut v: Vec<(Order, Vec<Fill>)> = book
+            .state
+            .orders()
+            .filter(|o| book.owner(o).is_none())
+            .map(|o| {
+                let fills = book
+                    .unowned_fills
+                    .get(&o.client_order_id)
+                    .cloned()
+                    .unwrap_or_default();
+                (o.clone(), fills)
+            })
+            .collect();
+        v.sort_by(|a, b| {
+            (a.0.created_ms, &a.0.client_order_id).cmp(&(b.0.created_ms, &b.0.client_order_id))
+        });
+        v
+    }
+
     /// Stops the periodic reconcile.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);

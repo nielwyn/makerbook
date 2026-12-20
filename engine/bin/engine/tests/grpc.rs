@@ -1238,6 +1238,99 @@ async fn halt_cancels_untracked_leftover_live_orders() {
             && order_status(e) == Some(pb::OrderStatus::Canceled)));
 }
 
+/// Waits until the credential warm-up has the live executor and user stream running.
+async fn wait_warm(ev: &mut Streaming<pb::EngineEvent>, venue: &FakeLive, id: &ClientOrderId) {
+    read_until(ev, |e| {
+        kind(e) == "order_update" && event_order_id(e) == Some(id.as_str())
+    })
+    .await;
+    for _ in 0..200 {
+        if !venue.streams.lock().unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("user stream never subscribed");
+}
+
+/// Option B (C4 §4): with credentials set and no strategy running, a leftover makerbook
+/// order is watched; its fill is reported (no strategy_id) for the API to record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leftover_order_fill_is_reported_without_any_strategy() {
+    let LiveHarness { mut h, venue, .. } = live_harness().await;
+    let left = leftover_order(&venue, "mb0190a1b2c3d47e5f8a9b0000000000b1").await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    wait_warm(&mut ev, &venue, &left).await;
+
+    venue.fill_first();
+    let got = read_until(&mut ev, |e| {
+        kind(e) == "order_update" && order_status(e) == Some(pb::OrderStatus::Filled)
+    })
+    .await;
+    let mine: Vec<(&str, Option<&str>)> = got
+        .iter()
+        .filter(|e| event_order_id(e) == Some(left.as_str()))
+        .map(|e| (kind(e), event_strategy(e)))
+        .collect();
+    assert_eq!(mine, vec![("fill", None), ("order_update", None)]);
+}
+
+/// Option B: a strategy restarted with a restored position does not apply again a claimed
+/// fill that is already in that position (ts_ms <= position.updated_ms).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claimed_fill_already_in_position_is_not_applied_twice() {
+    let LiveHarness { mut h, venue, .. } = live_harness().await;
+    let left = leftover_order(&venue, "mb0190a1b2c3d47e5f8a9b0000000000b2").await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    wait_warm(&mut ev, &venue, &left).await;
+    venue.fill_first(); // ts T0 + 1, qty 0.002 @ 40000
+    read_until(&mut ev, |e| {
+        order_status(e) == Some(pb::OrderStatus::Filled)
+    })
+    .await;
+
+    let s1 = sid(1);
+    let mut req = start_req(&s1, pb::Mode::Live);
+    req.owned_client_order_ids = vec![left.as_str().into()];
+    req.initial_position = Some(pb::Position {
+        strategy_id: s1.clone(),
+        symbol: "BTCUSDT".into(),
+        qty: "0.002".into(),
+        avg_entry_price: "40000".into(),
+        realized_pnl: "0".into(),
+        fees_paid_quote: "0.01".into(),
+        updated_ms: T0 + 1,
+    });
+    h.client.start_strategy(req).await.unwrap();
+    // The replay (fill, then filled order_update) arrives with the strategy...
+    let got = read_until(&mut ev, |e| {
+        kind(e) == "order_update"
+            && event_strategy(e) == Some(s1.as_str())
+            && order_status(e) == Some(pb::OrderStatus::Filled)
+    })
+    .await;
+    assert!(got
+        .iter()
+        .any(|e| kind(e) == "fill" && event_strategy(e) == Some(s1.as_str())));
+    // ...but the position keeps the restored quantity.
+    let st = h
+        .client
+        .get_status(pb::GetStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let rt = st.strategies.iter().find(|s| s.strategy_id == s1).unwrap();
+    assert_eq!(rt.position.as_ref().unwrap().qty, "0.002");
+}
+
 /// An order left on the "exchange" by a previous engine run (the exchange knows no strategy).
 async fn leftover_order(venue: &FakeLive, id: &str) -> ClientOrderId {
     let id = ClientOrderId::parse(id).unwrap();
@@ -1320,9 +1413,17 @@ async fn live_restart_owned_orders_events_carry_strategy_once() {
     venue.push(UserStreamEvent::Subscribed);
     venue.fill_first();
     got.extend(read_until(&mut ev, |e| kind(e) == "position").await);
-    let tail: Vec<(&str, Option<&str>, Option<&str>)> = got
+    // C4 §4: leftover makerbook orders nobody owns are reported without a strategy (the
+    // forwarder's snapshot may also show the owned order before the claim). Owned events
+    // follow exactly once, with the strategy.
+    let (owned_evs, unowned_evs): (Vec<&pb::EngineEvent>, Vec<&pb::EngineEvent>) = got
         .iter()
         .filter(|e| kind(e) != "strategy_status")
+        .partition(|e| event_strategy(e).is_some());
+    assert!(unowned_evs.iter().all(|e| kind(e) == "order_update"
+        && [Some(owned.as_str()), Some(other.as_str())].contains(&event_order_id(e))));
+    let tail: Vec<(&str, Option<&str>, Option<&str>)> = owned_evs
+        .iter()
         .map(|e| (kind(e), event_order_id(e), event_strategy(e)))
         .collect();
     let s1 = sid(1);
@@ -1336,10 +1437,10 @@ async fn live_restart_owned_orders_events_carry_strategy_once() {
         ]
     );
     assert_eq!(
-        order_status(&got[got.len() - 2]),
+        order_status(owned_evs[owned_evs.len() - 2]),
         Some(pb::OrderStatus::Filled)
     );
-    assert!(got
+    assert!(owned_evs
         .iter()
         .all(|e| event_order_id(e) != Some(other.as_str())));
 }

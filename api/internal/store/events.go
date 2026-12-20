@@ -56,8 +56,17 @@ func decodeEvent(ev *enginepb.EngineEvent) (string, any, func(context.Context, *
 			return "", nil, nil, err
 		}
 		return "fill", f, func(ctx context.Context, q *db.Queries) error {
+			sid := ptrNullUUID(f.StrategyID)
+			if !sid.Valid {
+				// C4 §4: a fill of an order no running strategy owns belongs to the order's strategy.
+				owner, err := q.GetOrderStrategyID(ctx, f.ClientOrderID)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("fill owner %s: %w", f.ClientOrderID, err)
+				}
+				sid = owner
+			}
 			_, err := q.InsertFill(ctx, db.InsertFillParams{
-				ClientOrderID: f.ClientOrderID, FillID: f.FillID, StrategyID: ptrNullUUID(f.StrategyID), Symbol: f.Symbol,
+				ClientOrderID: f.ClientOrderID, FillID: f.FillID, StrategyID: sid, Symbol: f.Symbol,
 				Side: f.Side, Price: f.Price, Qty: f.Qty, Fee: f.Fee, FeeAsset: f.FeeAsset, Liquidity: f.Liquidity,
 				Mode: f.Mode, Ts: msToTS(f.TsMs),
 			})

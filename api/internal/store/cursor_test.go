@@ -152,36 +152,67 @@ func TestCursorPagesSharedMillisecond(t *testing.T) {
 	}
 }
 
-func TestOpenClientOrderIDs(t *testing.T) {
+func TestOwnedClientOrderIDs(t *testing.T) {
 	s, pool := testDB(t)
 	ctx := context.Background()
 	user := seedUser(t, pool, "a@b.c")
 	a := seedStrategy(t, s, user, "a")
 	b := seedStrategy(t, s, user, "b")
 	var seq uint64
-	order := func(st Strategy, coid string, status enginepb.OrderStatus) {
+	apply := func(ev *enginepb.EngineEvent) {
 		seq++
-		sid := st.ID.String()
-		ev := &enginepb.EngineEvent{Seq: seq, Event: &enginepb.EngineEvent_OrderUpdate{OrderUpdate: &enginepb.Order{
-			ClientOrderId: coid, StrategyId: &sid, Symbol: "BTCUSDT", Side: enginepb.Side_SIDE_BUY,
-			OrderType: enginepb.OrderType_ORDER_TYPE_LIMIT_MAKER, TimeInForce: enginepb.TimeInForce_TIME_IN_FORCE_GTC,
-			Price: ptr("100"), Qty: "1", FilledQty: "0", Status: status, Mode: enginepb.Mode_MODE_LIVE,
-			CreatedMs: int64(seq), UpdatedMs: int64(seq),
-		}}}
+		ev.Seq = seq
 		if _, _, _, err := s.ApplyEvent(ctx, runA, ev); err != nil {
 			t.Fatal(err)
 		}
+	}
+	order := func(st Strategy, coid string, status enginepb.OrderStatus) {
+		sid := st.ID.String()
+		apply(&enginepb.EngineEvent{Event: &enginepb.EngineEvent_OrderUpdate{OrderUpdate: &enginepb.Order{
+			ClientOrderId: coid, StrategyId: &sid, Symbol: "BTCUSDT", Side: enginepb.Side_SIDE_BUY,
+			OrderType: enginepb.OrderType_ORDER_TYPE_LIMIT_MAKER, TimeInForce: enginepb.TimeInForce_TIME_IN_FORCE_GTC,
+			Price: ptr("100"), Qty: "1", FilledQty: "0", Status: status, Mode: enginepb.Mode_MODE_LIVE,
+			CreatedMs: int64(seq + 1), UpdatedMs: int64(seq + 1),
+		}}})
+	}
+	// fill without strategy_id: an order no running strategy owned (C4 §4).
+	fill := func(coid string, ts int64) {
+		apply(&enginepb.EngineEvent{Event: &enginepb.EngineEvent_Fill{Fill: &enginepb.Fill{
+			FillId: "f-" + coid, ClientOrderId: coid, Symbol: "BTCUSDT", Side: enginepb.Side_SIDE_BUY,
+			Price: "100", Qty: "1", Fee: "0", FeeAsset: "USDT", Liquidity: enginepb.Liquidity_LIQUIDITY_MAKER,
+			Mode: enginepb.Mode_MODE_LIVE, TsMs: ts,
+		}}})
 	}
 	order(a, "a-new", enginepb.OrderStatus_ORDER_STATUS_NEW)
 	order(a, "a-pending", enginepb.OrderStatus_ORDER_STATUS_PENDING_NEW)
 	order(a, "a-filled", enginepb.OrderStatus_ORDER_STATUS_FILLED)
 	order(a, "a-canceled", enginepb.OrderStatus_ORDER_STATUS_CANCELED)
 	order(b, "b-new", enginepb.OrderStatus_ORDER_STATUS_NEW)
-	ids, err := s.OpenClientOrderIDs(ctx, a.ID)
+	ids, err := s.OwnedClientOrderIDs(ctx, a.ID)
 	if err != nil || !slices.Equal(ids, []string{"a-new", "a-pending"}) {
 		t.Fatalf("open ids %v %v", ids, err)
 	}
-	ids, err = s.OpenClientOrderIDs(ctx, user) // no such strategy
+
+	// A filled order whose fill is newer than the stored position is owned too; one whose
+	// fill the position already holds is not.
+	order(a, "a-settled", enginepb.OrderStatus_ORDER_STATUS_FILLED)
+	fill("a-settled", 30)
+	apply(&enginepb.EngineEvent{Event: &enginepb.EngineEvent_Position{Position: &enginepb.Position{
+		StrategyId: a.ID.String(), Symbol: "BTCUSDT", Qty: "1", AvgEntryPrice: "100", RealizedPnl: "0",
+		FeesPaidQuote: "0", UpdatedMs: 40,
+	}}})
+	fill("a-filled", 50)
+	ids, err = s.OwnedClientOrderIDs(ctx, a.ID)
+	if err != nil || !slices.Equal(ids, []string{"a-filled", "a-new", "a-pending"}) {
+		t.Fatalf("owned ids %v %v", ids, err)
+	}
+	// The strategy-less fills were stored under their order's strategy.
+	fills, _, err := s.ListFills(ctx, user, FillFilter{StrategyID: &a.ID})
+	if err != nil || len(fills) != 2 || fills[0].StrategyID == nil || *fills[0].StrategyID != a.ID {
+		t.Fatalf("fills %v %v", fills, err)
+	}
+
+	ids, err = s.OwnedClientOrderIDs(ctx, user) // no such strategy
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("unknown strategy %v %v", ids, err)
 	}

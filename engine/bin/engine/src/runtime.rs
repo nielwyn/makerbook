@@ -37,9 +37,9 @@ use crate::pb;
 
 /// Halt must finish within 1 s (C4 rule 6); we wait this long for cancels and stops.
 const HALT_TIMEOUT: Duration = Duration::from_millis(900);
-/// Symbol the halt sweep always checks for untracked live orders (the project trades BTC/USDT),
-/// besides every symbol with a running live executor.
-const HALT_SWEEP_SYMBOL: &str = "BTCUSDT";
+/// The live symbol the engine always watches once credentials are set (the project trades
+/// BTC/USDT): its executor starts without a strategy, and the halt sweep always checks it.
+const LIVE_DEFAULT_SYMBOL: &str = "BTCUSDT";
 /// Prefix of every makerbook live/paper client order id (see `ClientOrderId::new_random`).
 const MAKERBOOK_ID_PREFIX: &str = "mb";
 /// How long StopStrategy waits for the strategy task.
@@ -168,6 +168,8 @@ pub struct Engine {
     live_markets: tokio::sync::Mutex<BTreeMap<(Symbol, Interval), Arc<Market>>>,
     live: tokio::sync::Mutex<Option<LiveVenue>>,
     live_execs: LiveExecs,
+    /// Serialises creating a symbol's live executor (strategy launch vs. credential warm-up).
+    live_exec_init: tokio::sync::Mutex<()>,
     factory: ExchangeFactory,
     executors: Mutex<Vec<Arc<dyn Executor>>>,
     rules: tokio::sync::Mutex<BTreeMap<Symbol, SymbolRules>>,
@@ -238,6 +240,7 @@ impl Engine {
             live_markets: tokio::sync::Mutex::new(BTreeMap::new()),
             live: tokio::sync::Mutex::new(None),
             live_execs: Arc::default(),
+            live_exec_init: tokio::sync::Mutex::new(()),
             factory,
             executors: Mutex::new(Vec::new()),
             rules: tokio::sync::Mutex::new(BTreeMap::new()),
@@ -385,31 +388,7 @@ impl Engine {
             .symbol_rules(symbol)
             .await
             .map_err(|e| exchange_status("testnet symbol rules", &e))?;
-        let existing = lock(&self.live_execs).get(symbol).cloned();
-        let exec = match existing {
-            Some(e) => e,
-            None => {
-                let ex: Arc<dyn Exchange> = venue.clone();
-                let e = LiveExecutor::start(
-                    ex,
-                    symbol.clone(),
-                    rules.clone(),
-                    self.kill.clone(),
-                    Arc::clone(&self.clock),
-                    since_ms,
-                )
-                .await
-                .map_err(|e| match e {
-                    ExecError::Exchange(x) => exchange_status("live executor", &x),
-                    other => Status::internal(format!("live executor: {other}")),
-                })?;
-                lock(&self.live_execs).insert(symbol.clone(), Arc::clone(&e));
-                let dyn_exec: Arc<dyn Executor> = e.clone();
-                lock(&self.executors).push(dyn_exec);
-                tracing::info!(%symbol, "live executor started");
-                e
-            }
-        };
+        let exec = self.live_exec(&venue, symbol, &rules, since_ms).await?;
         // The testnet feed reports lag and reconnects like the public one (F8).
         let md: Arc<dyn MarketData> = Arc::new(ObservedMarketData::new(
             venue,
@@ -423,6 +402,64 @@ impl Engine {
         markets.insert((symbol.clone(), interval), Arc::clone(&m));
         tracing::info!(%symbol, interval = interval.as_str(), "live market started");
         Ok(m)
+    }
+
+    /// The symbol's shared live executor; started on first use (reconciling fills since
+    /// `since_ms`), together with its unowned-order forwarder (C4 §4).
+    async fn live_exec(
+        &self,
+        venue: &Arc<SwitchableExchange>,
+        symbol: &Symbol,
+        rules: &SymbolRules,
+        since_ms: TsMs,
+    ) -> Result<Arc<LiveExecutor>, Status> {
+        let _init = self.live_exec_init.lock().await;
+        if let Some(e) = lock(&self.live_execs).get(symbol).cloned() {
+            return Ok(e);
+        }
+        let ex: Arc<dyn Exchange> = venue.clone();
+        let e = LiveExecutor::start(
+            ex,
+            symbol.clone(),
+            rules.clone(),
+            self.kill.clone(),
+            Arc::clone(&self.clock),
+            since_ms,
+        )
+        .await
+        .map_err(|e| match e {
+            ExecError::Exchange(x) => exchange_status("live executor", &x),
+            other => Status::internal(format!("live executor: {other}")),
+        })?;
+        lock(&self.live_execs).insert(symbol.clone(), Arc::clone(&e));
+        let dyn_exec: Arc<dyn Executor> = e.clone();
+        lock(&self.executors).push(dyn_exec);
+        tokio::spawn(forward_unowned(Arc::clone(&e), self.emitter()));
+        tracing::info!(%symbol, "live executor started");
+        Ok(e)
+    }
+
+    /// Live only, once credentials are set: starts the default symbol's live executor without
+    /// a strategy, so makerbook orders left by an earlier engine run are watched and their
+    /// updates and fills recorded (C4 §4). Also makes the next live start fast. No-op when live
+    /// is disabled, credentials are missing, or the executor already runs.
+    pub async fn warm_live(&self) -> Result<(), Status> {
+        if !self.config.live_enabled || self.credentials.get().is_none() {
+            return Ok(());
+        }
+        let symbol = Symbol::parse(LIVE_DEFAULT_SYMBOL)
+            .map_err(|e| Status::internal(format!("default symbol: {e}")))?;
+        if lock(&self.live_execs).contains_key(&symbol) {
+            return Ok(());
+        }
+        let venue = self.live_venue().await?;
+        let rules = venue
+            .symbol_rules(&symbol)
+            .await
+            .map_err(|e| exchange_status("testnet symbol rules", &e))?;
+        let since = self.clock.now_ms() - LIVE_LOOKBACK_MS;
+        self.live_exec(&venue, &symbol, &rules, since).await?;
+        Ok(())
     }
 
     /// StartStrategy (see step 07 flow).
@@ -476,6 +513,9 @@ impl Engine {
             Some(_) => position.updated_ms,
             None => now - LIVE_LOOKBACK_MS,
         };
+        // Fills at or before the restored position's last fill are already in it; a replay of
+        // them (claimed orders, C4 §4) must not be applied twice.
+        let settled_through_ms = req.initial_position.as_ref().map(|_| position.updated_ms);
         // MODE_LIVE: DB-open orders of this strategy, owned again after a restart. Paper ignores.
         let owned_ids = if mode == Mode::Live {
             req.owned_client_order_ids
@@ -553,6 +593,7 @@ impl Engine {
                 id,
                 mode,
                 since_ms,
+                settled_through_ms,
                 owned_ids,
                 strategy,
                 limits,
@@ -586,6 +627,7 @@ impl Engine {
         id: StrategyId,
         mode: Mode,
         since_ms: TsMs,
+        settled_through_ms: Option<TsMs>,
         owned_ids: Vec<ClientOrderId>,
         mut strategy: Box<dyn Strategy>,
         limits: RiskLimits,
@@ -693,6 +735,11 @@ impl Engine {
             open,
             owned,
             pending_fills: BTreeMap::new(),
+            settled_through_ms: if mode == Mode::Live {
+                settled_through_ms
+            } else {
+                None
+            },
             exec: Arc::clone(&market.exec),
             mode,
             account,
@@ -849,15 +896,14 @@ impl Engine {
             }
         };
         let mut symbols: BTreeSet<Symbol> = lock(&self.live_execs).keys().cloned().collect();
-        if let Ok(s) = Symbol::parse(HALT_SWEEP_SYMBOL) {
+        if let Ok(s) = Symbol::parse(LIVE_DEFAULT_SYMBOL) {
             symbols.insert(s);
         }
         let mut orphans = Vec::new();
         for symbol in &symbols {
             match ex.open_orders(symbol).await {
                 Ok(v) => orphans.extend(v.into_iter().filter(|o| {
-                    o.client_order_id.as_str().starts_with(MAKERBOOK_ID_PREFIX)
-                        && !tracked.contains(&o.client_order_id)
+                    is_makerbook_id(&o.client_order_id) && !tracked.contains(&o.client_order_id)
                 })),
                 Err(e) => tracing::warn!(%symbol, error = %e, "halt sweep: open orders failed"),
             }
@@ -1167,6 +1213,52 @@ fn is_active(s: StrategyState) -> bool {
 /// Keeps the account's user-data stream running: execution reports go to the symbol's live
 /// executor; every (re)subscribe triggers a reconcile of all live executors. Resubscribes when
 /// the credentials change.
+fn is_makerbook_id(id: &ClientOrderId) -> bool {
+    id.as_str().starts_with(MAKERBOOK_ID_PREFIX)
+}
+
+/// Forwards the events of makerbook orders that no strategy owns to the event bus (C4 §4):
+/// first what the executor already holds (each order, its kept fills, the order again), then
+/// live events; after a lag the snapshot is sent again. Writes are idempotent in the API.
+/// Ends when the executor goes away.
+async fn forward_unowned(exec: Arc<LiveExecutor>, em: Emitter) {
+    let mut rx = exec.subscribe();
+    let snapshot = |exec: &LiveExecutor| {
+        for (o, fills) in exec.unowned() {
+            if !is_makerbook_id(&o.client_order_id) {
+                continue;
+            }
+            em.emit(EventPayload::OrderUpdate(o.clone()));
+            if !fills.is_empty() {
+                for f in fills {
+                    em.emit(EventPayload::Fill(f));
+                }
+                em.emit(EventPayload::OrderUpdate(o));
+            }
+        }
+    };
+    snapshot(&exec);
+    loop {
+        match rx.recv().await {
+            Ok(ExecEvent::Fill(f)) => {
+                if f.strategy_id.is_none() && is_makerbook_id(&f.client_order_id) {
+                    em.emit(EventPayload::Fill(f));
+                }
+            }
+            Ok(ExecEvent::OrderUpdate(o)) => {
+                if o.strategy_id.is_none() && is_makerbook_id(&o.client_order_id) {
+                    em.emit(EventPayload::OrderUpdate(o));
+                }
+            }
+            Err(RecvError::Lagged(n)) => {
+                tracing::warn!(skipped = n, "unowned forwarder lagged; resending snapshot");
+                snapshot(&exec);
+            }
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
 async fn user_stream_task(
     venue: Arc<SwitchableExchange>,
     execs: LiveExecs,
@@ -1262,6 +1354,9 @@ struct StrategyTask {
     owned: BTreeSet<ClientOrderId>,
     /// Fills waiting for the order_update that follows them.
     pending_fills: BTreeMap<ClientOrderId, Vec<Fill>>,
+    /// Live restart: fills with ts_ms <= this are already in the restored position (still
+    /// emitted, so the API records any it lacks, but not applied again).
+    settled_through_ms: Option<TsMs>,
     exec: Arc<dyn Executor>,
     mode: Mode,
     /// Live only: account balances for the quote cap.
@@ -1448,6 +1543,9 @@ impl StrategyTask {
                     return;
                 }
                 self.em.emit(EventPayload::Fill(f.clone()));
+                if self.settled_through_ms.is_some_and(|t| f.ts_ms <= t) {
+                    return;
+                }
                 self.pending_fills
                     .entry(f.client_order_id.clone())
                     .or_default()
