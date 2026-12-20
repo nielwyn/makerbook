@@ -181,7 +181,11 @@ const enc = encodeURIComponent;
 
 export const api = {
 	health: () =>
-		request<{ status: string; engine: EngineStatus }>('GET', '/health', { auth: false }),
+		request<{ status: string; engine: EngineStatus; venue?: 'testnet' | 'mainnet' }>(
+			'GET',
+			'/health',
+			{ auth: false }
+		),
 	status: () => request<EngineStatus>('GET', '/status'),
 	strategies: {
 		list: () => items(request<{ items: Strategy[] }>('GET', '/strategies')),
