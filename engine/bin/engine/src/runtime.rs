@@ -37,6 +37,11 @@ use crate::pb;
 
 /// Halt must finish within 1 s (C4 rule 6); we wait this long for cancels and stops.
 const HALT_TIMEOUT: Duration = Duration::from_millis(900);
+/// Symbol the halt sweep always checks for untracked live orders (the project trades BTC/USDT),
+/// besides every symbol with a running live executor.
+const HALT_SWEEP_SYMBOL: &str = "BTCUSDT";
+/// Prefix of every makerbook live/paper client order id (see `ClientOrderId::new_random`).
+const MAKERBOOK_ID_PREFIX: &str = "mb";
 /// How long StopStrategy waits for the strategy task.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Live executors look back this far for own fills when no position timestamp is given.
@@ -740,9 +745,28 @@ impl Engine {
                 }
             }
         });
-        let work = futures_util::future::join(
+        // Orders every running live executor already tracks; the sweep leaves those to them.
+        let tracked: BTreeSet<ClientOrderId> = {
+            let live: Vec<Arc<LiveExecutor>> = lock(&self.live_execs).values().cloned().collect();
+            let mut ids = BTreeSet::new();
+            for e in live {
+                for o in e.open_orders().await.unwrap_or_default() {
+                    ids.insert(o.client_order_id);
+                }
+            }
+            ids
+        };
+        let sweep = {
+            let canceled = Arc::clone(&canceled);
+            async move {
+                let n = self.sweep_untracked_live_orders(&tracked).await;
+                canceled.fetch_add(n, Ordering::SeqCst);
+            }
+        };
+        let work = futures_util::future::join3(
             futures_util::future::join_all(stops),
             futures_util::future::join_all(cancels),
+            sweep,
         );
         if tokio::time::timeout(HALT_TIMEOUT, work).await.is_err() {
             tracing::warn!("halt: not every cancel/stop finished within 900 ms");
@@ -755,6 +779,78 @@ impl Engine {
         });
         tracing::warn!(reason, canceled, stopped, "engine halted");
         (canceled, stopped)
+    }
+
+    /// Halt sweep (C4 §6 "cancel all open orders"): cancels makerbook live orders that are
+    /// open on the testnet but tracked by no running executor, e.g. orders left by a previous
+    /// engine run whose strategies were never restarted. Only ids with the makerbook prefix
+    /// ("mb") are touched; other orders on the account are left alone. Each cancel is emitted
+    /// as an order_update so the API's records follow. Returns the number canceled.
+    /// No-op unless live trading is enabled and credentials are set.
+    async fn sweep_untracked_live_orders(&self, tracked: &BTreeSet<ClientOrderId>) -> u32 {
+        if !self.config.live_enabled {
+            return 0;
+        }
+        let existing = self.live.lock().await.as_ref().map(|v| Arc::clone(&v.ex));
+        let ex: Arc<dyn Exchange> = match existing {
+            Some(ex) => ex,
+            None => {
+                let Some(creds) = self.credentials.get() else {
+                    return 0;
+                };
+                match (self.factory)(&creds.to_testnet()) {
+                    Ok(ex) => {
+                        let ex: Arc<dyn Exchange> = Arc::new(SwitchableExchange::new(ex));
+                        ex
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "halt sweep: no testnet client");
+                        return 0;
+                    }
+                }
+            }
+        };
+        let mut symbols: BTreeSet<Symbol> = lock(&self.live_execs).keys().cloned().collect();
+        if let Ok(s) = Symbol::parse(HALT_SWEEP_SYMBOL) {
+            symbols.insert(s);
+        }
+        let mut orphans = Vec::new();
+        for symbol in &symbols {
+            match ex.open_orders(symbol).await {
+                Ok(v) => orphans.extend(v.into_iter().filter(|o| {
+                    o.client_order_id.as_str().starts_with(MAKERBOOK_ID_PREFIX)
+                        && !tracked.contains(&o.client_order_id)
+                })),
+                Err(e) => tracing::warn!(%symbol, error = %e, "halt sweep: open orders failed"),
+            }
+        }
+        let cancels = orphans.iter().map(|o| {
+            let ex = Arc::clone(&ex);
+            async move { ex.cancel_order(&o.symbol, &o.client_order_id).await }
+        });
+        let mut n = 0u32;
+        for (o, r) in orphans
+            .iter()
+            .zip(futures_util::future::join_all(cancels).await)
+        {
+            match r {
+                Ok(mut c) => {
+                    n = n.saturating_add(1);
+                    c.mode = Mode::Live;
+                    tracing::warn!(
+                        client_order_id = c.client_order_id.as_str(),
+                        "halt sweep: canceled untracked live order"
+                    );
+                    self.emitter().emit(EventPayload::OrderUpdate(c));
+                }
+                Err(e) => tracing::warn!(
+                    client_order_id = o.client_order_id.as_str(),
+                    error = %e,
+                    "halt sweep: cancel failed"
+                ),
+            }
+        }
+        n
     }
 
     /// Process shutdown (SIGTERM): stops every strategy and the live background tasks (user

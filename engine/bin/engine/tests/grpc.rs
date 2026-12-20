@@ -1194,6 +1194,50 @@ async fn halt_cancels_live_orders_under_one_second() {
         .any(|e| order_status(e) == Some(pb::OrderStatus::Canceled)));
 }
 
+/// Q-09 overnight finding: after an engine restart nobody owns the previous run's resting
+/// live orders; halt must still cancel them (C4 §6), and only makerbook ("mb") ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halt_cancels_untracked_leftover_live_orders() {
+    let LiveHarness { mut h, venue, .. } = live_harness().await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    let orphan = leftover_order(&venue, "mb0190a1b2c3d47e5f8a9b0000000000aa").await;
+    let foreign = leftover_order(&venue, "manual-order-1").await;
+
+    let t = Instant::now();
+    let resp = h
+        .client
+        .halt(pb::HaltRequest {
+            reason: "test".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let elapsed = t.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "halt took {elapsed:?}");
+    assert_eq!(resp.canceled_orders, 1);
+    let status = |id: &ClientOrderId| {
+        venue
+            .orders
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| &o.client_order_id == id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(&orphan), OrderStatus::Canceled);
+    assert_eq!(status(&foreign), OrderStatus::New);
+    let tail = read_until(&mut ev, |e| kind(e) == "halted").await;
+    assert!(tail
+        .iter()
+        .any(|e| event_order_id(e) == Some(orphan.as_str())
+            && order_status(e) == Some(pb::OrderStatus::Canceled)));
+}
+
 /// An order left on the "exchange" by a previous engine run (the exchange knows no strategy).
 async fn leftover_order(venue: &FakeLive, id: &str) -> ClientOrderId {
     let id = ClientOrderId::parse(id).unwrap();

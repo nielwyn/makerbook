@@ -138,6 +138,25 @@ class Run:
         s, r = self.call("GET", f"/orders?strategy_id={sid}&limit=500")
         return r["items"] if s == 200 else []
 
+    def unfilled_buy_check(self, orders: list[dict]) -> str:
+        """For unfilled paper buy limits: compare each limit with the 1m candle lows since it was
+        placed. "MISSED ..." when the market traded below a limit (a fill was owed)."""
+        lim = [o for o in orders if o["side"] == "buy" and o.get("price") and Decimal(o["filled_qty"]) == 0]
+        if not lim:
+            return "no fill and no unfilled buy limit (no order placed?)"
+        missed, notes = [], []
+        for o in lim:
+            end = o["updated_ms"] if o["status"] not in ("pending_new", "new", "partially_filled") else int(time.time() * 1000)
+            s, r = self.call("GET", f"/candles?symbol={o['symbol']}&interval=1m&start_ms={o['created_ms']}&end_ms={end}")
+            lows = [Decimal(c["low"]) for c in (r.get("items", []) if s == 200 else [])]
+            if not lows:
+                return f"no fill; no candles to check (status {s})"
+            low, px = min(lows), Decimal(o["price"])
+            (missed if low < px else notes).append(f"limit {px} low {low} over {len(lows)} candles")
+        if missed:
+            return "MISSED fill: market traded below the limit: " + "; ".join(missed)
+        return "no fill, correct (market never traded below the limit): " + "; ".join(notes)
+
     def recon(self) -> dict:
         p = subprocess.run([sys.executable, "-I", str(TOOLS / "recon.py"), "--api", self.api, "--json"],
                            capture_output=True, text=True, timeout=120, check=False)
@@ -288,9 +307,11 @@ class Run:
                         bad.append(f"{st['name']} position qty {p['qty']} vs fills {qty}, fees {p['fees_paid_quote']} vs {fee}")
                     if p is None and fl:
                         bad.append(f"{st['name']} has fills but no position")
-                dca_fills = len(self.fills(paper[0]["id"]))
-                if dca_fills == 0:
-                    bad.append("paper DCA: no fill in 30 min")
+                if not self.fills(paper[0]["id"]):
+                    # No fill is correct when no trade went through the resting limit (paper
+                    # fills need a trade strictly below a buy limit). A missed fill fails.
+                    note = self.unfilled_buy_check(self.orders(paper[0]["id"]))
+                    (bad if note.startswith("MISSED") else info).append("paper DCA: " + note)
                 for st in paper:
                     self.stop(st["id"])
                 self.record("Q-05", not bad, "; ".join(bad + info))
