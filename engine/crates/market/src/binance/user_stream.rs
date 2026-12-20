@@ -178,7 +178,8 @@ async fn read_until_closed(ws: &mut Ws, tx: &Tx) -> End {
             Message::Close(_) => return End::Disconnected,
             _ => continue,
         };
-        if is_terminated(text.as_str()) {
+        if is_terminated(text.as_str()) || super::parse::is_server_shutdown(text.as_str()) {
+            // Disconnected → reconnect, then Subscribed → every executor reconciles.
             tracing::info!("user stream terminated by server");
             return End::Disconnected;
         }
@@ -350,5 +351,48 @@ mod tests {
             next(&mut s).await,
             UserStreamEvent::Execution { .. }
         ));
+    }
+
+    /// serverShutdown on a connection that stays open: the client reconnects at once (and the
+    /// resubscribe makes the engine reconcile) instead of waiting for the idle timeout.
+    #[tokio::test]
+    async fn server_shutdown_reconnects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut keep = Vec::new();
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+                let Some(Ok(Message::Text(req))) = ws.next().await else {
+                    return;
+                };
+                let v: serde_json::Value = serde_json::from_str(req.as_str()).unwrap();
+                let reply = format!(
+                    r#"{{"id":"{}","status":200,"result":{{"subscriptionId":0}}}}"#,
+                    v["id"].as_str().unwrap()
+                );
+                ws.send(Message::text(reply)).await.unwrap();
+                ws.send(Message::text(
+                    r#"{"subscriptionId":0,"event":{"e":"serverShutdown","E":1}}"#,
+                ))
+                .await
+                .unwrap();
+                keep.push(ws); // never closed by the server
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let p = Params {
+            url,
+            creds: creds(),
+            time: Arc::default(),
+            timeout: Duration::from_secs(5),
+        };
+        let ws = connect_and_subscribe(&p).await.unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(run(ws, p, tx));
+        let mut s = ReceiverStream::new(rx);
+        assert_eq!(next(&mut s).await, UserStreamEvent::Disconnected);
+        assert_eq!(next(&mut s).await, UserStreamEvent::Subscribed);
     }
 }

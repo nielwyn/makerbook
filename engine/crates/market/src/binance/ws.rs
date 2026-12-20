@@ -178,6 +178,10 @@ async fn read_until_closed(ws: &mut Ws, tx: &Tx, observer: &dyn WsObserver) -> E
         // Pings are answered by tungstenite while we keep reading.
         let item = match msg {
             Message::Text(t) => {
+                if super::parse::is_server_shutdown(t.as_str()) {
+                    tracing::info!("market ws: serverShutdown; reconnecting");
+                    return End::Disconnected;
+                }
                 if let Some(e) = event_time_ms(t.as_str()) {
                     observer.on_lag_ms(super::now_ms() - e);
                 }

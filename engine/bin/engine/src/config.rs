@@ -16,6 +16,10 @@ const DEFAULT_BACKFILL_CANDLES: u16 = 500;
 pub const DEFAULT_BACKTEST_SLIPPAGE_BPS: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
 /// Upper bound of MAKERBOOK_BACKFILL_CANDLES (one Binance klines request).
 pub const MAX_BACKFILL_CANDLES: u16 = 1000;
+/// Default [`EngineConfig::max_tob_age_ms`].
+pub const DEFAULT_MAX_TOB_AGE_MS: i64 = 30_000;
+/// Default [`EngineConfig::order_ttl_candles`].
+pub const DEFAULT_ORDER_TTL_CANDLES: u32 = 5;
 
 /// Runtime configuration of the engine.
 #[derive(Debug, Clone)]
@@ -32,6 +36,13 @@ pub struct EngineConfig {
     pub event_buffer: usize,
     /// Closed candles sent first on every StreamMarket (MAKERBOOK_BACKFILL_CANDLES, 0 = off).
     pub backfill_candles: u16,
+    /// New entry (buy) orders are refused when the top of book is older than this
+    /// (default 30 s; no env var, C8 unchanged).
+    pub max_tob_age_ms: i64,
+    /// A resting (limit) order still open this many closed candles of its strategy's interval
+    /// after it was placed is canceled, and the strategy decides again (0 = never; default 5;
+    /// no env var, C8 unchanged).
+    pub order_ttl_candles: u32,
 }
 
 impl EngineConfig {
@@ -101,6 +112,8 @@ impl EngineConfig {
             data_dir,
             event_buffer,
             backfill_candles,
+            max_tob_age_ms: DEFAULT_MAX_TOB_AGE_MS,
+            order_ttl_candles: DEFAULT_ORDER_TTL_CANDLES,
         })
     }
 }

@@ -216,6 +216,8 @@ async fn harness_backfill(
         data_dir: dir.path().to_path_buf(),
         event_buffer: 10_000,
         backfill_candles,
+        max_tob_age_ms: makerbook_engine::config::DEFAULT_MAX_TOB_AGE_MS,
+        order_ttl_candles: makerbook_engine::config::DEFAULT_ORDER_TTL_CANDLES,
     };
     let md = Arc::new(FakeMarketData::default());
     let clock = Arc::new(ManualClock::new(T0));
@@ -1587,6 +1589,8 @@ async fn shutdown_ends_open_streams_and_server_returns() {
         data_dir: dir.path().to_path_buf(),
         event_buffer: 10_000,
         backfill_candles: 0,
+        max_tob_age_ms: makerbook_engine::config::DEFAULT_MAX_TOB_AGE_MS,
+        order_ttl_candles: makerbook_engine::config::DEFAULT_ORDER_TTL_CANDLES,
     };
     let md = Arc::new(FakeMarketData::default());
     let engine = Engine::new(config, md.clone(), Arc::new(ManualClock::new(T0)));

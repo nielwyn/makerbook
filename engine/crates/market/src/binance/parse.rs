@@ -99,6 +99,17 @@ struct WsKline {
     quote_volume: String,
 }
 
+/// Whether `text` is a `serverShutdown` event (raw, combined-stream `data` or WS-API `event`
+/// wrapper). Binance sends it before closing the connection for maintenance; the client must
+/// reconnect as soon as possible, so it is treated as a disconnect.
+pub fn is_server_shutdown(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let ev = v.get("data").or_else(|| v.get("event")).unwrap_or(&v);
+    ev.get("e").and_then(Value::as_str) == Some("serverShutdown")
+}
+
 /// Parses one WebSocket text frame, combined (`{"stream":..,"data":..}`) or raw.
 /// `Ok(None)` = ignorable (subscription acks, unknown event types).
 pub fn parse_stream_message(text: &str) -> Result<Option<MarketEvent>, ExchangeError> {
@@ -921,6 +932,21 @@ mod tests {
             parse_symbol_rules(&btc(), "[]"),
             Err(ExchangeError::Decode(_))
         ));
+    }
+
+    /// Was `server_shutdown_is_not_an_event` (checklist #5/#10): the event was ignored.
+    #[test]
+    fn server_shutdown_is_detected_in_every_wrapper() {
+        for t in [
+            r#"{"e":"serverShutdown","E":1700000000000}"#,
+            r#"{"stream":"btcusdt@trade","data":{"e":"serverShutdown","E":1}}"#,
+            r#"{"subscriptionId":0,"event":{"e":"serverShutdown","E":1}}"#,
+        ] {
+            assert!(is_server_shutdown(t), "{t}");
+        }
+        for t in [r#"{"e":"trade"}"#, "not json", r#"{"result":null,"id":1}"#] {
+            assert!(!is_server_shutdown(t), "{t}");
+        }
     }
 
     #[test]
