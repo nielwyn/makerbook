@@ -301,8 +301,13 @@ class Run:
                     fl = self.fills(st["id"])
                     od = self.orders(st["id"])
                     p = next((x for x in pos["items"] if x["strategy_id"] == st["id"]), None)
-                    qty = sum((Decimal(f["qty"]) * (1 if f["side"] == "buy" else -1) for f in fl), Decimal(0))
-                    fee = sum((Decimal(f["fee"]) for f in fl), Decimal(0))
+                    # C2 (approved 2026-12-20): a fee paid in the base asset reduces the position qty;
+                    # fees_paid_quote values every fee in quote (base-asset fee × fill price).
+                    base = st["symbol"].removesuffix("USDT") if "symbol" in st else "BTC"
+                    qty = sum((Decimal(f["qty"]) * (1 if f["side"] == "buy" else -1)
+                               - (Decimal(f["fee"]) if f["fee_asset"] == base else Decimal(0)) for f in fl), Decimal(0))
+                    fee = sum((Decimal(f["fee"]) * (Decimal(f["price"]) if f["fee_asset"] == base else Decimal(1))
+                               for f in fl), Decimal(0))
                     info.append(f"{st['name']}: {len(od)} orders, {len(fl)} fills")
                     if p is not None and (Decimal(p["qty"]) != qty or Decimal(p["fees_paid_quote"]) != fee):
                         bad.append(f"{st['name']} position qty {p['qty']} vs fills {qty}, fees {p['fees_paid_quote']} vs {fee}")
