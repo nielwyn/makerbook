@@ -1,5 +1,7 @@
 # Grafana file-provisioned alert rules (Grafana 13). Contact point and notification policy: ntfy.yml.
 # Datasource uid from provisioning/datasources/prometheus.yml. Thresholds are seconds or counts.
+# summary = what happened, description = what to do (both shown in the ntfy notification).
+# What each alert means for the operator: RUNBOOK.md "Alerts".
 apiVersion: 1
 groups:
   - orgId: 1
@@ -13,7 +15,7 @@ groups:
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 3600
               to: 0
             datasourceUid: makerbook-prometheus
             model:
@@ -46,15 +48,15 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: 'The kill switch is engaged (makerbook_halted == 1) for 1 m.'
-          description: 'Trading is stopped until POST /api/resume.'
+          summary: 'The kill switch is ON: the engine cancelled open orders and accepts no new ones.'
+          description: 'If you pressed HALT, this is expected. When you want to trade again, press RESUME in the UI (top bar) and start the strategies you want. If you did not press it, find out why first (API log: grep halt). RUNBOOK.md: Kill switch.'
       - uid: makerbook-engine-disconnected
         title: "Engine disconnected"
         condition: C
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 3600
               to: 0
             datasourceUid: makerbook-prometheus
             model:
@@ -87,15 +89,15 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: 'The API has not been connected to the engine (makerbook_api_engine_connected == 0) for 1 m.'
-          description: 'No data also alerts: the API itself is not being scraped.'
+          summary: 'The API has lost its connection to the trading engine for over 1 minute (or the API itself is down).'
+          description: 'Strategies cannot trade or be controlled. Check: docker ps (engine/api healthy?), then docker logs makerbook-staging-engine-1 --since 15m. If a container is down or unhealthy, restart it: make staging-up. RUNBOOK.md: Restart.'
       - uid: makerbook-bad-events
         title: "Bad engine events"
         condition: C
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 3600
               to: 0
             datasourceUid: makerbook-prometheus
             model:
@@ -128,15 +130,15 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: 'The API rejected invalid engine events in the last 10 m.'
-          description: 'See the API log for "bad event" entries.'
+          summary: 'The API rejected malformed events from the engine in the last 10 minutes; some orders or fills may be missing from the UI.'
+          description: 'Not urgent. Look at docker logs makerbook-staging-api-1 --since 15m | grep "bad event" and compare the UI with the testnet account (python3 testing/tools/recon.py). RUNBOOK.md: Logs.'
       - uid: makerbook-tick-to-order-p99
         title: "Tick → order p99 > 0.5 s"
         condition: C
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 3600
               to: 0
             datasourceUid: makerbook-prometheus
             model:
@@ -169,15 +171,15 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: 'Tick → order latency p99 has been above 0.5 s for 10 m.'
-          description: 'No orders = no data = OK.'
+          summary: 'Orders are slow: from new candle to order sent took over 0.5 s (p99) for 10 minutes.'
+          description: 'Usually host overload or a slow exchange. Check host load (top, free -h) and the engine log for timeouts. Nothing to do if it clears by itself.'
       - uid: makerbook-ws-lag-p99
         title: "Market WS lag p99 > 2 s"
         condition: C
         data:
           - refId: A
             relativeTimeRange:
-              from: 600
+              from: 3600
               to: 0
             datasourceUid: makerbook-prometheus
             model:
@@ -210,5 +212,156 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: 'Market WebSocket lag p99 has been above 2 s for 5 m.'
-          description: 'Check the host clock (NTP) and network; lag = local receive time − exchange event time.'
+          summary: 'Market data is arriving late: WebSocket lag p99 above 2 s for 5 minutes.'
+          description: 'Check the host clock (timedatectl: NTP synchronized = yes) and the network. Prices the bots see are old while this lasts.'
+      - uid: makerbook-strategies-stopped
+        title: "Strategies stopped"
+        condition: E
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'max(max_over_time(makerbook_strategies_running[1h]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: B
+              expr: 'max(makerbook_strategies_running)'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: D
+            datasourceUid: __expr__
+            model:
+              refId: D
+              type: reduce
+              expression: B
+              reducer: last
+          - refId: E
+            datasourceUid: __expr__
+            model:
+              refId: E
+              type: math
+              expression: '$C - $D > 0.5'
+        noDataState: OK
+        execErrState: Error
+        for: 2m
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Running strategies dropped{{ with $values.C }} from {{ .Value }}{{ end }}{{ with $values.D }} to {{ .Value }}{{ end }} (vs. the highest count in the last hour).'
+          description: 'If you stopped them yourself, ignore this; it clears within an hour or when they run again. Otherwise a strategy hit an error, risk stop, or the engine restarted (see the Engine restarted alert). Open the UI (http://localhost:3100) > Strategies, read the error, then start the ones you want again. RUNBOOK.md: Strategies stopped.'
+      - uid: makerbook-engine-restarted
+        title: "Engine restarted while strategies were running"
+        condition: E
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'max(resets(makerbook_event_seq[15m]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: B
+              expr: 'max(max_over_time(makerbook_strategies_running[1h]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: D
+            datasourceUid: __expr__
+            model:
+              refId: D
+              type: reduce
+              expression: B
+              reducer: last
+          - refId: E
+            datasourceUid: __expr__
+            model:
+              refId: E
+              type: math
+              expression: '$C > 0 && $D > 0'
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The engine restarted (crash, host reboot or redeploy) while strategies were running. The API marked them stopped ("engine restarted"); they do NOT resume by themselves.'
+          description: 'Testnet orders may still be open with no bot watching them. Open the UI (http://localhost:3100): press HALT (cancels all open orders), then RESUME, then start the strategies again. If it was not a planned redeploy, check why: docker logs makerbook-staging-engine-1 --since 30m. RUNBOOK.md: Engine restarted.'
+      - uid: makerbook-market-data-stale
+        title: "Market data stale"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: '(time() - max by (feed) (makerbook_market_last_event_timestamp_seconds)) and on() (max(makerbook_strategies_running) > 0)'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [180]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No trade, order-book update or candle from {{ $labels.feed }} for {{ with $values.B }}{{ humanizeDuration .Value }}{{ else }}over 3 minutes{{ end }} while strategies are running. The bots are trading blind (new entries are blocked by the stale-price guard).'
+          description: 'Check the internet connection and Binance status (the spot testnet is sometimes down). Engine log: docker logs makerbook-staging-engine-1 --since 15m | grep -i "market ws". If it does not recover within 10 minutes, press HALT in the UI. RUNBOOK.md: Market data stale.'
