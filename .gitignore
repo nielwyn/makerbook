@@ -16,7 +16,8 @@ web/node_modules/
 web/.svelte-kit/
 web/build/
 
-# market data dumps and local state
+# database backups (make backup) and market data dumps / local state
+backups/
 data/
 *.log
 
