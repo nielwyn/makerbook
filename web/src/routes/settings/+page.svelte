@@ -184,7 +184,11 @@
 </section>
 
 <section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-	<h2 class="mb-3 font-semibold">Add testnet credential</h2>
+	<h2 class="mb-3 font-semibold">
+		{venue.value === 'mainnet'
+			? 'Add Binance MAINNET credential (real money)'
+			: 'Add testnet credential'}
+	</h2>
 	<form class="grid max-w-lg gap-3" autocomplete="off" {onsubmit}>
 		<label class="grid gap-1 text-sm">
 			<span class="text-slate-400">Label</span>
