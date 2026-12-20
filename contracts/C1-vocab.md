@@ -21,5 +21,6 @@ OrderStatus::can_transition_to (unlisted = forbidden):
 - new → partially_filled filled canceled expired
 - partially_filled → partially_filled filled canceled expired
 - filled canceled rejected expired → none (terminal)
+- Reopen (approved 2026-12-20): the one exception to terminal — rejected|expired → new|partially_filled|filled, only when the engine reports that an order it wrote off (unknown outcome / vanished from exchange) reappeared on the exchange. Not part of can_transition_to; the engine does it via its own reopen path. filled and canceled stay final.
 
 StrategyState::can_transition_to: stopped→starting; starting→running|stopped; running→stopping; stopping→stopped; error→starting|stopped; any non-error→error.
