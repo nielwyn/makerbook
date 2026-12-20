@@ -15,7 +15,8 @@ contactPoints:
           url: $MAKERBOOK_NTFY_URL
           httpMethod: POST
           # Grafana templates for the webhook body's title/message (ntfy's grafana template shows them).
-          title: '{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }}{{ if gt (len .Alerts) 1 }} ({{ len .Alerts }}){{ end }}'
+          # $MAKERBOOK_ALERT_PREFIX: "[PROD] " on the prod stack (docker-compose.prod.yml), else empty.
+          title: '$MAKERBOOK_ALERT_PREFIX{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }}{{ if gt (len .Alerts) 1 }} ({{ len .Alerts }}){{ end }}'
           message: '{{ range .Alerts }}{{ .Annotations.summary }}{{ if .Annotations.description }} {{ .Annotations.description }}{{ end }}
             {{ end }}'
 policies:

@@ -1,0 +1,56 @@
+# makerbook PROD override: Binance spot MAINNET, REAL MONEY (approved 2026-12-20: "yes, approve
+# real money with $25 cap"). Run from the repo root (= make prod-up):
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.prod.yml \
+#     -p makerbook-prod --env-file .env.prod up -d --build --wait
+# Separate project, images and volumes: runs beside makerbook / makerbook-staging without touching
+# them. Host ports (127.0.0.1 only): web 3200, api 8280, grafana 3201, prometheus 9290.
+# Mainnet needs BOTH MAKERBOOK_VENUE=mainnet and MAKERBOOK_ALLOW_MAINNET=1 (make prod-env writes them
+# to .env.prod); without them this stack trades on the testnet. The engine's compiled limits apply
+# (trend_vol on BTCUSDT only, one live strategy, max 25 USDT at risk; RUNBOOK.md "Prod (real money)").
+# Keys are NEVER set here or in .env.prod: enter them in the prod UI (Settings); the engine checks the
+# key's permissions (spot trading only, withdrawals off, IP-restricted) before using it.
+name: makerbook-prod
+
+services:
+  engine:
+    image: makerbook-engine:prod   # own tag: never replaces the :local / :staging images
+    command: ["makerbook-engine", "--live"]
+    environment:
+      MAKERBOOK_LIVE_ENABLED: "true"
+      MAKERBOOK_VENUE: ${MAKERBOOK_VENUE:-testnet}
+      MAKERBOOK_ALLOW_MAINNET: ${MAKERBOOK_ALLOW_MAINNET:-0}
+      # Empty = the compiled 25 USDT cap; a value may only lower it.
+      MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE: ${MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE:-}
+
+  api:
+    image: makerbook-api:prod
+    environment:
+      MAKERBOOK_CORS_ORIGIN: http://localhost:3200
+      MAKERBOOK_VENUE: ${MAKERBOOK_VENUE:-testnet}
+      MAKERBOOK_ALLOW_MAINNET: ${MAKERBOOK_ALLOW_MAINNET:-0}
+    ports: !override
+      - "127.0.0.1:${MAKERBOOK_API_HOST_PORT:-8280}:8080"
+
+  web:
+    image: makerbook-web:prod
+    ports: !override
+      - "127.0.0.1:3200:80"
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:9290:9090"
+
+  grafana:
+    environment:
+      # Same ntfy contact point/topic (MAKERBOOK_NTFY_TOPIC from .env.prod); titles start with [PROD].
+      MAKERBOOK_ALERT_PREFIX: "[PROD] "
+    ports: !override
+      - "127.0.0.1:3201:3000"
+
+volumes:
+  pgdata:
+    name: makerbook-prod_pgdata
+  grafana-data:
+    name: makerbook-prod_grafana-data
+  prometheus-data:
+    name: makerbook-prod_prometheus-data
