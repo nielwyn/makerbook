@@ -18,6 +18,7 @@ Read this first after any context loss. Everything durable lives here or is link
 - QUICK run #2: results testing/results/quick-20261220T0357*Z (path in scratchpad quick_dir2), until 2026-12-21 09:00 +07. At 04:33Z: Q-03..Q-10 all PASS; Q-11 soak 128 samples running. On finish: read summary.md/status.txt/quick.log, scan logs, fix, report.
 - Backtest study agent → docs/review/2026-12-21-backtest.md (commits + pushes itself).
 - Checklist verification agents (read-only, worktrees in scratchpad, no commits) → scratchpad verify-exec.md / verify-ops.md / verify-quant.md → merge verdicts into docs/review/checklist.md, commit.
+  - exec DONE (docs/review/2026-12-20-verify-exec.md): items 1,2,3,5,6 PARTLY, 4 NOT SATISFIED; bugs proven by tests (dup MARKET POST after timeout+-2013; -1006/-1007 4xx = rejected; unknown-outcome written off + fill dropped; vanished New stays open; in-flight order survives halt; partial buy blocks exit; EMA reject not retried; serverShutdown ignored; no TOB staleness check). checklist item 3 ✅→⚠️. ops, quant pending.
 - Do NOT touch staging (containers, ports 3100/8180/3101/9190, testnet) until QUICK ends.
 
 ## DECISIONS (dated, user-made unless noted)
