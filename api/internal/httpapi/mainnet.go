@@ -80,7 +80,7 @@ func (a *api) pushMainnetCredential(w http.ResponseWriter, r *http.Request, user
 	switch code {
 	case codes.FailedPrecondition, codes.InvalidArgument:
 		badRequest(w, "key refused, not saved: "+msg+
-			" (create a key with only spot trading enabled, withdrawals off, restricted to your IP)")
+			" (create a key with only spot trading enabled; withdrawals must be off; restrict it to your IP)")
 	default:
 		writeError(w, http.StatusServiceUnavailable, codeEngineUnavailable,
 			"engine could not verify the key; not saved, try again")
