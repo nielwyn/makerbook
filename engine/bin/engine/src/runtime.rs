@@ -1532,6 +1532,7 @@ impl StrategyTask {
             }
         };
         self.owned.insert(req.client_order_id.clone());
+        let id = req.client_order_id.clone();
         let submitted = self.exec.submit(req).await;
         self.em.metrics.observe_tick_to_order(received.elapsed());
         match submitted {
@@ -1539,6 +1540,23 @@ impl StrategyTask {
                 if order.status.is_open() {
                     self.open.insert(order.client_order_id.clone(), order);
                 }
+            }
+            Err(ExecError::Exchange(e)) => {
+                // Outcome unknown (checklist #4): the order may exist. It stays pending in the
+                // executor until reconcile settles it; count it as open so its quote stays
+                // reserved and no second order is sent for the same signal meanwhile.
+                let pending = self
+                    .exec
+                    .open_orders()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|o| o.client_order_id == id);
+                if let Some(o) = pending {
+                    tracing::warn!(strategy_id = %self.id, client_order_id = id.as_str(), error = %e, "submit outcome unknown; order kept pending");
+                    self.open.insert(id, o);
+                }
+                self.reject(s, "executor", format!("executor: {e}"));
             }
             Err(e) => {
                 let (code, reason) = match e {

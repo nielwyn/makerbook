@@ -441,9 +441,12 @@ impl MarketData for BinanceTestnet {
 
 #[async_trait::async_trait]
 impl Exchange for BinanceTestnet {
-    /// Idempotent: on timeout/network error the order is looked up by client order id; if the
-    /// exchange does not know it (-2013) it is resubmitted once with the same id. Rate limits
-    /// are returned as-is (never blind-retried).
+    /// Idempotent and never sends the same order twice: on an unknown outcome (timeout,
+    /// network error, 5xx, -1006/-1007) the order is looked up by client order id. Found →
+    /// that order; anything else (including -2013 "does not exist", which a fast MARKET fill
+    /// or a still-in-flight request also produce) → the original unknown-outcome error, so the
+    /// caller keeps the order pending and reconciles it later. Rate limits are returned as-is
+    /// (never blind-retried).
     async fn place_order(&self, req: &OrderRequest) -> Result<Order, ExchangeError> {
         let params = Self::order_params(req)?;
         let first = self.post_order(&params).await;
@@ -454,19 +457,14 @@ impl Exchange for BinanceTestnet {
                 tracing::warn!(client_order_id = req.client_order_id.as_str(), error = %e, "submit outcome unknown; querying");
                 match self.get_order(&req.symbol, &req.client_order_id).await {
                     Ok(o) => Ok(o),
-                    Err(ExchangeError::NotFound(_)) => {
-                        tracing::info!(
+                    Err(q) => {
+                        tracing::warn!(
                             client_order_id = req.client_order_id.as_str(),
-                            "order not on exchange; resubmitting once"
+                            error = %q,
+                            "submit outcome still unknown; not resubmitting (reconcile settles it)"
                         );
-                        match self.post_order(&params).await {
-                            Err(e) if is_duplicate(&e) => {
-                                self.get_order(&req.symbol, &req.client_order_id).await
-                            }
-                            other => other,
-                        }
+                        Err(e)
                     }
-                    Err(other) => Err(other),
                 }
             }
             Err(e) => Err(e),
@@ -861,8 +859,20 @@ pub(crate) mod tests {
         assert!(reqs[1].starts_with("GET /api/v3/order?symbol=BTCUSDT&origClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001&"));
     }
 
+    fn market_req() -> OrderRequest {
+        let mut r = req();
+        r.order_type = OrderType::Market;
+        r.side = Side::Sell;
+        r.price = None;
+        r
+    }
+
+    /// Regression for `bug_market_timeout_then_2013_posts_twice` (checklist #4): a timed-out
+    /// MARKET submit whose lookup says -2013 "does not
+    /// exist" may still have executed (filled orders, or a request still in flight). It must
+    /// not be POSTed again; the caller gets the unknown outcome.
     #[tokio::test]
-    async fn timeout_then_not_found_resubmits_once() {
+    async fn market_timeout_then_2013_does_not_post_twice() {
         let s = stub(vec![
             slow(200, ORDER_FULL),
             Reply {
@@ -874,11 +884,57 @@ pub(crate) mod tests {
         ])
         .await;
         let c = client(&s.url, 300);
-        c.place_order(&req()).await.unwrap();
+        let e = c.place_order(&market_req()).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Timeout), "{e:?}");
         let reqs = s.requests.lock().unwrap().clone();
-        assert_eq!(reqs.len(), 3, "{reqs:?}");
-        assert!(reqs[2].starts_with("POST /api/v3/order?"));
-        assert!(reqs[2].contains("newClientOrderId=mb0190a1b2c3d47e5f8a9b000000000001"));
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        let posts = reqs.iter().filter(|r| r.starts_with("POST ")).count();
+        assert_eq!(posts, 1, "same order POSTed twice: {reqs:?}");
+        assert!(reqs[1].starts_with("GET /api/v3/order?"));
+    }
+
+    /// Regression (checklist #4): -1007 with HTTP 400 is an unknown outcome (looked up, not
+    /// reported as Rejected = "definitely not placed"), and is never resubmitted.
+    #[tokio::test]
+    async fn minus_1007_with_4xx_is_unknown_and_not_resubmitted() {
+        let s = stub(vec![
+            Reply {
+                delay_ms: 0,
+                status: 400,
+                body: r#"{"code":-1007,"msg":"Timeout waiting for response from backend server."}"#
+                    .into(),
+            },
+            Reply {
+                delay_ms: 0,
+                status: 400,
+                body: NOT_FOUND.into(),
+            },
+        ])
+        .await;
+        let c = client(&s.url, 2_000);
+        let e = c.place_order(&req()).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Network(_)), "{e:?}");
+        let reqs = s.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert!(reqs[1].starts_with("GET /api/v3/order?"));
+    }
+
+    /// A lookup that fails for another reason (here 5xx) also leaves the outcome unknown.
+    #[tokio::test]
+    async fn timeout_then_lookup_error_stays_unknown() {
+        let s = stub(vec![
+            slow(200, ORDER_FULL),
+            Reply {
+                delay_ms: 0,
+                status: 503,
+                body: "{}".into(),
+            },
+        ])
+        .await;
+        let c = client(&s.url, 300);
+        let e = c.place_order(&req()).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::Timeout), "{e:?}");
+        assert_eq!(s.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

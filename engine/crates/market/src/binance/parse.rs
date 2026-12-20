@@ -286,8 +286,14 @@ struct ApiError {
     msg: String,
 }
 
-/// Maps a non-success HTTP response: 429/418 → RateLimited, 5xx → Network, other 4xx →
-/// Rejected (Binance `code`/`msg` when the body has them), anything else → Network.
+/// Binance codes meaning "the request may or may not have been executed" (errors.md:
+/// -1006 unexpected response, -1007 timeout waiting for the backend). Whatever the HTTP status,
+/// they are an unknown outcome, never a rejection.
+pub const UNKNOWN_OUTCOME_CODES: [i64; 2] = [-1006, -1007];
+
+/// Maps a non-success HTTP response: 429/418 → RateLimited, 5xx → Network, -1006/-1007 (any
+/// status) → Network (outcome unknown), other 4xx → Rejected (Binance `code`/`msg` when the
+/// body has them), anything else → Network.
 pub fn map_http_error(status: u16, retry_after_s: Option<u64>, body: &str) -> ExchangeError {
     match status {
         429 | 418 => ExchangeError::RateLimited {
@@ -295,6 +301,9 @@ pub fn map_http_error(status: u16, retry_after_s: Option<u64>, body: &str) -> Ex
         },
         500..=599 => ExchangeError::Network(format!("http {status}")),
         400..=499 => match serde_json::from_str::<ApiError>(body) {
+            Ok(e) if UNKNOWN_OUTCOME_CODES.contains(&e.code) => {
+                ExchangeError::Network(format!("execution status unknown ({}): {}", e.code, e.msg))
+            }
             Ok(e) => ExchangeError::Rejected {
                 code: e.code,
                 message: e.msg,
@@ -950,6 +959,26 @@ mod tests {
             map_http_error(302, None, ""),
             ExchangeError::Network(_)
         ));
+    }
+
+    /// -1006/-1007 mean "execution status unknown" with any HTTP status: never a rejection
+    /// (a Rejected submit is treated as definitely not placed).
+    #[test]
+    fn minus_1006_1007_with_4xx_are_unknown_outcome() {
+        for (status, code) in [(400, -1006), (408, -1007), (400, -1007), (429, -1007)] {
+            let body = format!(
+                r#"{{"code":{code},"msg":"Timeout waiting for response from backend server. Send status unknown; execution status unknown."}}"#
+            );
+            let e = map_http_error(status, None, &body);
+            if status == 429 {
+                assert!(matches!(e, ExchangeError::RateLimited { .. }), "{e:?}");
+            } else {
+                assert!(
+                    matches!(e, ExchangeError::Network(_)),
+                    "{status} {code}: {e:?}"
+                );
+            }
+        }
     }
 
     const ORDER_FULL: &str = include_str!("../../tests/fixtures/order_full.json");
