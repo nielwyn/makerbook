@@ -10,7 +10,8 @@ use std::time::Duration;
 use makerbook_domain::{Fill, Order};
 use makerbook_market::WsObserver;
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
+    Encoder, Histogram, HistogramOpts, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    TextEncoder,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -50,6 +51,8 @@ pub struct EngineMetrics {
     pub halted: IntGauge,
     /// Strategies currently running.
     pub strategies_running: IntGauge,
+    /// Engine clock (unix seconds) of the last market event per feed (`<venue>/<symbol>`).
+    pub market_last_event: IntGaugeVec,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -78,6 +81,14 @@ fn counter_vec(reg: &Registry, name: &str, help: &str, labels: &[&str]) -> IntCo
     reg.register(Box::new(c.clone()))
         .expect("metric names are unique");
     c
+}
+
+fn gauge_vec(reg: &Registry, name: &str, help: &str, labels: &[&str]) -> IntGaugeVec {
+    let g =
+        IntGaugeVec::new(Opts::new(name, help), labels).expect("static gauge options are valid");
+    reg.register(Box::new(g.clone()))
+        .expect("metric names are unique");
+    g
 }
 
 fn gauge(reg: &Registry, name: &str, help: &str) -> IntGauge {
@@ -135,6 +146,12 @@ impl EngineMetrics {
                 "makerbook_strategies_running",
                 "Strategies currently running.",
             ),
+            market_last_event: gauge_vec(
+                &r,
+                "makerbook_market_last_event_timestamp_seconds",
+                "Unix time (s) the engine last received a trade, depth update or candle, per feed.",
+                &["feed"],
+            ),
             registry: r,
         }
     }
@@ -161,6 +178,14 @@ impl EngineMetrics {
     /// Counts one rejected signal.
     pub fn on_rejection(&self, code: &str) {
         self.risk_rejections.with_label_values(&[code]).inc();
+    }
+
+    /// Records that `feed` (`<venue>/<symbol lowercase>`, bounded) delivered a market event
+    /// at engine time `now_ms`.
+    pub fn on_market_event(&self, feed: &str, now_ms: i64) {
+        self.market_last_event
+            .with_label_values(&[feed])
+            .set(now_ms.div_euclid(1000));
     }
 
     /// Records the time from candle receipt to submit return.
@@ -295,6 +320,7 @@ mod tests {
         "makerbook_event_seq",
         "makerbook_halted",
         "makerbook_strategies_running",
+        "makerbook_market_last_event_timestamp_seconds",
     ];
 
     async fn get(addr: SocketAddr, req: &str) -> String {
@@ -311,6 +337,7 @@ mod tests {
         m.orders.with_label_values(&["paper", "new"]).inc();
         m.fills.with_label_values(&["paper", "maker"]).inc();
         m.on_rejection("max_order");
+        m.on_market_event("public/btcusdt", 1_700_000_000_000);
     }
 
     #[test]
@@ -328,6 +355,13 @@ mod tests {
             2
         );
         assert_eq!(m.tick_to_order.get_sample_count(), 1);
+        m.on_market_event("testnet/btcusdt", 1_700_000_001_999);
+        assert_eq!(
+            m.market_last_event
+                .with_label_values(&["testnet/btcusdt"])
+                .get(),
+            1_700_000_001
+        );
         let text = String::from_utf8(render(m.registry())).unwrap();
         for n in NAMES {
             assert!(text.contains(n), "missing {n} in\n{text}");

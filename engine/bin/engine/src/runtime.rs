@@ -315,7 +315,13 @@ impl Engine {
             return Ok(Arc::clone(m));
         }
         let rules = self.symbol_rules(symbol).await?;
-        let feed = MarketFeed::start(Arc::clone(&self.md), symbol.clone(), interval)
+        let md: Arc<dyn MarketData> = Arc::new(StampedMarketData::new(
+            Arc::clone(&self.md),
+            "public",
+            self.metrics.clone(),
+            Arc::clone(&self.clock),
+        ));
+        let feed = MarketFeed::start(md, symbol.clone(), interval)
             .await
             .map_err(|e| Status::unavailable(format!("market feed for {symbol}: {e}")))?;
         let exec = PaperExecutor::start(
@@ -401,6 +407,12 @@ impl Engine {
         let md: Arc<dyn MarketData> = Arc::new(ObservedMarketData::new(
             venue,
             Arc::new(self.metrics.clone()),
+            Arc::clone(&self.clock),
+        ));
+        let md: Arc<dyn MarketData> = Arc::new(StampedMarketData::new(
+            md,
+            "testnet",
+            self.metrics.clone(),
             Arc::clone(&self.clock),
         ));
         let feed = MarketFeed::start(md, symbol.clone(), interval)
@@ -1211,6 +1223,80 @@ impl MarketData for ObservedMarketData {
             }
             Err(ExchangeError::Disconnected) => disconnected = true,
             Err(_) => {}
+        })))
+    }
+
+    async fn depth_snapshot(
+        &self,
+        symbol: &Symbol,
+        limit: u16,
+    ) -> Result<BookSnapshot, ExchangeError> {
+        self.inner.depth_snapshot(symbol, limit).await
+    }
+
+    async fn klines(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        start_ms: TsMs,
+        end_ms: TsMs,
+        limit: u16,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        self.inner
+            .klines(symbol, interval, start_ms, end_ms, limit)
+            .await
+    }
+
+    async fn symbol_rules(&self, symbol: &Symbol) -> Result<SymbolRules, ExchangeError> {
+        self.inner.symbol_rules(symbol).await
+    }
+}
+
+/// Market data whose streams stamp `makerbook_market_last_event_timestamp_seconds{feed}` with
+/// the engine clock on every trade, depth update or candle (market-data-stale alert). The feed
+/// label is `<venue>/<symbol lowercase>` (bounded: two venues × the configured symbols).
+pub(crate) struct StampedMarketData {
+    inner: Arc<dyn MarketData>,
+    venue: &'static str,
+    metrics: EngineMetrics,
+    clock: Arc<dyn Clock>,
+}
+
+impl StampedMarketData {
+    pub(crate) fn new(
+        inner: Arc<dyn MarketData>,
+        venue: &'static str,
+        metrics: EngineMetrics,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            inner,
+            venue,
+            metrics,
+            clock,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl MarketData for StampedMarketData {
+    fn exchange(&self) -> &'static str {
+        self.inner.exchange()
+    }
+
+    async fn subscribe(
+        &self,
+        symbol: &Symbol,
+        streams: &[StreamKind],
+    ) -> Result<MarketStream, ExchangeError> {
+        let stream = self.inner.subscribe(symbol, streams).await?;
+        let metrics = self.metrics.clone();
+        let clock = Arc::clone(&self.clock);
+        let label = format!("{}/{}", self.venue, symbol.to_string().to_ascii_lowercase());
+        Ok(Box::pin(stream.inspect(move |item| {
+            if item.is_ok() {
+                metrics.on_market_event(&label, clock.now_ms());
+            }
         })))
     }
 
@@ -2130,6 +2216,14 @@ mod tests {
         }
         assert_eq!(metrics.tick_to_order.get_sample_count(), 1);
         assert!(metrics.orders.with_label_values(&["paper", "new"]).get() >= 1);
+        // The paper feed stamps its last market event (market-data-stale alert).
+        assert_eq!(
+            metrics
+                .market_last_event
+                .with_label_values(&["public/btcusdt"])
+                .get(),
+            T0.div_euclid(1000)
+        );
         assert_eq!(
             metrics.event_seq.get(),
             i64::try_from(engine.bus.last_seq()).unwrap()
@@ -2284,6 +2378,32 @@ mod tests {
             1
         );
         assert_eq!(observed.exchange(), "binance");
+    }
+
+    #[tokio::test]
+    async fn stamped_market_data_records_last_event_per_feed() {
+        let md = Arc::new(FakeMd::default());
+        let metrics = EngineMetrics::new();
+        let clock = Arc::new(ManualClock::new(T0 + 1_500));
+        let stamped = StampedMarketData::new(md.clone(), "testnet", metrics.clone(), clock);
+        let btc = Symbol::parse("BTCUSDT").unwrap();
+        let mut s = stamped
+            .subscribe(&btc, &[StreamKind::Trades])
+            .await
+            .unwrap();
+        let gauge = || {
+            metrics
+                .market_last_event
+                .with_label_values(&["testnet/btcusdt"])
+                .get()
+        };
+        md.push(Err(ExchangeError::Disconnected));
+        let _ = s.next().await.unwrap();
+        assert_eq!(gauge(), 0, "errors are not market events");
+        md.candle(0, dec!(1));
+        let _ = s.next().await.unwrap();
+        assert_eq!(gauge(), (T0 + 1_500).div_euclid(1000));
+        assert_eq!(stamped.exchange(), "binance");
     }
 
     #[tokio::test]
