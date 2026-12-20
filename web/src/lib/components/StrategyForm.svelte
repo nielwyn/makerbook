@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { venue } from '$lib/state/venue.svelte';
 	import { ApiError } from '$lib/api';
 	import {
 		INTERVALS,
@@ -426,7 +427,9 @@
 			<select id={fid('mode')} class={inputCls} bind:value={mode}>
 				<option value="paper">paper</option>
 				<option value="live" disabled={!liveEnabled}>
-					live (testnet){liveEnabled ? '' : ' — not enabled'}
+					live ({venue.value === 'mainnet' ? 'MAINNET — real money' : 'testnet'}){liveEnabled
+						? ''
+						: ' — not enabled'}
 				</option>
 			</select>
 			{@render err('mode')}
@@ -434,7 +437,9 @@
 	</div>
 	{#if mode === 'live'}
 		<p class="rounded border border-amber-600 bg-amber-950 p-2 text-sm text-amber-300" role="alert">
-			Live mode places real orders on the Binance spot testnet with your stored trade-only keys.
+			{venue.value === 'mainnet'
+				? 'Live mode places REAL-MONEY orders on Binance spot mainnet (capped at 25 USDT at risk, trend_vol on BTCUSDT only).'
+				: 'Live mode places real orders on the Binance spot testnet with your stored trade-only keys.'}
 		</p>
 	{/if}
 
