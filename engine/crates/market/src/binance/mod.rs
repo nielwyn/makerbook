@@ -5,6 +5,7 @@ pub mod parse;
 pub mod sign;
 pub mod trade;
 pub mod user_stream;
+pub mod venue;
 mod ws;
 
 pub use ws::{NoopWsObserver, WsObserver};

@@ -34,6 +34,7 @@ use crate::config::EngineConfig;
 use crate::convert::{self, exchange_status};
 use crate::credentials::{default_factory, Credentials, ExchangeFactory, SwitchableExchange};
 use crate::events::EventBus;
+use crate::mainnet::{self, AtRiskBook};
 use crate::metrics::EngineMetrics;
 use crate::pb;
 
@@ -184,6 +185,13 @@ pub struct Engine {
     strategies: Mutex<BTreeMap<StrategyId, StrategyEntry>>,
     halt_lock: tokio::sync::Mutex<()>,
     pub(crate) credentials: Credentials,
+    /// Mainnet: result of the last API-key permission check (Err = not verified / unsafe;
+    /// live mainnet trading is refused until Ok).
+    key_status: Mutex<Result<(), String>>,
+    /// Mainnet: the hourly key re-check task (spawned on the first verified key).
+    key_recheck: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Mainnet: quote at risk per live strategy (the cap is across all of them).
+    at_risk: Arc<AtRiskBook>,
     metrics: EngineMetrics,
     /// Set once on shutdown: every open StreamMarket / StreamEvents ends with UNAVAILABLE.
     closing: watch::Sender<bool>,
@@ -211,7 +219,8 @@ impl Engine {
     /// Builds the engine (no feeds are started until first use). Live trading uses the
     /// Binance spot testnet ([`default_factory`]).
     pub fn new(config: EngineConfig, md: Arc<dyn MarketData>, clock: Arc<dyn Clock>) -> Arc<Self> {
-        Self::new_with(config, md, clock, default_factory())
+        let venue = config.venue;
+        Self::new_with(config, md, clock, default_factory(venue))
     }
 
     /// Like [`Engine::new`] with an injectable live venue factory (test hook: pass a factory
@@ -255,6 +264,9 @@ impl Engine {
             strategies: Mutex::new(BTreeMap::new()),
             halt_lock: tokio::sync::Mutex::new(()),
             credentials: Credentials::new(),
+            key_status: Mutex::new(Err("no API key verified yet".into())),
+            key_recheck: Mutex::new(None),
+            at_risk: Arc::new(AtRiskBook::new()),
             metrics,
             closing: watch::channel(false).0,
             open_market_streams: Arc::default(),
@@ -342,11 +354,27 @@ impl Engine {
 
     /// SetExchangeCredentials: validates and stores; a running live venue is rebuilt with the
     /// new keys and the user stream resubscribes.
+    ///
+    /// Mainnet: the new key's permissions are checked first ([`mainnet::check_key`]); an unsafe
+    /// or unverifiable key is refused (FAILED_PRECONDITION with the reason) and not stored.
     pub(crate) async fn set_credentials(
-        &self,
+        self: &Arc<Self>,
         req: &pb::SetExchangeCredentialsRequest,
     ) -> Result<(), Status> {
-        self.credentials.set_from_pb(req)?;
+        let parsed = Credentials::parse_pb(req)?;
+        if self.config.venue.is_mainnet() {
+            let ex = (self.factory)(&parsed.to_testnet())
+                .map_err(|e| Status::failed_precondition(format!("mainnet client: {e}")))?;
+            if let Err(reason) = mainnet::check_key(ex.as_ref()).await {
+                tracing::warn!(%reason, "mainnet API key refused");
+                *lock(&self.key_status) = Err(reason.clone());
+                return Err(Status::failed_precondition(reason));
+            }
+            *lock(&self.key_status) = Ok(());
+            tracing::info!("mainnet API key verified: spot trading only, IP-restricted");
+            self.spawn_key_recheck();
+        }
+        self.credentials.set(parsed);
         let live = self.live.lock().await;
         if let (Some(v), Some(creds)) = (live.as_ref(), self.credentials.get()) {
             let ex = (self.factory)(&creds.to_testnet())
@@ -358,8 +386,59 @@ impl Engine {
         Ok(())
     }
 
+    /// Mainnet: Ok only after a successful key check. Testnet: always Ok.
+    fn mainnet_key_ok(&self) -> Result<(), Status> {
+        if !self.config.venue.is_mainnet() {
+            return Ok(());
+        }
+        lock(&self.key_status).clone().map_err(|reason| {
+            Status::failed_precondition(format!("mainnet API key not verified: {reason}"))
+        })
+    }
+
+    /// Mainnet: re-checks the current key's permissions (the hourly task calls this). On
+    /// failure live mainnet trading is refused and the engine halts (cancels orders, stops
+    /// strategies, emits `halted` → API alert). Returns the check result.
+    pub async fn recheck_mainnet_key(&self) -> Result<(), String> {
+        if !self.config.venue.is_mainnet() {
+            return Ok(());
+        }
+        let Some(creds) = self.credentials.get() else {
+            return Ok(());
+        };
+        let res = match (self.factory)(&creds.to_testnet()) {
+            Ok(ex) => mainnet::check_key(ex.as_ref()).await,
+            Err(e) => Err(format!("mainnet client: {e}")),
+        };
+        *lock(&self.key_status) = res.clone();
+        if let Err(reason) = &res {
+            tracing::error!(%reason, "mainnet API key re-check failed; halting");
+            self.halt(&format!("mainnet key check failed: {reason}"))
+                .await;
+        }
+        res
+    }
+
+    fn spawn_key_recheck(self: &Arc<Self>) {
+        let mut slot = lock(&self.key_recheck);
+        if slot.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        *slot = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(mainnet::KEY_RECHECK_EVERY).await;
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                let _ = engine.recheck_mainnet_key().await;
+            }
+        }));
+    }
+
     /// The live venue; built (and its user stream started) on first use.
     async fn live_venue(&self) -> Result<Arc<SwitchableExchange>, Status> {
+        self.mainnet_key_ok()?;
         let mut live = self.live.lock().await;
         if let Some(v) = live.as_ref() {
             return Ok(Arc::clone(&v.ex));
@@ -382,7 +461,7 @@ impl Engine {
             generation,
             user_stream,
         });
-        tracing::info!("live venue (testnet) ready");
+        tracing::info!(venue = self.config.venue.as_str(), "live venue ready");
         Ok(ex)
     }
 
@@ -584,6 +663,17 @@ impl Engine {
                 if self.credentials.get().is_none() {
                     return Err(Status::failed_precondition("no testnet credentials"));
                 }
+                if self.config.venue.is_mainnet() {
+                    // Kind/symbol/balance here; "one live strategy" again under the slot lock.
+                    mainnet::check_start(
+                        kind,
+                        &symbol,
+                        quote_balance,
+                        self.config.mainnet_max_at_risk_quote,
+                        false,
+                    )?;
+                    self.mainnet_key_ok()?;
+                }
             }
             Mode::Backtest => {
                 return Err(Status::invalid_argument(
@@ -609,6 +699,18 @@ impl Engine {
                 return Err(Status::already_exists(format!(
                     "strategy {id} is already running"
                 )));
+            }
+            if mode == Mode::Live && self.config.venue.is_mainnet() {
+                let other_live = map.iter().any(|(k, e)| {
+                    *k != id && e.mode == Mode::Live && is_active(lock(&e.shared).state)
+                });
+                mainnet::check_start(
+                    kind,
+                    &symbol,
+                    quote_balance,
+                    self.config.mainnet_max_at_risk_quote,
+                    other_live,
+                )?;
             }
             // A restart (same engine process) continues today's loss and the drawdown peak.
             risk_carry = map.get(&id).and_then(|e| lock(&e.shared).risk_carry);
@@ -818,7 +920,16 @@ impl Engine {
             shared: Arc::clone(shared),
             max_tob_age_ms: self.config.max_tob_age_ms,
             order_ttl_candles: self.config.order_ttl_candles,
+            mainnet_cap: (mode == Mode::Live && self.config.venue.is_mainnet()).then(|| {
+                (
+                    self.config.mainnet_max_at_risk_quote,
+                    Arc::clone(&self.at_risk),
+                )
+            }),
+            mark,
         };
+        // Count a restored position and open buys before the first candle.
+        task.sync_shared();
         tokio::spawn(task.run(control_rx, candles, exec_rx));
         Ok(control_tx)
     }
@@ -1570,6 +1681,10 @@ struct StrategyTask {
     max_tob_age_ms: i64,
     /// Resting orders older than this many candles are canceled (0 = never).
     order_ttl_candles: u32,
+    /// Live on mainnet: (cap, shared at-risk book). Buys that would exceed the cap are refused.
+    mainnet_cap: Option<(Decimal, Arc<AtRiskBook>)>,
+    /// Last close (mark price for the at-risk value).
+    mark: Decimal,
 }
 
 impl StrategyTask {
@@ -1627,6 +1742,15 @@ impl StrategyTask {
         s.position = self.position.clone();
         s.open_orders = self.open.clone();
         s.risk_carry = Some(self.risk.carry());
+        drop(s);
+        if let Some((_, book)) = &self.mainnet_cap {
+            book.set(self.id, self.at_risk_now());
+        }
+    }
+
+    /// This strategy's quote at risk: position at mark + open buy notional.
+    fn at_risk_now(&self) -> Decimal {
+        mainnet::at_risk(self.position.qty, self.mark, self.reserved())
     }
 
     /// Returns false when the task must exit.
@@ -1642,6 +1766,7 @@ impl StrategyTask {
         // Apply any executor events that happened before this candle.
         self.drain(exec_rx);
         self.expire_resting(c, exec_rx).await;
+        self.mark = c.close;
         let equity = self.quote_balance + self.position.qty * c.close;
         self.risk.on_close(c.close);
         if let Some(breach) = self.risk.on_mark(equity, c.close_time_ms) {
@@ -1772,6 +1897,18 @@ impl StrategyTask {
                 return;
             }
         };
+        if let (Some((cap, book)), Side::Buy) = (&self.mainnet_cap, req.side) {
+            // Market orders carry no price: value them at the ask (else the close).
+            let px = req
+                .price
+                .or_else(|| tob.map(|t| t.ask.price))
+                .unwrap_or(c.close);
+            let now = book.others(self.id) + self.at_risk_now();
+            if let Err(reason) = mainnet::check_order(now, px * req.qty, *cap) {
+                self.reject(s, "mainnet_cap", reason);
+                return;
+            }
+        }
         self.owned.insert(req.client_order_id.clone());
         let id = req.client_order_id.clone();
         let submitted = self.exec.submit(req).await;
@@ -1976,6 +2113,7 @@ mod tests {
         BookSnapshot, ExchangeError, FeeSchedule, MarketEvent, MarketStream, StreamKind,
     };
     use makerbook_exec::ManualClock;
+    use makerbook_market::Venue;
     use rust_decimal_macros::dec;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -2054,6 +2192,8 @@ mod tests {
             backfill_candles,
             max_tob_age_ms: crate::config::DEFAULT_MAX_TOB_AGE_MS,
             order_ttl_candles: crate::config::DEFAULT_ORDER_TTL_CANDLES,
+            venue: Venue::Testnet,
+            mainnet_max_at_risk_quote: crate::mainnet::MAINNET_MAX_AT_RISK_QUOTE,
         };
         Engine::new(config, md, Arc::new(ManualClock::new(now)))
     }
@@ -2188,6 +2328,8 @@ mod tests {
             backfill_candles: 0,
             max_tob_age_ms: crate::config::DEFAULT_MAX_TOB_AGE_MS,
             order_ttl_candles: crate::config::DEFAULT_ORDER_TTL_CANDLES,
+            venue: Venue::Testnet,
+            mainnet_max_at_risk_quote: crate::mainnet::MAINNET_MAX_AT_RISK_QUOTE,
         };
         let md = Arc::new(FakeMd::default());
         let metrics = EngineMetrics::new();
@@ -2195,7 +2337,7 @@ mod tests {
             config,
             md.clone(),
             Arc::new(ManualClock::new(T0)),
-            default_factory(),
+            default_factory(Venue::Testnet),
             metrics.clone(),
         );
         let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();

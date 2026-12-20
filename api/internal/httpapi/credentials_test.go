@@ -34,6 +34,12 @@ var (
 // newCredEnv is newEnv plus a Box and a recording engine.
 func newCredEnv(t *testing.T) (*env, *testengine.Fake) {
 	t.Helper()
+	return newCredEnvVenue(t, "")
+}
+
+// newCredEnvVenue is newCredEnv with Cfg.Venue set (mainnet tests).
+func newCredEnvVenue(t *testing.T, venue string) (*env, *testengine.Fake) {
+	t.Helper()
 	s := testengine.NewStore(t)
 	f := testengine.Start(t)
 	c, err := grpcclient.Dial(f.Addr)
@@ -49,6 +55,7 @@ func newCredEnv(t *testing.T) (*env, *testengine.Fake) {
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	cfg := config.Config{
 		JWTSecret: []byte("0123456789abcdef0123456789abcdef"), CORSOrigin: "http://localhost:5173", DefaultMode: "paper",
+		Venue: venue,
 	}
 	reg := prometheus.NewRegistry()
 	tr := grpcclient.NewStatusTracker()

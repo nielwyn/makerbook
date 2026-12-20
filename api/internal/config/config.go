@@ -22,12 +22,25 @@ type Config struct {
 	// KeyEncryptionKey is MAKERBOOK_KEY_ENCRYPTION_KEY: standard base64 of exactly 32 bytes
 	// (AES-256-GCM key for exchange credentials). Required.
 	KeyEncryptionKey string
+	// Venue is MAKERBOOK_VENUE: "testnet" (default) or "mainnet" (approved 2026-12-20; REAL MONEY,
+	// also needs MAKERBOOK_ALLOW_MAINNET=1). On mainnet the API adds the mainnet strategy checks
+	// and the UI shows the real-money banner. The engine enforces the same rules on its own.
+	Venue string
 }
+
+// IsMainnet reports whether the API serves a mainnet (real money) stack.
+func (c Config) IsMainnet() bool { return c.Venue == VenueMainnet }
+
+// Venues (C8 MAKERBOOK_VENUE).
+const (
+	VenueTestnet = "testnet"
+	VenueMainnet = "mainnet"
+)
 
 // String redacts secrets so a Config can be printed safely.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{APIListen:%q EngineAddr:%q DatabaseURL:*** CORSOrigin:%q LogLevel:%q LogFormat:%q DefaultMode:%q JWTSecret:*** BootstrapEmail:%q BootstrapPassword:*** KeyEncryptionKey:***}",
-		c.APIListen, c.EngineAddr, c.CORSOrigin, c.LogLevel, c.LogFormat, c.DefaultMode, c.BootstrapEmail)
+	return fmt.Sprintf("Config{APIListen:%q EngineAddr:%q DatabaseURL:*** CORSOrigin:%q LogLevel:%q LogFormat:%q DefaultMode:%q JWTSecret:*** BootstrapEmail:%q BootstrapPassword:*** KeyEncryptionKey:*** Venue:%q}",
+		c.APIListen, c.EngineAddr, c.CORSOrigin, c.LogLevel, c.LogFormat, c.DefaultMode, c.BootstrapEmail, c.Venue)
 }
 
 // GoString redacts secrets for %#v.
@@ -59,6 +72,7 @@ func Load(getenv func(string) string) (Config, error) {
 		BootstrapEmail:    getenv("MAKERBOOK_BOOTSTRAP_EMAIL"),
 		BootstrapPassword: getenv("MAKERBOOK_BOOTSTRAP_PASSWORD"),
 		KeyEncryptionKey:  getenv("MAKERBOOK_KEY_ENCRYPTION_KEY"),
+		Venue:             get("MAKERBOOK_VENUE", VenueTestnet),
 	}
 	if c.DatabaseURL == "" {
 		return Config{}, errors.New("config: MAKERBOOK_DATABASE_URL is required")
@@ -79,6 +93,15 @@ func Load(getenv func(string) string) (Config, error) {
 	case "paper", "live":
 	default:
 		return Config{}, fmt.Errorf("config: MAKERBOOK_MODE must be paper or live, got %q", c.DefaultMode)
+	}
+	switch c.Venue {
+	case VenueTestnet:
+	case VenueMainnet:
+		if getenv("MAKERBOOK_ALLOW_MAINNET") != "1" {
+			return Config{}, errors.New("config: MAKERBOOK_VENUE=mainnet (REAL MONEY) also needs MAKERBOOK_ALLOW_MAINNET=1")
+		}
+	default:
+		return Config{}, fmt.Errorf("config: MAKERBOOK_VENUE must be testnet or mainnet, got %q", c.Venue)
 	}
 	switch c.LogFormat {
 	case "json", "text":

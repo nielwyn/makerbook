@@ -34,6 +34,9 @@ ENVIRONMENT:
                                  (https://testnet.binance.vision)
     MAKERBOOK_BINANCE_TESTNET_WS_URL    live market-data WebSocket, testnet only
                                  (wss://stream.testnet.binance.vision)
+    MAKERBOOK_VENUE              live venue: testnet | mainnet (testnet)
+    MAKERBOOK_ALLOW_MAINNET      must be 1 for VENUE=mainnet (REAL MONEY), else refuse to start
+    MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE  lower the compiled 25 USDT mainnet cap (unset = 25)
     MAKERBOOK_DATA_DIR           historical data dir (./data)
     MAKERBOOK_EVENT_BUFFER       events kept for resume (10000)
     MAKERBOOK_BACKFILL_CANDLES   closed candles sent first on each StreamMarket
@@ -126,12 +129,19 @@ async fn main() -> anyhow::Result<()> {
     if live && !config.live_enabled {
         tracing::warn!("--live given but MAKERBOOK_LIVE_ENABLED is not true; live mode stays off");
     }
+    if config.venue.is_mainnet() {
+        tracing::warn!(
+            cap_quote = %config.mainnet_max_at_risk_quote,
+            "VENUE = MAINNET (REAL MONEY): live orders go to Binance spot mainnet"
+        );
+    }
     let listen = config.listen;
+    let venue = config.venue;
     let engine = Engine::new_with_metrics(
         config,
         Arc::new(md),
         Arc::new(SystemClock),
-        default_factory(),
+        default_factory(venue),
         metrics.clone(),
     );
     // Fires once shutdown starts so the metrics listener stops with the gRPC server.
@@ -200,6 +210,7 @@ mod tests {
         assert!(HELP.contains("MAKERBOOK_BINANCE_TESTNET_REST_URL"));
         assert!(HELP.contains("MAKERBOOK_BINANCE_TESTNET_WS_URL"));
         assert!(HELP.contains("MAKERBOOK_BACKFILL_CANDLES"));
+        assert!(HELP.contains("MAKERBOOK_VENUE") && HELP.contains("MAKERBOOK_ALLOW_MAINNET"));
     }
 
     #[test]

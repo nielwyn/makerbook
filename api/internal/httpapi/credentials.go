@@ -117,7 +117,17 @@ func (a *api) createCredential(w http.ResponseWriter, r *http.Request) {
 		internal(w, a.Log, r, "create credential", err)
 		return
 	}
-	if a.Pusher != nil {
+	if a.Cfg.IsMainnet() {
+		// Mainnet: the engine must accept the key (permission check) or it is not kept.
+		if a.Pusher == nil {
+			_ = a.Store.DeleteCredential(context.WithoutCancel(r.Context()), uid, id)
+			internal(w, a.Log, r, "create credential", errors.New("no credential pusher"))
+			return
+		}
+		if !a.pushMainnetCredential(w, r, uid, id) {
+			return
+		}
+	} else if a.Pusher != nil {
 		// Detached from the request so a client disconnect does not abort the push (3 s deadline).
 		_ = a.Pusher.Push(context.WithoutCancel(r.Context()), uid)
 	}

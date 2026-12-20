@@ -154,6 +154,7 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_USERS_ALLOW_SIGN_UP: "false"
       MAKERBOOK_NTFY_TOPIC: ${MAKERBOOK_NTFY_TOPIC:-}   # empty = alert notifications off
+      MAKERBOOK_ALERT_PREFIX: ""   # alert title prefix; the prod override sets "[PROD] "
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro

@@ -15,6 +15,11 @@
 - MAKERBOOK_BINANCE_REST_URL — engine — https://api.binance.com — public market-data endpoints only
 - MAKERBOOK_BINANCE_TESTNET_REST_URL — engine — https://testnet.binance.vision — trading; host must be testnet.binance.vision
 - MAKERBOOK_BINANCE_TESTNET_WS_URL — engine — wss://stream.testnet.binance.vision — user-data stream (step 10 verifies path)
+- MAKERBOOK_VENUE — engine, api — testnet — live venue: testnet|mainnet. mainnet = Binance spot REAL MONEY, hosts fixed in engine/crates/market/src/binance/venue.rs (no URL override); engine and api refuse to start with mainnet unless MAKERBOOK_ALLOW_MAINNET=1 (approved 2026-12-20)
+- MAKERBOOK_ALLOW_MAINNET — engine, api — unset — second mainnet opt-in, must be exactly 1; alone it changes nothing (approved 2026-12-20)
+- MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE — engine — unset = 25 — mainnet cap in USDT across all strategies; may only lower the compiled 25 (> 25, <= 0 or invalid → engine refuses to start) (approved 2026-12-20)
+- MAKERBOOK_NTFY_TOPIC — grafana (compose) — unset = alerts off — ntfy.sh topic; only in .env files, never tracked (approved 2026-12-20: prod alerts use the same topic, titles prefixed "[PROD] ")
+- SetExchangeCredentials `testnet` stays a fixed legacy flag (true; DB CHECK unchanged): the venue comes only from the engine env above (approved 2026-12-20)
 - MAKERBOOK_DATA_DIR — engine — ./data — historical dumps (step 05), gitignored
 - MAKERBOOK_EVENT_BUFFER — engine — 10000 — C4 rule 3
 - MAKERBOOK_LOG — engine, api — info

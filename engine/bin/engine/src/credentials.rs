@@ -1,4 +1,5 @@
-//! In-memory exchange credentials (testnet only), the live exchange factory and the
+//! In-memory exchange credentials, the live exchange factory (testnet by default; mainnet only
+//! with the double opt-in, see [`makerbook_market::Venue`]) and the
 //! credential-swappable exchange the live executors use. Secrets never appear in Debug or logs.
 
 use std::sync::{Arc, PoisonError, RwLock};
@@ -8,17 +9,20 @@ use makerbook_domain::{
     MarketData, MarketStream, Order, OrderRequest, StreamKind, Symbol, SymbolRules, TsMs,
 };
 use makerbook_market::{
-    BinanceTestnet, BinanceTestnetConfig, MarketError, SymbolFilterSource, TestnetCredentials,
-    UserDataSource, UserStream,
+    ApiRestrictions, BinanceTestnet, BinanceTestnetConfig, KeyPermissionSource, MarketError,
+    SymbolFilterSource, TestnetCredentials, UserDataSource, UserStream, Venue,
 };
 use tonic::Status;
 
 use crate::pb;
 
-/// What live trading needs from a venue: trading, the user-data stream and the symbol
-/// status / filters.
-pub trait LiveExchange: Exchange + UserDataSource + SymbolFilterSource {}
-impl<T: Exchange + UserDataSource + SymbolFilterSource> LiveExchange for T {}
+/// What live trading needs from a venue: trading, the user-data stream, the symbol
+/// status / filters and (mainnet) the API key's permissions.
+pub trait LiveExchange:
+    Exchange + UserDataSource + SymbolFilterSource + KeyPermissionSource
+{
+}
+impl<T: Exchange + UserDataSource + SymbolFilterSource + KeyPermissionSource> LiveExchange for T {}
 
 /// Builds the live venue for a set of credentials. The default (see [`default_factory`]) is
 /// [`BinanceTestnet`] from the C8 testnet env vars; tests inject a scripted fake through
@@ -26,10 +30,11 @@ impl<T: Exchange + UserDataSource + SymbolFilterSource> LiveExchange for T {}
 pub type ExchangeFactory =
     Arc<dyn Fn(&TestnetCredentials) -> Result<Arc<dyn LiveExchange>, MarketError> + Send + Sync>;
 
-/// Binance spot testnet ([`BinanceTestnetConfig::from_env`], host allow-list enforced).
-pub fn default_factory() -> ExchangeFactory {
-    Arc::new(|creds: &TestnetCredentials| {
-        let cfg = BinanceTestnetConfig::from_env()?;
+/// Binance spot on `venue` ([`BinanceTestnetConfig::for_venue`], host allow-list enforced):
+/// testnet unless the engine was started with both mainnet opt-in variables.
+pub fn default_factory(venue: Venue) -> ExchangeFactory {
+    Arc::new(move |creds: &TestnetCredentials| {
+        let cfg = BinanceTestnetConfig::for_venue(venue)?;
         let ex: Arc<dyn LiveExchange> = Arc::new(BinanceTestnet::new(cfg, creds.clone())?);
         Ok(ex)
     })
@@ -129,6 +134,13 @@ impl UserDataSource for SwitchableExchange {
 }
 
 #[async_trait::async_trait]
+impl KeyPermissionSource for SwitchableExchange {
+    async fn api_restrictions(&self) -> Result<ApiRestrictions, ExchangeError> {
+        self.current().api_restrictions().await
+    }
+}
+
+#[async_trait::async_trait]
 impl SymbolFilterSource for SwitchableExchange {
     async fn symbol_filters(
         &self,
@@ -203,6 +215,19 @@ impl Credentials {
 
     /// Validates and stores the request: exchange must be "binance" and testnet true.
     pub fn set_from_pb(&self, req: &pb::SetExchangeCredentialsRequest) -> Result<(), Status> {
+        self.set(Self::parse_pb(req)?);
+        Ok(())
+    }
+
+    /// Stores already-validated credentials.
+    pub fn set(&self, creds: ApiCredentials) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(creds);
+        tracing::info!("credentials updated");
+    }
+
+    /// Validates the request without storing it: exchange must be "binance" and testnet true
+    /// (a fixed legacy flag; the venue is chosen by the engine's env only, see C8).
+    pub fn parse_pb(req: &pb::SetExchangeCredentialsRequest) -> Result<ApiCredentials, Status> {
         if req.exchange != "binance" {
             return Err(Status::invalid_argument("exchange must be \"binance\""));
         }
@@ -222,9 +247,7 @@ impl Credentials {
             api_key: req.api_key.clone(),
             api_secret: req.api_secret.clone(),
         };
-        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(creds);
-        tracing::info!("credentials updated");
-        Ok(())
+        Ok(creds)
     }
 
     /// Current credentials, if any.
@@ -274,7 +297,7 @@ mod tests {
 
     #[test]
     fn default_factory_builds_testnet_client() {
-        let f = default_factory();
+        let f = default_factory(Venue::Testnet);
         let creds = TestnetCredentials {
             api_key: "k".into(),
             api_secret: "s".into(),
@@ -285,6 +308,14 @@ mod tests {
             assert_eq!(sw.exchange(), "binance");
             sw.replace(ex);
         }
+        // Mainnet (with the opt-in): builds against the fixed mainnet hosts, no network.
+        let venue = Venue::from_lookup(|k| match k {
+            "MAKERBOOK_VENUE" => Some("mainnet".into()),
+            "MAKERBOOK_ALLOW_MAINNET" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(default_factory(venue)(&creds).is_ok());
     }
 
     #[test]

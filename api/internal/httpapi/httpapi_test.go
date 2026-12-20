@@ -80,6 +80,12 @@ func newEnv(t *testing.T) *env {
 
 func newEnvWith(t *testing.T, s *store.Store, f *testengine.Fake, e grpcclient.Engine) *env {
 	t.Helper()
+	return newEnvVenue(t, s, f, e, "")
+}
+
+// newEnvVenue is newEnvWith with Cfg.Venue set (mainnet tests).
+func newEnvVenue(t *testing.T, s *store.Store, f *testengine.Fake, e grpcclient.Engine, venue string) *env {
+	t.Helper()
 	logs := &syncBuf{}
 	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	hub := ws.NewHub(log)
@@ -91,6 +97,7 @@ func newEnvWith(t *testing.T, s *store.Store, f *testengine.Fake, e grpcclient.E
 	t.Cleanup(func() { cancel(); <-done })
 	cfg := config.Config{
 		JWTSecret: []byte("0123456789abcdef0123456789abcdef"), CORSOrigin: "http://localhost:5173", DefaultMode: "paper",
+		Venue: venue,
 	}
 	reg := prometheus.NewRegistry()
 	h := NewRouter(Deps{

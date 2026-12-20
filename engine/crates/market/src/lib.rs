@@ -19,6 +19,7 @@ pub use binance::trade::{
     BinanceTestnet, BinanceTestnetConfig, SymbolFilterSource, TestnetCredentials,
 };
 pub use binance::user_stream::{UserDataSource, UserStream, UserStreamEvent};
+pub use binance::venue::{ApiRestrictions, KeyPermissionSource, MainnetOptIn, Venue};
 pub use binance::{BinanceConfig, BinanceMarketData, NoopWsObserver, WsObserver};
 pub use book::{ApplyOutcome, BookError, BookSync, OrderBook, SyncAction};
 pub use candles::CandleAggregator;

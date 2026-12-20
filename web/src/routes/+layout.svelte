@@ -7,6 +7,8 @@
 	import KillSwitch from '$lib/components/KillSwitch.svelte';
 	import { engine, refreshEngineStatus, resetEngineStatus } from '$lib/state/engine.svelte';
 	import { startLive, stopLive } from '$lib/state/events.svelte';
+	import { refreshVenue, venue } from '$lib/state/venue.svelte';
+	import { MAINNET_BANNER } from '$lib/venue';
 
 	let { children } = $props();
 
@@ -53,7 +55,22 @@
 	}
 
 	const status = $derived(engine.status);
+	const mainnet = $derived(venue.value === 'mainnet');
+
+	$effect(() => {
+		void refreshVenue();
+	});
 </script>
+
+{#if mainnet}
+	<div
+		class="sticky top-0 z-50 bg-red-700 px-4 py-1.5 text-center text-sm font-bold tracking-wide text-white"
+		role="alert"
+		data-testid="mainnet-banner"
+	>
+		{MAINNET_BANNER} — Binance spot mainnet, trend_vol on BTCUSDT only, max 25 USDT at risk
+	</div>
+{/if}
 
 <div class="min-h-screen {status?.halted ? 'pt-10' : ''}">
 	<header class="border-b border-slate-800 bg-slate-900">

@@ -10,7 +10,11 @@ import (
 const defaultReason = "manual"
 
 func (a *api) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, healthOut{Status: "ok", Engine: a.Status.Get()})
+	venue := a.Cfg.Venue
+	if venue == "" {
+		venue = "testnet"
+	}
+	writeJSON(w, http.StatusOK, healthOut{Status: "ok", Engine: a.Status.Get(), Venue: venue})
 }
 
 func (a *api) status(w http.ResponseWriter, _ *http.Request) {

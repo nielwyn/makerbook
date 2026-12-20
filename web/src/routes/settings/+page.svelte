@@ -3,6 +3,7 @@
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
 	import { fmtTime } from '$lib/format';
 	import type { Credential } from '$lib/types';
+	import { venue } from '$lib/state/venue.svelte';
 
 	const LABEL_MAX = 100;
 	const KEY_RE = /^[A-Za-z0-9]{16,256}$/;
@@ -66,7 +67,10 @@
 		try {
 			const c = await api.credentials.create(body);
 			credentials = [c, ...credentials.filter((x) => x.id !== c.id)];
-			saved = `Saved “${c.label}” and sent it to the engine.`;
+			saved =
+				venue.value === 'mainnet'
+					? `Saved “${c.label}”: the engine verified it (spot trading only, IP-restricted).`
+					: `Saved “${c.label}” and sent it to the engine.`;
 			label = '';
 		} catch (err) {
 			formError = msg(err);
@@ -99,13 +103,30 @@
 
 <h1 class="mb-4 text-2xl font-semibold">Settings</h1>
 
-<div
-	class="mb-6 rounded-lg border border-amber-600 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"
-	role="note"
->
-	<strong>Testnet keys only — trade permission, no withdrawals.</strong>
-	Keys are for testnet.binance.vision. They are encrypted at rest and never shown again.
-</div>
+{#if venue.value === 'mainnet'}
+	<div
+		class="mb-6 rounded-lg border border-red-600 bg-red-950/50 px-4 py-3 text-sm text-red-100"
+		role="note"
+		data-testid="mainnet-key-note"
+	>
+		<strong>MAINNET — REAL MONEY. Binance spot mainnet key.</strong>
+		<ul class="mt-1 list-disc pl-5">
+			<li>Enable only spot trading. Withdrawals must be OFF.</li>
+			<li>Margin, futures and universal/internal transfer permissions must be off.</li>
+			<li>The key must be restricted to your IP (trusted IPs only).</li>
+		</ul>
+		The engine checks these permissions when you save and every hour; a key that fails is refused and
+		trading halts. Keys are encrypted at rest and never shown again.
+	</div>
+{:else}
+	<div
+		class="mb-6 rounded-lg border border-amber-600 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"
+		role="note"
+	>
+		<strong>Testnet keys only — trade permission, no withdrawals.</strong>
+		Keys are for testnet.binance.vision. They are encrypted at rest and never shown again.
+	</div>
+{/if}
 
 {#if error}<p class="mb-3 text-sm text-red-400" role="alert">{error}</p>{/if}
 
@@ -128,7 +149,11 @@
 						<td class="py-1.5 pr-3">{c.label}</td>
 						<td class="py-1.5 pr-3">{c.exchange}</td>
 						<td class="py-1.5 pr-3">{fmtTime(c.created_ms)}</td>
-						<td class="py-1.5 pr-3 text-emerald-400">{c.testnet ? 'testnet' : ''}</td>
+						<td
+							class="py-1.5 pr-3 {venue.value === 'mainnet' ? 'text-red-400' : 'text-emerald-400'}"
+						>
+							{venue.value === 'mainnet' ? 'mainnet' : c.testnet ? 'testnet' : ''}
+						</td>
 						<td class="py-1.5">
 							<button
 								type="button"

@@ -10,10 +10,15 @@ FROM   ?=
 TO     ?=
 
 .PHONY: help env dev-db dev-db-stop gen test lint build up down logs ps import clean \
-	staging-env staging-up staging-down staging-reset smoke e2e backup restore-drill
+	staging-env staging-up staging-down staging-reset smoke e2e backup restore-drill \
+	prod-env prod-up prod-down prod-backup
 
 # Staging (testing/TEST-PLAN.agent.md "Env"): separate project, ports 3100/8180/3101/9190, testnet live.
 STAGING := docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.staging.yml -p makerbook-staging --env-file .env.staging
+
+# Prod (RUNBOOK.md "Prod (real money)"): Binance spot MAINNET, approved 2026-12-20 with a compiled
+# 25 USDT cap. Separate project, ports 3200/8280/3201/9290. Keys only via the prod UI.
+PROD := docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.prod.yml -p makerbook-prod --env-file .env.prod
 
 # smoke: make smoke [API=http://localhost:3100/api] [ENV_FILE=.env.staging]
 API      ?= http://localhost:3000/api
@@ -106,6 +111,22 @@ smoke: ## 5-minute smoke test: make smoke [API=...] [ENV_FILE=...]
 
 e2e: ## Playwright, chromium (E2E_BASE_URL, default http://localhost:3100)
 	cd web && npm run e2e
+
+prod-env: ## create .env.prod (REAL MONEY: mainnet opt-in vars; never exchange keys; api port 8280)
+	@$(MAKE) --no-print-directory env ENV_OUT=.env.prod \
+	  ENV_EXTRA='-e "s|^MAKERBOOK_API_HOST_PORT=.*|MAKERBOOK_API_HOST_PORT=8280|"'
+	@deploy/prod-env.sh .env.prod
+
+prod-up: ## start the PROD stack (MAINNET, REAL MONEY) on localhost:3200
+	@[ -f .env.prod ] || { echo "run make prod-env first" >&2; exit 1; }
+	@mkdir -p data
+	$(PROD) up -d --build --wait
+
+prod-down: ## stop the PROD stack (keeps volumes; open orders stay on Binance: kill switch first)
+	$(PROD) down
+
+prod-backup: ## pg_dump the PROD DB into backups/ (gitignored, keeps the newest 14)
+	COMPOSE_PROJECT=makerbook-prod deploy/backup.sh
 
 backup: ## pg_dump the staging DB into backups/ (gitignored, keeps the newest 14)
 	deploy/backup.sh
