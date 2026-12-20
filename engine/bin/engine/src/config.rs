@@ -11,6 +11,9 @@ const DEFAULT_FEE_BPS: &str = "10";
 const DEFAULT_DATA_DIR: &str = "./data";
 const DEFAULT_EVENT_BUFFER: usize = 10_000;
 const DEFAULT_BACKFILL_CANDLES: u16 = 500;
+/// Backtest taker slippage when RunBacktestRequest.slippage_bps is empty: 5 bps. A constant,
+/// not an env var (C8 lists no such variable).
+pub const DEFAULT_BACKTEST_SLIPPAGE_BPS: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
 /// Upper bound of MAKERBOOK_BACKFILL_CANDLES (one Binance klines request).
 pub const MAX_BACKFILL_CANDLES: u16 = 1000;
 

@@ -8,10 +8,12 @@ use makerbook_backtest::{
     default_rules, load_1m, run_backtest, BacktestError, BacktestRequest, BacktestUpdate,
 };
 use makerbook_domain::{Decimal, FeeSchedule};
+use makerbook_risk::RiskGuards;
 use makerbook_strategy::build_strategy;
 use tokio::sync::mpsc;
 use tonic::Status;
 
+use crate::config::DEFAULT_BACKTEST_SLIPPAGE_BPS;
 use crate::convert;
 use crate::pb;
 use crate::runtime::Engine;
@@ -62,7 +64,11 @@ pub(crate) fn validate(
         maker_bps: bps("fee_maker_bps", &req.fee_maker_bps, default_fees.maker_bps)?,
         taker_bps: bps("fee_taker_bps", &req.fee_taker_bps, default_fees.taker_bps)?,
     };
-    let slippage_bps = bps("slippage_bps", &req.slippage_bps, Decimal::ZERO)?;
+    let slippage_bps = bps(
+        "slippage_bps",
+        &req.slippage_bps,
+        DEFAULT_BACKTEST_SLIPPAGE_BPS,
+    )?;
     Ok(BacktestRequest {
         run_id,
         kind,
@@ -76,6 +82,8 @@ pub(crate) fn validate(
         initial_quote,
         fees,
         slippage_bps,
+        // Same guards as paper/live strategies (runtime.rs), so results agree.
+        guards: RiskGuards::default(),
     })
 }
 
@@ -219,7 +227,7 @@ mod tests {
         let b = validate(&req(), &fees()).unwrap();
         assert_eq!(b.fees.maker_bps, dec!(10));
         assert_eq!(b.fees.taker_bps, dec!(7.5));
-        assert_eq!(b.slippage_bps, dec!(0));
+        assert_eq!(b.slippage_bps, dec!(5));
         assert_eq!(b.initial_quote, dec!(1000));
     }
 

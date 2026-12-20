@@ -40,6 +40,7 @@ fn report_bytes(kind: StrategyKind, interval: Interval, params: &str) -> Vec<u8>
         },
         slippage_bps: dec!(3),
         rules: default_rules(btc()),
+        guards: Default::default(),
     };
     let report = run_backtest(&req, &candles, &mut |_| {}, &|| false).expect("run");
     serde_json::to_vec(&report).expect("json")

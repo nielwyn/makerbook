@@ -277,10 +277,11 @@ func validateStrategy(in strategyIn, defaultMode string) (store.StrategyIn, erro
 }
 
 // Default backtest costs when BacktestIn omits them: the C8 engine defaults (the API process does
-// not read the engine's MAKERBOOK_FEE_* variables).
+// not read the engine's MAKERBOOK_FEE_* variables) and the engine's 5 bps backtest slippage
+// (engine config DEFAULT_BACKTEST_SLIPPAGE_BPS). Zero slippage hides crash conditions.
 var (
 	defaultFeeBps      = decimal.NewFromInt(10)
-	defaultSlippageBps = decimal.Zero
+	defaultSlippageBps = decimal.NewFromInt(5)
 )
 
 func bps(name string, d *Dec, def decimal.Decimal) (decimal.Decimal, error) {

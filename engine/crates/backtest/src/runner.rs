@@ -4,17 +4,19 @@ use std::collections::BTreeSet;
 
 use makerbook_domain::{
     BacktestMetrics, BookLevel, Candle, ClientOrderId, Decimal, EquityPoint, FeeSchedule, Fill,
-    Interval, Mode, OrderStatus, Position, RiskLimits, Side, StrategyId, StrategyKind, Symbol,
-    SymbolRules, TopOfBook, TsMs,
+    Interval, Mode, OrderStatus, OrderType, Position, RiskLimits, Side, StrategyId, StrategyKind,
+    Symbol, SymbolRules, TopOfBook, TsMs,
 };
 use makerbook_exec::OrderState;
 use makerbook_market::CandleAggregator;
-use makerbook_risk::{KillSwitch, RiskInput, RiskManager};
+use makerbook_risk::{
+    is_effectively_flat, strategy_view, KillSwitch, RiskGuards, RiskInput, RiskManager,
+};
 use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
 use rust_decimal::RoundingStrategy;
 
 use crate::metrics::compute_metrics;
-use crate::sim::{is_eligible, sim_order, SimOutcome};
+use crate::sim::{is_eligible, sim_order, would_match_on_placement, SimOutcome};
 use crate::BacktestError;
 
 /// Max equity points per [`BacktestUpdate::Equity`] chunk.
@@ -47,6 +49,8 @@ pub struct BacktestRequest {
     pub slippage_bps: Decimal,
     /// Exchange rules.
     pub rules: SymbolRules,
+    /// Order-rate and price-band guards (the engine passes the same ones as paper/live).
+    pub guards: RiskGuards,
 }
 
 /// Streaming progress of a run.
@@ -156,7 +160,8 @@ pub fn run_backtest_with_strategy(
         KillSwitch::new(),
         req.initial_quote,
         req.start_ms,
-    )?;
+    )?
+    .with_guards(req.guards.clone());
     let mut orders = OrderState::new();
     let mut seen: BTreeSet<ClientOrderId> = BTreeSet::new();
     let mut position = Position::flat(req.run_id, req.symbol.clone(), req.start_ms);
@@ -290,10 +295,21 @@ pub fn run_backtest_with_strategy(
             if chunk.len() >= EQUITY_CHUNK {
                 on_update(BacktestUpdate::Equity(std::mem::take(&mut chunk)));
             }
+            risk.on_close(mark);
             if let Some(breach) = risk.on_mark(eq, k.close_time_ms) {
+                // Breach policy (same as paper/live): stop new entries (cancel open buys,
+                // risk blocks further buys), keep the strategy running so it can exit.
                 tracing::debug!(reason = %breach.reason, ts_ms = breach.ts_ms, "backtest risk breach");
+                for o in orders.open_orders().iter().filter(|o| o.side == Side::Buy) {
+                    orders.transition(
+                        &o.client_order_id,
+                        OrderStatus::Canceled,
+                        k.close_time_ms,
+                        Some(format!("risk breach: {}", breach.reason)),
+                    )?;
+                }
             }
-            if position.qty > Decimal::ZERO {
+            if !is_effectively_flat(position.qty, mark, rules) {
                 exposed = exposed.saturating_add(1);
             }
 
@@ -312,8 +328,9 @@ pub fn run_backtest_with_strategy(
                 ts_ms: k.close_time_ms,
             };
             let signals = {
+                let view = strategy_view(&position, rules, mark);
                 let ctx = StrategyContext {
-                    position: &position,
+                    position: &view,
                     quote_balance: quote - orders.open_buy_reserved_quote(),
                     top_of_book: Some(&tob),
                     open_orders: orders.open_orders().len(),
@@ -335,11 +352,30 @@ pub fn run_backtest_with_strategy(
                     Ok(order_req) => {
                         next_order_seq += 1;
                         orders.insert(&order_req);
+                        // Like the paper executor: a LimitMaker that would match the book it
+                        // is placed against is rejected; otherwise it rests.
+                        let crosses = order_req.order_type == OrderType::LimitMaker
+                            && order_req.price.is_some_and(|p| {
+                                would_match_on_placement(
+                                    order_req.side,
+                                    p,
+                                    tob.bid.price,
+                                    tob.ask.price,
+                                )
+                            });
+                        let (status, reason) = if crosses {
+                            (
+                                OrderStatus::Rejected,
+                                Some("would immediately match".to_string()),
+                            )
+                        } else {
+                            (OrderStatus::New, None)
+                        };
                         orders.transition(
                             &order_req.client_order_id,
-                            OrderStatus::New,
+                            status,
                             k.close_time_ms,
-                            None,
+                            reason,
                         )?;
                     }
                     Err(rej) => {
@@ -434,6 +470,7 @@ mod tests {
             fees: FeeSchedule { maker_bps: dec!(10), taker_bps: dec!(10) },
             slippage_bps: dec!(5),
             rules: default_rules(btc()),
+            guards: RiskGuards::default(),
         }
     }
 

@@ -1,10 +1,13 @@
 //! Candle-based fill model. Full fills only; pessimistic tick rounding of slipped prices.
 //!
 //! - Market: the first eligible candle's open, buy × (1+slip), sell × (1−slip); taker.
-//! - LimitMaker / Limit GTC: if marketable at the first eligible open, LimitMaker expires
-//!   ("would immediately match") and Limit takes at the slipped open capped at the limit.
-//!   Otherwise it rests: a buy fills at the limit when `low < limit`, a sell when
-//!   `high > limit`; maker.
+//! - LimitMaker: checked against the book when it is placed (the runner rejects one that
+//!   would immediately match, like the paper executor). Once placed it rests on the book, so
+//!   a later open through the limit does not cancel it: a buy fills at the limit when
+//!   `low < limit` (a gap-down open counts), a sell when `high > limit`; maker. This is the
+//!   paper executor's trade-through rule.
+//! - Limit GTC: if marketable at the first eligible open it takes at the slipped open capped
+//!   at the limit; otherwise it rests like a LimitMaker.
 //! - Limit IOC/FOK: first eligible open only; marketable → taker (slipped, capped), else expired.
 //!
 //! Lookahead guard: an order created at T only sees 1m candles with `open_time_ms > T`.
@@ -30,6 +33,15 @@ pub enum SimOutcome {
         /// Why it expired.
         reason: String,
     },
+}
+
+/// Whether a LimitMaker at `limit` would match the book `(bid, ask)` it is placed against
+/// (buy at or above the ask, sell at or below the bid). Such an order is rejected.
+pub fn would_match_on_placement(side: Side, limit: Price, bid: Price, ask: Price) -> bool {
+    match side {
+        Side::Buy => limit >= ask,
+        Side::Sell => limit <= bid,
+    }
 }
 
 /// Whether `candle` may fill `order` (opens strictly after the order was created).
@@ -98,14 +110,11 @@ pub fn sim_order(
     };
     let ioc = order.order_type == OrderType::Limit
         && matches!(order.time_in_force, TimeInForce::Ioc | TimeInForce::Fok);
-    if first_eligible && marketable(order.side, limit, open) {
-        return if order.order_type == OrderType::LimitMaker {
-            SimOutcome::Expire {
-                reason: "would immediately match".to_string(),
-            }
-        } else {
-            capped_taker(order, limit, open, slippage_bps, rules)
-        };
+    // A resting LimitMaker was already checked against the book at placement; a gap through
+    // it at the next open fills it at the limit (below), it does not expire.
+    if first_eligible && order.order_type == OrderType::Limit && marketable(order.side, limit, open)
+    {
+        return capped_taker(order, limit, open, slippage_bps, rules);
     }
     if ioc {
         return SimOutcome::Expire {
@@ -244,20 +253,21 @@ mod tests {
         );
     }
 
+    /// Review item 15: a resting LimitMaker whose next open gaps through the limit is filled
+    /// at the limit (as paper/live would), not dropped.
     #[test]
-    fn limit_maker_expires_when_marketable_at_first_open() {
+    fn limit_maker_gap_through_fills_at_limit() {
         let r = rules();
+        // Buy at 100.5, next open 100 (below the bid): fills at 100.5, maker.
         let b = order(
             Side::Buy,
             OrderType::LimitMaker,
             TimeInForce::Gtc,
-            Some(dec!(100)),
+            Some(dec!(100.5)),
         );
         assert_eq!(
             sim_order(&b, &c1(), true, dec!(5), &r),
-            SimOutcome::Expire {
-                reason: "would immediately match".into()
-            }
+            fill(dec!(100.5), Liquidity::Maker)
         );
         let s = order(
             Side::Sell,
@@ -265,15 +275,40 @@ mod tests {
             TimeInForce::Gtc,
             Some(dec!(99)),
         );
-        assert!(matches!(
-            sim_order(&s, &c1(), true, dec!(5), &r),
-            SimOutcome::Expire { .. }
+        for first in [true, false] {
+            assert_eq!(
+                sim_order(&s, &c1(), first, dec!(5), &r),
+                fill(dec!(99), Liquidity::Maker)
+            );
+        }
+    }
+
+    #[test]
+    fn placement_match_check() {
+        assert!(would_match_on_placement(
+            Side::Buy,
+            dec!(100.01),
+            dec!(99.99),
+            dec!(100.01)
         ));
-        // Not the first eligible candle: plain resting rule.
-        assert_eq!(
-            sim_order(&s, &c1(), false, dec!(5), &r),
-            fill(dec!(99), Liquidity::Maker)
-        );
+        assert!(!would_match_on_placement(
+            Side::Buy,
+            dec!(99.99),
+            dec!(99.99),
+            dec!(100.01)
+        ));
+        assert!(would_match_on_placement(
+            Side::Sell,
+            dec!(99.99),
+            dec!(99.99),
+            dec!(100.01)
+        ));
+        assert!(!would_match_on_placement(
+            Side::Sell,
+            dec!(100.01),
+            dec!(99.99),
+            dec!(100.01)
+        ));
     }
 
     #[test]
