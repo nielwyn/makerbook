@@ -37,6 +37,17 @@ use crate::{Clock, ExecError, ExecEvent, Executor, OrderState};
 const EVENT_CAPACITY: usize = 16_384;
 /// Periodic reconcile.
 const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+/// While halted, open orders are re-swept (reconcile + cancel) this often.
+const HALTED_SWEEP_EVERY: Duration = Duration::from_secs(10);
+/// A cancel that failed for a transient reason (rate limit, clock skew, timeout) is retried
+/// this many times in total ...
+const CANCEL_ATTEMPTS: u32 = 4;
+/// ... waiting this long before the first retry (doubling), or the exchange's Retry-After
+/// (capped at [`CANCEL_MAX_WAIT`]).
+const CANCEL_RETRY_BASE: Duration = Duration::from_millis(250);
+const CANCEL_MAX_WAIT: Duration = Duration::from_secs(60);
+/// Prefix of every makerbook client order id (`ClientOrderId::new_random`).
+const MAKERBOOK_ID_PREFIX: &str = "mb";
 /// cancel_all waits this long (inside the C4 1 s halt budget); later confirmations still apply.
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_millis(800);
 /// An order the exchange does not know is written off only after this many consecutive
@@ -107,6 +118,37 @@ struct Core {
     book: Mutex<Book>,
     /// Serialises submits and reconciles so reconcile never judges an in-flight order.
     op: tokio::sync::Mutex<()>,
+    kill: KillSwitch,
+}
+
+/// Cancel errors worth retrying: the order may still be open.
+fn cancel_retry_wait(e: &ExecError, attempt: u32) -> Option<Duration> {
+    let backoff = CANCEL_RETRY_BASE.saturating_mul(1 << attempt.min(8));
+    match e {
+        ExecError::Exchange(ExchangeError::RateLimited { retry_after_ms }) => Some(
+            retry_after_ms
+                .map_or(backoff, Duration::from_millis)
+                .min(CANCEL_MAX_WAIT),
+        ),
+        ExecError::Exchange(
+            ExchangeError::Timeout
+            | ExchangeError::Network(_)
+            | ExchangeError::Rejected { code: -1021, .. },
+        ) => Some(backoff),
+        _ => None,
+    }
+}
+
+/// Binance cancel codes meaning the order is not open (any more): -2011 "Unknown order sent",
+/// -2013 "Order does not exist".
+fn is_gone(e: &ExchangeError) -> bool {
+    matches!(
+        e,
+        ExchangeError::Rejected {
+            code: -2011 | -2013,
+            ..
+        } | ExchangeError::NotFound(_)
+    )
 }
 
 impl Core {
@@ -307,6 +349,11 @@ impl Core {
 
     async fn submit(&self, req: OrderRequest) -> Result<Order, ExecError> {
         let _op = self.op.lock().await;
+        // Re-checked under the lock: a submit queued behind a reconcile while halt ran must
+        // not go out (checklist #12).
+        if self.kill.is_halted() {
+            return Err(ExecError::Halted);
+        }
         let id = req.client_order_id.clone();
         {
             let mut book = self.lock();
@@ -334,6 +381,22 @@ impl Core {
                     // Matched on arrival: pull the fills now (the stream may also deliver them).
                     if let Err(e) = self.reconcile_fills(req.ts_ms.min(remote.created_ms)).await {
                         tracing::warn!(client_order_id = id.as_str(), error = %e, "fetching submit fills failed");
+                    }
+                }
+                // Halt ran while this order was in flight (its cancel found nothing yet):
+                // cancel it now that it landed.
+                let open = self
+                    .lock()
+                    .state
+                    .get(&id)
+                    .is_some_and(|o| o.status.is_open());
+                if self.kill.is_halted() && open {
+                    tracing::warn!(
+                        client_order_id = id.as_str(),
+                        "order landed after halt; canceling"
+                    );
+                    if let Err(e) = self.cancel_with_retry(&req.symbol, &id).await {
+                        tracing::warn!(client_order_id = id.as_str(), error = %e, "cancel of order landed after halt failed; halted sweep retries");
                     }
                 }
             }
@@ -380,16 +443,70 @@ impl Core {
                     .map(|o| book.attribute(o))
                     .ok_or_else(|| ExecError::UnknownOrder(id.as_str().to_string()))
             }
-            Err(ExchangeError::Rejected { .. } | ExchangeError::NotFound(_)) => {
-                // Already gone (filled, canceled elsewhere, or by a concurrent cancel).
+            Err(e) if is_gone(&e) => {
+                // Already gone (filled, canceled elsewhere, or by a concurrent cancel) - or not
+                // there yet (a submit still in flight; that submit cancels it if halted).
                 if let Ok(remote) = self.ex.get_order(symbol, id).await {
                     let mut book = self.lock();
                     self.apply_order(&mut book, &remote);
                 }
                 Err(ExecError::NotOpen(id.as_str().to_string()))
             }
+            // Anything else (rate limit, -1021, timeout, other codes): the order may still be
+            // open; never treat it as gone.
             Err(e) => Err(ExecError::Exchange(e)),
         }
+    }
+
+    /// [`Core::cancel`], retrying transient failures (bounded, honouring Retry-After).
+    async fn cancel_with_retry(
+        &self,
+        symbol: &Symbol,
+        id: &ClientOrderId,
+    ) -> Result<Order, ExecError> {
+        let mut attempt = 0;
+        loop {
+            match self.cancel(symbol, id).await {
+                Err(e) if attempt + 1 < CANCEL_ATTEMPTS => {
+                    let Some(wait) = cancel_retry_wait(&e, attempt) else {
+                        return Err(e);
+                    };
+                    tracing::warn!(client_order_id = id.as_str(), error = %e, wait_ms = wait.as_millis() as u64, "live cancel failed; retrying");
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// While halted: cancels every locally open makerbook order (reconcile has just listed
+    /// the exchange's; other orders on the account are left alone). Returns the number
+    /// canceled.
+    async fn sweep_halted(&self) -> usize {
+        let open: Vec<Order> = self
+            .lock()
+            .open_orders()
+            .into_iter()
+            .filter(|o| o.client_order_id.as_str().starts_with(MAKERBOOK_ID_PREFIX))
+            .collect();
+        let mut n = 0;
+        for o in open {
+            match self.cancel_with_retry(&o.symbol, &o.client_order_id).await {
+                Ok(_) => {
+                    tracing::warn!(
+                        client_order_id = o.client_order_id.as_str(),
+                        "halted: canceled open order"
+                    );
+                    n += 1;
+                }
+                Err(ExecError::NotOpen(_) | ExecError::UnknownOrder(_)) => {}
+                Err(e) => {
+                    tracing::warn!(client_order_id = o.client_order_id.as_str(), error = %e, "halted: cancel failed; next sweep retries")
+                }
+            }
+        }
+        n
     }
 
     fn set_owned(&self, strategy: StrategyId, ids: Vec<ClientOrderId>) {
@@ -553,6 +670,9 @@ impl Core {
                 }
             }
         }
+        if self.kill.is_halted() {
+            changes += self.sweep_halted().await;
+        }
         if changes > 0 {
             tracing::info!(symbol = %self.symbol, changes, "live reconcile applied changes");
         }
@@ -560,17 +680,29 @@ impl Core {
     }
 }
 
+/// Reconciles every 60 s; while halted every 10 s, canceling whatever is still open.
 async fn periodic(core: Weak<Core>, mut shutdown: watch::Receiver<bool>) {
-    let mut tick = tokio::time::interval(RECONCILE_EVERY);
+    let mut tick = tokio::time::interval(HALTED_SWEEP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
+    let mut since_reconcile = Duration::ZERO;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = tick.tick() => {}
         }
+        since_reconcile += HALTED_SWEEP_EVERY;
         let Some(core) = core.upgrade() else { return };
+        if !core.kill.is_halted() && since_reconcile < RECONCILE_EVERY {
+            continue;
+        }
+        since_reconcile = Duration::ZERO;
         if let Err(e) = core.reconcile().await {
             tracing::warn!(symbol = %core.symbol, error = %e, "periodic reconcile failed");
+            if core.kill.is_halted() {
+                // Reconcile could not list the exchange; still cancel what is known.
+                core.sweep_halted().await;
+            }
         }
     }
 }
@@ -618,6 +750,7 @@ impl LiveExecutor {
                 written_off: BTreeSet::new(),
             }),
             op: tokio::sync::Mutex::new(()),
+            kill: kill.clone(),
         });
         core.reconcile().await?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -729,8 +862,10 @@ impl Executor for LiveExecutor {
         self.core.cancel(symbol, id).await
     }
 
-    /// Cancels every open order concurrently. Waits up to 800 ms; orders whose cancel is not
-    /// confirmed by then are still returned (counted) and their cancels keep running.
+    /// Cancels every open order concurrently, retrying transient failures (rate limit, -1021,
+    /// timeout; bounded). Waits up to 800 ms; orders whose cancel is not confirmed by then are
+    /// still returned (counted) and their cancels keep running. While halted, the periodic
+    /// sweep keeps canceling anything still open.
     async fn cancel_all(&self) -> Result<Vec<Order>, ExecError> {
         let open = self.core.lock().open_orders();
         let handles: Vec<(Order, JoinHandle<Result<Order, ExecError>>)> = open
@@ -741,7 +876,7 @@ impl Executor for LiveExecutor {
                 let symbol = o.symbol.clone();
                 (
                     o,
-                    tokio::spawn(async move { core.cancel(&symbol, &id).await }),
+                    tokio::spawn(async move { core.cancel_with_retry(&symbol, &id).await }),
                 )
             })
             .collect();

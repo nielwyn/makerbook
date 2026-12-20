@@ -635,16 +635,146 @@ async fn sighting_resets_misses() {
     live.submit(r.clone()).await.unwrap();
     for i in 0..6 {
         let hide = i % 3 != 2;
-        let mut s = ex.s.lock().unwrap();
-        if hide {
-            s.hidden.insert(r.client_order_id.clone());
-        } else {
-            s.hidden.clear();
+        {
+            let mut s = ex.s.lock().unwrap();
+            if hide {
+                s.hidden.insert(r.client_order_id.clone());
+            } else {
+                s.hidden.clear();
+            }
         }
-        drop(s);
         live.reconcile().await.unwrap();
         clock.advance(20_000);
     }
     assert_eq!(live.open_orders().await.unwrap().len(), 1);
+    live.shutdown().await;
+}
+
+/// Was `verify_ops_halt_cancel_under_rate_limit_leaves_order_open` (checklist #7/#12): a 429
+/// on the halt cancel was dropped and nothing retried it. Now the cancel is retried after
+/// Retry-After (the order is still counted as canceled by halt meanwhile).
+#[tokio::test(start_paused = true)]
+async fn halt_cancel_rate_limited_is_retried() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let r = req(50, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    ex.s.lock()
+        .unwrap()
+        .cancel_errors
+        .push(ExchangeError::RateLimited {
+            retry_after_ms: Some(1_000),
+        });
+    kill.halt();
+    let counted = live.cancel_all().await.unwrap();
+    assert_eq!(counted.len(), 1, "unconfirmed cancel is still counted");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    assert_eq!(ex.s.lock().unwrap().cancels, 2);
+    assert!(live.open_orders().await.unwrap().is_empty());
+    live.shutdown().await;
+}
+
+/// Was `verify_ops_halt_cancel_minus_1021_silently_skipped` (checklist #9/#12): a -1021 on
+/// the halt cancel was classified "already gone". Now it is retried.
+#[tokio::test(start_paused = true)]
+async fn halt_cancel_minus_1021_is_not_gone() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let r = req(51, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    ex.s.lock()
+        .unwrap()
+        .cancel_errors
+        .push(ExchangeError::Rejected {
+            code: -1021,
+            message: "Timestamp for this request is outside of the recvWindow.".into(),
+        });
+    kill.halt();
+    let out = live.cancel_all().await.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].status, OrderStatus::Canceled);
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    // A non-transient code is reported, not retried and not "gone".
+    let r2 = req(52, dec!(40000));
+    kill.resume();
+    live.submit(r2.clone()).await.unwrap();
+    ex.s.lock()
+        .unwrap()
+        .cancel_errors
+        .push(ExchangeError::Rejected {
+            code: -1100,
+            message: "Illegal characters found in a parameter.".into(),
+        });
+    assert!(matches!(
+        live.cancel(&btc(), &r2.client_order_id).await,
+        Err(ExecError::Exchange(ExchangeError::Rejected {
+            code: -1100,
+            ..
+        }))
+    ));
+    assert_eq!(live.open_orders().await.unwrap().len(), 1);
+    live.shutdown().await;
+}
+
+/// While halted every reconcile (and the 10 s halted sweep) cancels what is still open,
+/// even when every earlier cancel failed.
+#[tokio::test(start_paused = true)]
+async fn reconcile_while_halted_cancels_open_orders() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let r = req(53, dec!(40000));
+    live.submit(r.clone()).await.unwrap();
+    {
+        let mut s = ex.s.lock().unwrap();
+        for _ in 0..4 {
+            s.cancel_errors.push(ExchangeError::Timeout);
+        }
+    }
+    kill.halt();
+    live.cancel_all().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        ex.order(&r.client_order_id).status,
+        OrderStatus::New,
+        "4 failures exhaust the retries"
+    );
+    // Nobody calls anything: the halted sweep picks it up within 10 s.
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    assert!(live.open_orders().await.unwrap().is_empty());
+    live.shutdown().await;
+}
+
+/// Was `bug_order_in_flight_survives_halt` (checklist #2/#12): a submit in flight when halt
+/// ran landed as NEW after its cancel found nothing, and stayed open. Now the submit cancels
+/// it as soon as it lands.
+#[tokio::test]
+async fn order_in_flight_does_not_survive_halt() {
+    let ex = Arc::new(FakeExchange::default());
+    let kill = KillSwitch::new();
+    let live = start(Arc::clone(&ex), kill.clone()).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *ex.place_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let r = req(54, dec!(40000));
+    let submit = {
+        let live = Arc::clone(&live);
+        let r = r.clone();
+        tokio::spawn(async move { live.submit(r).await })
+    };
+    while live.open_orders().await.unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    kill.halt();
+    // The cancel reaches the exchange before the order does.
+    assert!(live.cancel_all().await.unwrap().is_empty());
+    gate.notify_one();
+    let landed = submit.await.unwrap().unwrap();
+    assert_eq!(landed.status, OrderStatus::Canceled);
+    assert_eq!(ex.order(&r.client_order_id).status, OrderStatus::Canceled);
+    assert!(live.open_orders().await.unwrap().is_empty());
     live.shutdown().await;
 }
