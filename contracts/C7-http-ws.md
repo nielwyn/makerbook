@@ -5,7 +5,7 @@ General
 - Error: HTTP status + `{"error":{"code","message"}}`. codes: bad_request 400, unauthorized 401, forbidden 403, not_found 404, conflict 409, engine_unavailable 503, internal 500.
 - Paginated lists: `?limit` (default 100, max 500) `&cursor` (opaque string from the previous page), newest first, ordered by (list's time field DESC, primary key DESC) → `{"items":[...],"next_cursor":string|null}`. next_cursor is non-null only when the page is full. The cursor encodes (time_ms, primary key) of the last item; the next page holds rows strictly after it in that order, so rows sharing a millisecond are never skipped or repeated. Invalid cursor → 400 bad_request. Clients must treat it as opaque. Unpaginated → `{"items":[...]}`.
 
-DTOs: Order, Fill, Position, Candle, TopOfBook, Trade, Signal, RiskLimits, BacktestMetrics, EquityPoint = serde JSON of C2 types exactly. Plus:
+DTOs (Position includes other_fees {asset: decimal string}, approved 2026-12-20): Order, Fill, Position, Candle, TopOfBook, Trade, Signal, RiskLimits, BacktestMetrics, EquityPoint = serde JSON of C2 types exactly. Plus:
 ```
 Strategy     {id,name,kind,symbol,interval,mode,params,risk_limits,initial_quote_balance,state,state_message|null,created_ms,updated_ms}
 StrategyIn   {name,kind,symbol,interval,mode,params,risk_limits,initial_quote_balance}

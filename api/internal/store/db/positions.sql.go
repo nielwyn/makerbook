@@ -14,7 +14,7 @@ import (
 )
 
 const getPosition = `-- name: GetPosition :one
-SELECT strategy_id, symbol, qty, avg_entry_price, realized_pnl, fees_paid_quote, updated_at FROM positions WHERE strategy_id = $1 AND symbol = $2
+SELECT strategy_id, symbol, qty, avg_entry_price, realized_pnl, fees_paid_quote, updated_at, other_fees FROM positions WHERE strategy_id = $1 AND symbol = $2
 `
 
 type GetPositionParams struct {
@@ -33,12 +33,13 @@ func (q *Queries) GetPosition(ctx context.Context, arg GetPositionParams) (Posit
 		&i.RealizedPnl,
 		&i.FeesPaidQuote,
 		&i.UpdatedAt,
+		&i.OtherFees,
 	)
 	return i, err
 }
 
 const listPositions = `-- name: ListPositions :many
-SELECT p.strategy_id, p.symbol, p.qty, p.avg_entry_price, p.realized_pnl, p.fees_paid_quote, p.updated_at FROM positions p
+SELECT p.strategy_id, p.symbol, p.qty, p.avg_entry_price, p.realized_pnl, p.fees_paid_quote, p.updated_at, p.other_fees FROM positions p
 JOIN strategies s ON s.id = p.strategy_id
 WHERE s.user_id = $1
 ORDER BY p.strategy_id, p.symbol
@@ -61,6 +62,7 @@ func (q *Queries) ListPositions(ctx context.Context, userID uuid.UUID) ([]Positi
 			&i.RealizedPnl,
 			&i.FeesPaidQuote,
 			&i.UpdatedAt,
+			&i.OtherFees,
 		); err != nil {
 			return nil, err
 		}
@@ -73,11 +75,11 @@ func (q *Queries) ListPositions(ctx context.Context, userID uuid.UUID) ([]Positi
 }
 
 const upsertPosition = `-- name: UpsertPosition :execrows
-INSERT INTO positions (strategy_id, symbol, qty, avg_entry_price, realized_pnl, fees_paid_quote, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO positions (strategy_id, symbol, qty, avg_entry_price, realized_pnl, fees_paid_quote, updated_at, other_fees)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (strategy_id, symbol) DO UPDATE
 SET qty = EXCLUDED.qty, avg_entry_price = EXCLUDED.avg_entry_price, realized_pnl = EXCLUDED.realized_pnl,
-    fees_paid_quote = EXCLUDED.fees_paid_quote, updated_at = EXCLUDED.updated_at
+    fees_paid_quote = EXCLUDED.fees_paid_quote, updated_at = EXCLUDED.updated_at, other_fees = EXCLUDED.other_fees
 WHERE positions.updated_at <= EXCLUDED.updated_at
 `
 
@@ -89,6 +91,7 @@ type UpsertPositionParams struct {
 	RealizedPnl   decimal.Decimal
 	FeesPaidQuote decimal.Decimal
 	UpdatedAt     pgtype.Timestamptz
+	OtherFees     []byte
 }
 
 func (q *Queries) UpsertPosition(ctx context.Context, arg UpsertPositionParams) (int64, error) {
@@ -100,6 +103,7 @@ func (q *Queries) UpsertPosition(ctx context.Context, arg UpsertPositionParams) 
 		arg.RealizedPnl,
 		arg.FeesPaidQuote,
 		arg.UpdatedAt,
+		arg.OtherFees,
 	)
 	if err != nil {
 		return 0, err

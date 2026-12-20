@@ -139,3 +139,46 @@ func (q *Queries) ListFills(ctx context.Context, arg ListFillsParams) ([]Fill, e
 	}
 	return items, nil
 }
+
+const listStrategyFillFlows = `-- name: ListStrategyFillFlows :many
+SELECT side, price, qty, fee, fee_asset, ts FROM fills
+WHERE strategy_id = $1
+ORDER BY ts, id
+`
+
+type ListStrategyFillFlowsRow struct {
+	Side     string
+	Price    decimal.Decimal
+	Qty      decimal.Decimal
+	Fee      decimal.Decimal
+	FeeAsset string
+	Ts       pgtype.Timestamptz
+}
+
+// Every fill of a strategy, oldest first (restart-safe risk seed, approved 2026-12-20).
+func (q *Queries) ListStrategyFillFlows(ctx context.Context, strategyID uuid.NullUUID) ([]ListStrategyFillFlowsRow, error) {
+	rows, err := q.db.Query(ctx, listStrategyFillFlows, strategyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStrategyFillFlowsRow
+	for rows.Next() {
+		var i ListStrategyFillFlowsRow
+		if err := rows.Scan(
+			&i.Side,
+			&i.Price,
+			&i.Qty,
+			&i.Fee,
+			&i.FeeAsset,
+			&i.Ts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}

@@ -6,6 +6,7 @@
 		type BacktestIn,
 		type DcaParams,
 		type EmaCrossRsiParams,
+		type TrendVolParams,
 		type Interval,
 		type RiskLimits,
 		type StrategyKind,
@@ -14,11 +15,13 @@
 	import {
 		defaultDcaParams,
 		defaultEmaCrossRsiParams,
+		defaultTrendVolParams,
 		defaultRiskLimits,
 		parseMlParams,
 		prefixErrors,
 		validateDcaParams,
 		validateEmaCrossRsiParams,
+		validateTrendVolParams,
 		validateNonNegativeDecimal,
 		validatePositiveDecimal,
 		validateRiskLimits,
@@ -47,6 +50,7 @@
 	let dca = $state<DcaParams>(defaultDcaParams());
 	let maxBuysText = $state('');
 	let ema = $state<EmaCrossRsiParams>(defaultEmaCrossRsiParams());
+	let tv = $state<TrendVolParams>(defaultTrendVolParams());
 	let mlText = $state('{}');
 	let risk = $state<RiskLimits>(defaultRiskLimits());
 	let startDate = $state(isoDate(today - 30 * DAY_MS));
@@ -93,6 +97,10 @@
 		} else if (kind === 'ema_cross_rsi') {
 			const p: EmaCrossRsiParams = { ...ema };
 			errs = { ...errs, ...prefixErrors('params', validateEmaCrossRsiParams(p)) };
+			params = p;
+		} else if (kind === 'trend_vol') {
+			const p: TrendVolParams = { ...tv };
+			errs = { ...errs, ...prefixErrors('params', validateTrendVolParams(p)) };
 			params = p;
 		} else {
 			const r = parseMlParams(mlText);
@@ -305,6 +313,54 @@
 						bind:value={ema.quote_amount}
 					/>
 					{@render err('params.quote_amount')}
+				</div>
+			</div>
+		{:else if kind === 'trend_vol'}
+			<p class="mb-2 text-xs text-slate-400">
+				Long when close &gt; SMA, sized to target volatility; rebalances with market orders.
+				Researched on interval 1d.
+			</p>
+			<div class="grid grid-cols-2 gap-3 md:grid-cols-4">
+				<div>
+					<label class={labelCls} for={fid('tv-n')}>sma_period</label>
+					<input
+						id={fid('tv-n')}
+						class={inputCls}
+						type="number"
+						min="20"
+						max="400"
+						step="1"
+						bind:value={tv.sma_period}
+					/>
+					{@render err('params.sma_period')}
+				</div>
+				<div>
+					<label class={labelCls} for={fid('tv-tv')}>target_vol (0.4 = 40%/yr)</label>
+					<input
+						id={fid('tv-tv')}
+						class={inputCls}
+						inputmode="decimal"
+						bind:value={tv.target_vol}
+					/>
+					{@render err('params.target_vol')}
+				</div>
+				<div>
+					<label class={labelCls} for={fid('tv-vlb')}>vol_lookback</label>
+					<input
+						id={fid('tv-vlb')}
+						class={inputCls}
+						type="number"
+						min="5"
+						max="365"
+						step="1"
+						bind:value={tv.vol_lookback}
+					/>
+					{@render err('params.vol_lookback')}
+				</div>
+				<div>
+					<label class={labelCls} for={fid('tv-b')}>band</label>
+					<input id={fid('tv-b')} class={inputCls} inputmode="decimal" bind:value={tv.band} />
+					{@render err('params.band')}
 				</div>
 			</div>
 		{:else}

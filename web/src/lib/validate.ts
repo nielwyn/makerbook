@@ -1,7 +1,7 @@
 // Client-side mirror of the C2 validate() rules. Each function returns a field → message map;
 // an empty map means valid. The server stays authoritative (its 400 message is shown verbatim).
 import { cmpDecimal } from './format';
-import type { DcaParams, Decimal, EmaCrossRsiParams, RiskLimits } from './types';
+import type { DcaParams, Decimal, EmaCrossRsiParams, RiskLimits, TrendVolParams } from './types';
 
 export type FieldErrors = Record<string, string>;
 
@@ -102,6 +102,26 @@ export function validateEmaCrossRsiParams(p: EmaCrossRsiParams): FieldErrors {
 	return errs;
 }
 
+/** 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5. */
+export function validateTrendVolParams(p: TrendVolParams): FieldErrors {
+	const errs: FieldErrors = {};
+	if (checkU32(errs, 'sma_period', p.sma_period) && (p.sma_period < 20 || p.sma_period > 400)) {
+		errs.sma_period = 'must be 20..400';
+	}
+	if (!isDecimal(p.target_vol)) errs.target_vol = 'must be a decimal number';
+	else if (cmpDecimal(p.target_vol, '0.05') < 0 || decGt(p.target_vol, '2')) {
+		errs.target_vol = 'must be 0.05..2';
+	}
+	if (
+		checkU32(errs, 'vol_lookback', p.vol_lookback) &&
+		(p.vol_lookback < 5 || p.vol_lookback > 365)
+	) {
+		errs.vol_lookback = 'must be 5..365';
+	}
+	if (checkPositive(errs, 'band', p.band) && decGt(p.band, '0.5')) errs.band = 'must be <= 0.5';
+	return errs;
+}
+
 /** Positive decimal check for single fields (initial balances etc.). */
 export function validatePositiveDecimal(v: unknown): string | null {
 	const errs: FieldErrors = {};
@@ -138,6 +158,11 @@ export function defaultEmaCrossRsiParams(): EmaCrossRsiParams {
 		rsi_sell_min: '80',
 		quote_amount: '100'
 	};
+}
+
+/** Holdout-validated defaults (docs/research/holdout-2026-12-20.md); use with interval 1d. */
+export function defaultTrendVolParams(): TrendVolParams {
+	return { sma_period: 50, target_vol: '0.4', vol_lookback: 30, band: '0.1' };
 }
 
 /** Parses the free-form `ml` params JSON (step 11 defines the fields). */

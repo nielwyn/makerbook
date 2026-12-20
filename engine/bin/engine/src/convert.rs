@@ -56,7 +56,7 @@ enum_map!(interval_to_pb, interval_from_pb, Interval, Interval, "interval", {
     H1 <=> Interval1h, H4 <=> Interval4h, D1 <=> Interval1d,
 });
 enum_map!(strategy_kind_to_pb, strategy_kind_from_pb, StrategyKind, StrategyKind, "strategy_kind", {
-    Dca <=> Dca, EmaCrossRsi <=> EmaCrossRsi, Ml <=> Ml,
+    Dca <=> Dca, EmaCrossRsi <=> EmaCrossRsi, Ml <=> Ml, TrendVol <=> TrendVol,
 });
 enum_map!(strategy_state_to_pb, strategy_state_from_pb, StrategyState, StrategyState, "strategy_state", {
     Stopped <=> Stopped, Starting <=> Starting, Running <=> Running,
@@ -196,6 +196,11 @@ pub fn position_to_pb(p: &Position) -> pb::Position {
         realized_pnl: p.realized_pnl.to_string(),
         fees_paid_quote: p.fees_paid_quote.to_string(),
         updated_ms: p.updated_ms,
+        other_fees: p
+            .other_fees
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect(),
     }
 }
 
@@ -212,6 +217,11 @@ pub fn position_from_pb(p: &pb::Position) -> Result<Position, Status> {
         avg_entry_price: decimal_from_pb("position.avg_entry_price", &p.avg_entry_price)?,
         realized_pnl: decimal_from_pb("position.realized_pnl", &p.realized_pnl)?,
         fees_paid_quote: decimal_from_pb("position.fees_paid_quote", &p.fees_paid_quote)?,
+        other_fees: p
+            .other_fees
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), decimal_from_pb("position.other_fees", v)?)))
+            .collect::<Result<_, Status>>()?,
         updated_ms: p.updated_ms,
     })
 }
@@ -504,7 +514,8 @@ mod tests {
             [
                 StrategyKind::Dca,
                 StrategyKind::EmaCrossRsi,
-                StrategyKind::Ml
+                StrategyKind::Ml,
+                StrategyKind::TrendVol
             ]
         );
         check_enum!(
@@ -621,9 +632,11 @@ mod tests {
             avg_entry_price: dec!(60000),
             realized_pnl: dec!(-1.25),
             fees_paid_quote: dec!(3),
+            other_fees: [("BNB".to_string(), dec!(0.0042))].into_iter().collect(),
             updated_ms: 7,
         };
         let p = position_to_pb(&pos);
+        assert_eq!(p.other_fees.get("BNB").map(String::as_str), Some("0.0042"));
         assert_eq!(position_from_pb(&p).unwrap(), pos);
         let mut neg = p.clone();
         neg.qty = "-1".into();
@@ -631,6 +644,9 @@ mod tests {
             position_from_pb(&neg).unwrap_err().code(),
             Code::InvalidArgument
         );
+        let mut bad_fee = p.clone();
+        bad_fee.other_fees.insert("BNB".into(), "x".into());
+        assert!(position_from_pb(&bad_fee).is_err());
         let mut bad = p;
         bad.strategy_id = "nope".into();
         assert!(position_from_pb(&bad).is_err());

@@ -9,7 +9,8 @@ license.workspace = true
 [dependencies]
 makerbook-domain = { path = "../domain" }
 makerbook-indicators = { path = "../indicators" }
-rust_decimal = { workspace = true }
+# `maths`: ln/sqrt for the trend_vol realized volatility (01 §4 allows it).
+rust_decimal = { workspace = true, features = ["maths"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Optional ONNX strategy (feature `ml`, off by default).

@@ -184,9 +184,9 @@ async fn market_buy_fills_at_ask_with_taker_fee() {
     };
     assert_eq!(f.price, dec!(100.10));
     assert_eq!(f.qty, dec!(0.1));
-    // 10.01 * 10 / 10000
-    assert_eq!(f.fee, dec!(0.01001));
-    assert_eq!(f.fee_asset, "USDT");
+    // Buy fee in the base asset (live Binance spot default): 0.1 * 10 / 10000
+    assert_eq!(f.fee, dec!(0.0001));
+    assert_eq!(f.fee_asset, "BTC");
     assert_eq!(f.liquidity, Liquidity::Taker);
     assert_eq!(f.fill_id, "1");
     assert_eq!(f.mode, Mode::Paper);
@@ -204,7 +204,9 @@ async fn market_sell_fills_at_bid() {
     let ExecEvent::Fill(f) = &evs[1] else {
         panic!("fill")
     };
+    // Sell fee in the quote asset.
     assert_eq!(f.fee, dec!(0.01));
+    assert_eq!(f.fee_asset, "USDT");
     h.exec.shutdown().await;
 }
 
@@ -286,7 +288,8 @@ async fn resting_buy_fills_only_on_trade_strictly_below() {
     };
     assert_eq!(fa.client_order_id.as_str(), "a");
     assert_eq!(fa.price, dec!(100.00)); // own limit, not the trade price
-    assert_eq!(fa.fee, dec!(0.0075)); // 10 * 7.5 / 10000
+    assert_eq!(fa.fee, dec!(0.000075)); // base: 0.1 * 7.5 / 10000
+    assert_eq!(fa.fee_asset, "BTC");
     assert_eq!(fa.ts_ms, T0 + 50);
     let ua = update(&h.next().await).clone();
     assert_eq!(ua.status, OrderStatus::Filled);

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -57,7 +58,9 @@ type Position struct {
 	AvgEntryPrice decimal.Decimal `json:"avg_entry_price"`
 	RealizedPnl   decimal.Decimal `json:"realized_pnl"`
 	FeesPaidQuote decimal.Decimal `json:"fees_paid_quote"`
-	UpdatedMs     int64           `json:"updated_ms"`
+	// OtherFees: fees in a third asset (e.g. BNB), unconverted (C2, approved 2026-12-20).
+	OtherFees map[string]decimal.Decimal `json:"other_fees"`
+	UpdatedMs int64                      `json:"updated_ms"`
 }
 
 // OrderFilter selects a page of orders. Limit ≤ 0 → 100, > 500 → 500.
@@ -107,8 +110,29 @@ func fillFromDB(r db.Fill) Fill {
 func positionFromDB(r db.Position) Position {
 	return Position{
 		StrategyID: r.StrategyID, Symbol: r.Symbol, Qty: r.Qty, AvgEntryPrice: r.AvgEntryPrice,
-		RealizedPnl: r.RealizedPnl, FeesPaidQuote: r.FeesPaidQuote, UpdatedMs: tsToMs(r.UpdatedAt),
+		RealizedPnl: r.RealizedPnl, FeesPaidQuote: r.FeesPaidQuote, OtherFees: otherFeesFromDB(r.OtherFees),
+		UpdatedMs: tsToMs(r.UpdatedAt),
 	}
+}
+
+// otherFeesFromDB decodes positions.other_fees ({"BNB":"0.01"}); never nil. A row the API
+// wrote always decodes; anything else becomes empty rather than failing a read.
+func otherFeesFromDB(raw []byte) map[string]decimal.Decimal {
+	out := map[string]decimal.Decimal{}
+	if len(raw) == 0 {
+		return out
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return map[string]decimal.Decimal{}
+	}
+	return out
+}
+
+func otherFeesToDB(m map[string]decimal.Decimal) ([]byte, error) {
+	if m == nil {
+		m = map[string]decimal.Decimal{}
+	}
+	return json.Marshal(m)
 }
 
 // applyOrder upserts an order per C4 rule 5. Returns whether the row changed.
@@ -149,9 +173,14 @@ func applyOrder(ctx context.Context, q *db.Queries, o Order) (bool, error) {
 
 // applyPosition upserts a position only if it is not older than the stored one.
 func applyPosition(ctx context.Context, q *db.Queries, p Position) (bool, error) {
+	other, err := otherFeesToDB(p.OtherFees)
+	if err != nil {
+		return false, fmt.Errorf("encode position other_fees %s/%s: %w", p.StrategyID, p.Symbol, err)
+	}
 	n, err := q.UpsertPosition(ctx, db.UpsertPositionParams{
 		StrategyID: p.StrategyID, Symbol: p.Symbol, Qty: p.Qty, AvgEntryPrice: p.AvgEntryPrice,
 		RealizedPnl: p.RealizedPnl, FeesPaidQuote: p.FeesPaidQuote, UpdatedAt: msToTS(p.UpdatedMs),
+		OtherFees: other,
 	})
 	if err != nil {
 		return false, fmt.Errorf("upsert position %s/%s: %w", p.StrategyID, p.Symbol, err)

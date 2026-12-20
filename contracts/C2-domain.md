@@ -181,7 +181,9 @@ pub struct Fill {
     pub price: Price,
     pub qty: Qty,
     pub fee: Decimal,
-    pub fee_asset: String,     // e.g. "USDT"; paper and backtest always charge in the quote asset
+    pub fee_asset: String,     // e.g. "USDT". Paper and backtest charge like live Binance spot without
+                               // BNB (approved 2026-12-20): buy → base asset (e.g. "BTC"), sell → quote
+                               // asset; see FeeSchedule::spot_fee. BNB-fee mode is live-only.
     pub liquidity: Liquidity,
     pub mode: Mode,
     pub ts_ms: TsMs,
@@ -194,22 +196,32 @@ pub struct Position {
     pub symbol: Symbol,
     pub qty: Qty,                  // >= 0
     pub avg_entry_price: Price,    // 0 when flat
-    pub realized_pnl: Decimal,     // quote asset, net of quote-asset fees
+    pub realized_pnl: Decimal,     // quote asset, net of quote- and base-asset fees
     pub fees_paid_quote: Decimal,  // quote asset
+    /// Approved 2026-12-20: fees in a third asset (e.g. BNB) not converted to quote, by asset.
+    /// #[serde(default)]; JSON {"BNB":"0.0012"}; proto Position.other_fees (map<string,string>);
+    /// DB positions.other_fees jsonb (migration 00002).
+    pub other_fees: BTreeMap<String, Decimal>,
     pub updated_ms: TsMs,
 }
 impl Position {
     pub fn flat(strategy_id: StrategyId, symbol: Symbol, ts_ms: TsMs) -> Self;
     pub fn is_flat(&self) -> bool;
-    /// Rules (all-or-nothing: on Err the position is unchanged):
+    /// Rules (all-or-nothing: on Err the position is unchanged). Amended (approved 2026-12-20):
+    /// base-asset fees are part of the cost basis, third-asset fees are recorded.
     /// - fill.symbol != self.symbol → SymbolMismatch
-    /// - buy:  avg = (qty*avg + fq*fp) / (qty + fq); qty += fq
-    /// - sell: fq > qty → Oversell; realized += (fp - avg) * fq; qty -= fq; if qty == 0 { avg = 0 }
+    /// - buy:  cost = qty*avg + fq*fp; qty += fq − base_fee (below 0 → Oversell); avg = cost / qty
+    ///         (if the fee leaves qty 0: realized -= cost)
+    /// - sell: fq > qty → Oversell; realized += (fp - avg) * fq; qty -= fq
     /// - fee in quote asset: realized -= fee; fees_paid_quote += fee
-    /// - fee in base asset:  qty -= fee (below 0 → Oversell); fees_paid_quote += fee * fp
-    /// - fee in any other asset: no change
-    /// - updated_ms = fill.ts_ms; round stored fields to 18 dp, half away from zero
+    /// - fee in base asset:  buy → as above; sell → qty -= fee (below 0 → Oversell),
+    ///                       realized -= fee * avg; both: fees_paid_quote += fee * fp
+    /// - fee in any other asset: other_fees[asset] += fee (unconverted)
+    /// - qty == 0 → avg = 0; updated_ms = fill.ts_ms; round stored fields to 18 dp, half away from zero
     pub fn apply_fill(&mut self, fill: &Fill) -> Result<(), DomainError>;
+    /// apply_fill, but a third-asset fee is converted at fee_asset_price (quote per 1 fee asset)
+    /// when given: realized -= fee * price; fees_paid_quote += fee * price. None = apply_fill.
+    pub fn apply_fill_converted(&mut self, fill: &Fill, fee_asset_price: Option<Price>) -> Result<(), DomainError>;
     /// (mark - avg_entry_price) * qty
     pub fn unrealized_pnl(&self, mark: Price) -> Decimal;
     /// qty * mark
@@ -241,6 +253,9 @@ impl FeeSchedule {
     pub fn bps(&self, liquidity: Liquidity) -> Decimal;
     /// notional * bps / 10_000, unrounded.
     pub fn fee(&self, notional: Decimal, liquidity: Liquidity) -> Decimal;
+    /// Approved 2026-12-20. Binance spot default (no BNB): buy → (fee(qty), base asset),
+    /// sell → (fee(price*qty), quote asset). Unrounded.
+    pub fn spot_fee(&self, symbol: &Symbol, side: Side, price: Price, qty: Qty, liquidity: Liquidity) -> (Decimal, String);
 }
 
 // ---- strategy.rs
@@ -249,7 +264,7 @@ impl FeeSchedule {
 #[serde(transparent)]
 pub struct StrategyId(pub uuid::Uuid);
 // impl Display, FromStr (Err = DomainError::InvalidValue)
-pub enum StrategyKind { Dca, EmaCrossRsi, Ml }
+pub enum StrategyKind { Dca, EmaCrossRsi, Ml, TrendVol }   // TrendVol = "trend_vol" (approved 2026-12-20)
 pub enum StrategyState { Stopped, Starting, Running, Stopping, Error }
 impl StrategyState { pub fn can_transition_to(self, next: StrategyState) -> bool; }
 pub enum Urgency { Passive, Urgent }
@@ -316,6 +331,27 @@ pub struct EmaCrossRsiParams {
 impl EmaCrossRsiParams {
     /// 1 <= fast_period < slow_period; rsi_period >= 2; 0 < rsi_buy_max < rsi_sell_min <= 100;
     /// quote_amount > 0.
+    pub fn validate(&self) -> Result<(), DomainError>;
+}
+/// Approved 2026-12-20. Trend filter × vol target, port of testing/research/trend/signals.py
+/// w_trendvol (sig_sma × volscale, then band). Per closed candle: target = (close > SMA(sma_period)
+/// ? 1 : 0) × min(1, target_vol / realized_vol), realized_vol = annualized (365.25 days) sample
+/// stdev of the last vol_lookback log returns; research warm-up (expanding windows from
+/// max(5, N/5) bars; no vol → 0). Held target changes only when |target − held| >= band or the
+/// target hits 0/1. Exposure = fraction of strategy equity (free quote + base × close); rebalances
+/// with urgent market orders (QuoteAmount buys keeping 0.5% of free quote back, BaseQty sells,
+/// ClosePosition at 0) when the held target changed or |held − exposure| >= band; nothing while
+/// an order is open. Research params: interval 1d, sma_period 50, target_vol 0.4, vol_lookback 30,
+/// band 0.1. JSON example: {"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}
+#[serde(deny_unknown_fields)]
+pub struct TrendVolParams {
+    pub sma_period: u32,
+    pub target_vol: Decimal,
+    pub vol_lookback: u32,
+    pub band: Decimal,
+}
+impl TrendVolParams {
+    /// 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5.
     pub fn validate(&self) -> Result<(), DomainError>;
 }
 // `ml` params are defined by step 11 (they travel as params_json, so no contract change).

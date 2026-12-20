@@ -3,7 +3,8 @@
 //! Fill model: every fill is the full remaining quantity. Takers fill at the opposite best
 //! price; resting orders (makers) fill at their own limit price once a trade prints strictly
 //! through it or the opposite best price moves strictly through it. Fees come from the
-//! [`FeeSchedule`] and are charged in the quote asset.
+//! [`FeeSchedule`] and are charged like live Binance spot without BNB: a buy in the base asset,
+//! a sell in the quote asset ([`FeeSchedule::spot_fee`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -77,6 +78,9 @@ impl Core {
         let qty = order.qty - order.filled_qty;
         let seq = book.fill_seq.entry(id.clone()).or_insert(0);
         *seq += 1;
+        let (fee, fee_asset) =
+            self.fees
+                .spot_fee(&self.rules.symbol, order.side, price, qty, liquidity);
         let fill = Fill {
             fill_id: seq.to_string(),
             client_order_id: id.clone(),
@@ -85,8 +89,8 @@ impl Core {
             side: order.side,
             price,
             qty,
-            fee: self.fees.fee(price * qty, liquidity),
-            fee_asset: self.rules.symbol.quote().to_string(),
+            fee,
+            fee_asset,
             liquidity,
             mode: Mode::Paper,
             ts_ms,

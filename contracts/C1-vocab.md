@@ -7,7 +7,7 @@ Same strings in serde JSON, SQL CHECKs, URLs, logs, TS.
 - order_status: pending_new new partially_filled filled canceled rejected expired (open = pending_new|new|partially_filled)
 - liquidity: maker taker
 - interval: 1m 5m 15m 1h 4h 1d
-- strategy_kind: dca ema_cross_rsi ml
+- strategy_kind: dca ema_cross_rsi ml trend_vol (trend_vol approved 2026-12-20; proto STRATEGY_KIND_TREND_VOL = 4, migration 00002 extends the kind CHECKs)
 - strategy_state: stopped starting running stopping error
 - urgency: passive (maker, limit_maker) urgent (taker ok)
 - backtest_status: queued running done failed canceled

@@ -37,7 +37,7 @@ func (d *Dec) UnmarshalJSON(b []byte) error {
 var (
 	symbolRE      = regexp.MustCompile(`^[A-Z0-9]{4,20}$`)
 	c1Intervals   = set("1m", "5m", "15m", "1h", "4h", "1d")
-	c1Kinds       = set("dca", "ema_cross_rsi", "ml")
+	c1Kinds       = set("dca", "ema_cross_rsi", "ml", "trend_vol")
 	strategyModes = set("paper", "live")
 	orderStatuses = set("pending_new", "new", "partially_filled", "filled", "canceled", "rejected", "expired")
 	tenThousand   = decimal.NewFromInt(10_000)
@@ -151,6 +151,38 @@ func (p emaCrossRsiParams) validate() error {
 	return positive("params.quote_amount", p.QuoteAmount)
 }
 
+// trendVolParams mirrors C2 TrendVolParams (approved 2026-12-20).
+type trendVolParams struct {
+	SmaPeriod   *uint32 `json:"sma_period"`
+	TargetVol   *Dec    `json:"target_vol"`
+	VolLookback *uint32 `json:"vol_lookback"`
+	Band        *Dec    `json:"band"`
+}
+
+var (
+	minTargetVol = decimal.New(5, -2)
+	maxTargetVol = decimal.NewFromInt(2)
+	maxBand      = decimal.New(5, -1)
+)
+
+// validate ports TrendVolParams::validate: 20 <= sma_period <= 400; 0.05 <= target_vol <= 2;
+// 5 <= vol_lookback <= 365; 0 < band <= 0.5.
+func (p trendVolParams) validate() error {
+	if p.SmaPeriod == nil || *p.SmaPeriod < 20 || *p.SmaPeriod > 400 {
+		return errors.New("params.sma_period must be in [20, 400]")
+	}
+	if p.TargetVol == nil || p.TargetVol.LessThan(minTargetVol) || p.TargetVol.GreaterThan(maxTargetVol) {
+		return errors.New("params.target_vol must be in [0.05, 2]")
+	}
+	if p.VolLookback == nil || *p.VolLookback < 5 || *p.VolLookback > 365 {
+		return errors.New("params.vol_lookback must be in [5, 365]")
+	}
+	if p.Band == nil || !p.Band.IsPositive() || p.Band.GreaterThan(maxBand) {
+		return errors.New("params.band must be in (0, 0.5]")
+	}
+	return nil
+}
+
 // validateParams checks params against the kind's C2 struct and returns them compacted.
 // ml params are defined by step 11: only a JSON object is required here.
 func validateParams(kind string, raw json.RawMessage) (json.RawMessage, error) {
@@ -166,6 +198,11 @@ func validateParams(kind string, raw json.RawMessage) (json.RawMessage, error) {
 		}
 	case "ema_cross_rsi":
 		var p emaCrossRsiParams
+		if err = strictUnmarshal(raw, &p); err == nil {
+			err = p.validate()
+		}
+	case "trend_vol":
+		var p trendVolParams
 		if err = strictUnmarshal(raw, &p); err == nil {
 			err = p.validate()
 		}

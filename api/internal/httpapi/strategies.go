@@ -141,6 +141,13 @@ func (a *api) startRequest(ctx context.Context, st store.Strategy) (*enginepb.St
 		StrategyId: st.ID.String(), Kind: kind, Symbol: st.Symbol, Interval: iv, Mode: mode,
 		ParamsJson: string(st.Params), RiskLimits: grpcclient.RiskLimitsToProto(rl), InitialQuoteBalance: qb.String(),
 	}
+	// Restart-safe risk state from the DB (approved 2026-12-20).
+	seed, err := a.Store.RiskSeed(ctx, st.ID, time.Now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	dayStart, peak := seed.DayStartEquity.String(), seed.PeakEquity.String()
+	req.DayStartEquity, req.PeakEquity = &dayStart, &peak
 	pos, err := a.Store.GetPosition(ctx, st.ID, st.Symbol)
 	switch {
 	case err == nil:

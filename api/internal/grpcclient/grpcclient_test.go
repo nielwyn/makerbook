@@ -204,6 +204,13 @@ func TestEnumConversions(t *testing.T) {
 	if got, err := KindFromString("ema_cross_rsi"); err != nil || got != enginepb.StrategyKind_STRATEGY_KIND_EMA_CROSS_RSI {
 		t.Errorf("kind: %v %v", got, err)
 	}
+	if got, err := KindFromString("trend_vol"); err != nil || got != enginepb.StrategyKind_STRATEGY_KIND_TREND_VOL {
+		t.Errorf("kind trend_vol: %v %v", got, err)
+	}
+	p := PositionToProto(store.Position{OtherFees: map[string]decimal.Decimal{"BNB": decimal.RequireFromString("0.5")}})
+	if p.GetOtherFees()["BNB"] != "0.5" || len(PositionToProto(store.Position{}).GetOtherFees()) != 0 {
+		t.Errorf("other_fees: %v", p.GetOtherFees())
+	}
 	if _, err := KindFromString("grid"); err == nil {
 		t.Error("grid accepted")
 	}

@@ -12,3 +12,10 @@ WHERE symbol = sqlc.arg(symbol) AND interval = sqlc.arg(interval)
   AND open_time >= sqlc.arg(start_time) AND open_time < sqlc.arg(end_time)
 ORDER BY open_time
 LIMIT sqlc.arg(lim);
+
+-- name: ListCandleCloses :many
+-- Closes of candles closing in [start_time, end_time), oldest first (risk seed marks).
+SELECT close_time, close FROM candles
+WHERE symbol = sqlc.arg(symbol) AND interval = sqlc.arg(interval)
+  AND close_time >= sqlc.arg(start_time) AND close_time < sqlc.arg(end_time)
+ORDER BY open_time;

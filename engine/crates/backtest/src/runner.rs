@@ -228,12 +228,20 @@ pub fn run_backtest_with_strategy(
             };
             let qty = o.qty - o.filled_qty;
             let notional = price * qty;
-            let fee = req
+            // Like live Binance spot (no BNB): buy fee in base, sell fee in quote.
+            let (fee, fee_asset) = req
                 .fees
-                .fee(notional, liquidity)
-                .round_dp_with_strategy(18, RoundingStrategy::MidpointAwayFromZero);
+                .spot_fee(&req.symbol, o.side, price, qty, liquidity);
+            let fee = fee.round_dp_with_strategy(18, RoundingStrategy::MidpointAwayFromZero);
+            let quote_fee = if fee_asset == req.symbol.quote() {
+                fee
+            } else {
+                Decimal::ZERO
+            };
             let shortfall = match o.side {
-                Side::Buy => (notional + fee > quote).then_some("insufficient balance at fill"),
+                Side::Buy => {
+                    (notional + quote_fee > quote).then_some("insufficient balance at fill")
+                }
                 Side::Sell => (qty > position.qty).then_some("insufficient position at fill"),
             };
             if let Some(reason) = shortfall {
@@ -259,7 +267,7 @@ pub fn run_backtest_with_strategy(
                 price,
                 qty,
                 fee,
-                fee_asset: req.symbol.quote().to_string(),
+                fee_asset,
                 liquidity,
                 mode: Mode::Backtest,
                 ts_ms,
@@ -268,9 +276,9 @@ pub fn run_backtest_with_strategy(
             let realized_before = position.realized_pnl;
             position.apply_fill(&fill)?;
             match o.side {
-                Side::Buy => quote -= notional + fee,
+                Side::Buy => quote -= notional + quote_fee,
                 Side::Sell => {
-                    quote += notional - fee;
+                    quote += notional - quote_fee;
                     sell_pnl_deltas.push(position.realized_pnl - realized_before);
                 }
             }

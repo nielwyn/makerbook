@@ -50,7 +50,8 @@ pub trait Strategy: Send {
     /// Called for each fill of an order this strategy caused.
     fn on_fill(&mut self, fill: &Fill) { let _ = fill; }
 }
-/// Parses and validates params_json for `kind`, then builds the strategy.
+/// Parses and validates params_json for `kind`, then builds the strategy. TrendVol (approved
+/// 2026-12-20) → TrendVolParams + makerbook_strategy::TrendVol.
 pub fn build_strategy(id: StrategyId, kind: StrategyKind, symbol: Symbol, interval: Interval, params_json: &str)
     -> Result<Box<dyn Strategy>, StrategyError>;
 ```

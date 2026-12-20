@@ -75,6 +75,7 @@ enum StrategyKind {
   STRATEGY_KIND_DCA = 1;
   STRATEGY_KIND_EMA_CROSS_RSI = 2;
   STRATEGY_KIND_ML = 3;
+  STRATEGY_KIND_TREND_VOL = 4; // approved 2026-12-20
 }
 
 enum StrategyState {
@@ -169,6 +170,9 @@ message Position {
   string realized_pnl = 5;
   string fees_paid_quote = 6;
   int64 updated_ms = 7;
+  // Fees paid in a third asset (e.g. BNB), not converted to quote: asset -> decimal amount.
+  // Approved 2026-12-20 (C2 Position.other_fees). Empty when every fee was base or quote.
+  map<string, string> other_fees = 8;
 }
 
 message RiskLimits {
@@ -274,6 +278,13 @@ message StartStrategyRequest {
   // MODE_LIVE: on reconcile, exchange orders with these ids are owned by this strategy and their
   // updates/fills are emitted with its strategy_id. Ignored in MODE_PAPER. Unknown ids are ignored.
   repeated string owned_client_order_ids = 10;
+  // Restart-safe risk state (approved 2026-12-20), computed by the API from the DB in the same
+  // accounting as initial_quote_balance + initial_position: the strategy's equity at the start
+  // of the current UTC day and its peak equity over its history. Absent = unknown (the engine
+  // then starts both from the current equity). The engine seeds today's loss baseline and the
+  // drawdown peak from them; a peak below the current equity is ignored.
+  optional string day_start_equity = 11;
+  optional string peak_equity = 12;
 }
 
 message StartStrategyResponse {

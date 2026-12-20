@@ -78,7 +78,7 @@ pub use position::Position;
 pub use rules::{FeeSchedule, SymbolRules};
 pub use strategy::{
     DcaParams, EmaCrossRsiParams, RiskLimits, Signal, SignalSize, StrategyId, StrategyKind,
-    StrategyState, Urgency,
+    StrategyState, TrendVolParams, Urgency,
 };
 pub use symbol::{Symbol, KNOWN_QUOTES};
 pub use time::{Interval, TsMs};

@@ -420,6 +420,7 @@ const (
 	StrategyKind_STRATEGY_KIND_DCA           StrategyKind = 1
 	StrategyKind_STRATEGY_KIND_EMA_CROSS_RSI StrategyKind = 2
 	StrategyKind_STRATEGY_KIND_ML            StrategyKind = 3
+	StrategyKind_STRATEGY_KIND_TREND_VOL     StrategyKind = 4 // approved 2026-12-20
 )
 
 // Enum value maps for StrategyKind.
@@ -429,12 +430,14 @@ var (
 		1: "STRATEGY_KIND_DCA",
 		2: "STRATEGY_KIND_EMA_CROSS_RSI",
 		3: "STRATEGY_KIND_ML",
+		4: "STRATEGY_KIND_TREND_VOL",
 	}
 	StrategyKind_value = map[string]int32{
 		"STRATEGY_KIND_UNSPECIFIED":   0,
 		"STRATEGY_KIND_DCA":           1,
 		"STRATEGY_KIND_EMA_CROSS_RSI": 2,
 		"STRATEGY_KIND_ML":            3,
+		"STRATEGY_KIND_TREND_VOL":     4,
 	}
 )
 
@@ -1177,6 +1180,9 @@ type Position struct {
 	RealizedPnl   string                 `protobuf:"bytes,5,opt,name=realized_pnl,json=realizedPnl,proto3" json:"realized_pnl,omitempty"`
 	FeesPaidQuote string                 `protobuf:"bytes,6,opt,name=fees_paid_quote,json=feesPaidQuote,proto3" json:"fees_paid_quote,omitempty"`
 	UpdatedMs     int64                  `protobuf:"varint,7,opt,name=updated_ms,json=updatedMs,proto3" json:"updated_ms,omitempty"`
+	// Fees paid in a third asset (e.g. BNB), not converted to quote: asset -> decimal amount.
+	// Approved 2026-12-20 (C2 Position.other_fees). Empty when every fee was base or quote.
+	OtherFees     map[string]string `protobuf:"bytes,8,rep,name=other_fees,json=otherFees,proto3" json:"other_fees,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1258,6 +1264,13 @@ func (x *Position) GetUpdatedMs() int64 {
 		return x.UpdatedMs
 	}
 	return 0
+}
+
+func (x *Position) GetOtherFees() map[string]string {
+	if x != nil {
+		return x.OtherFees
+	}
+	return nil
 }
 
 type RiskLimits struct {
@@ -2130,8 +2143,15 @@ type StartStrategyRequest struct {
 	// MODE_LIVE: on reconcile, exchange orders with these ids are owned by this strategy and their
 	// updates/fills are emitted with its strategy_id. Ignored in MODE_PAPER. Unknown ids are ignored.
 	OwnedClientOrderIds []string `protobuf:"bytes,10,rep,name=owned_client_order_ids,json=ownedClientOrderIds,proto3" json:"owned_client_order_ids,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Restart-safe risk state (approved 2026-12-20), computed by the API from the DB in the same
+	// accounting as initial_quote_balance + initial_position: the strategy's equity at the start
+	// of the current UTC day and its peak equity over its history. Absent = unknown (the engine
+	// then starts both from the current equity). The engine seeds today's loss baseline and the
+	// drawdown peak from them; a peak below the current equity is ignored.
+	DayStartEquity *string `protobuf:"bytes,11,opt,name=day_start_equity,json=dayStartEquity,proto3,oneof" json:"day_start_equity,omitempty"`
+	PeakEquity     *string `protobuf:"bytes,12,opt,name=peak_equity,json=peakEquity,proto3,oneof" json:"peak_equity,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StartStrategyRequest) Reset() {
@@ -2232,6 +2252,20 @@ func (x *StartStrategyRequest) GetOwnedClientOrderIds() []string {
 		return x.OwnedClientOrderIds
 	}
 	return nil
+}
+
+func (x *StartStrategyRequest) GetDayStartEquity() string {
+	if x != nil && x.DayStartEquity != nil {
+		return *x.DayStartEquity
+	}
+	return ""
+}
+
+func (x *StartStrategyRequest) GetPeakEquity() string {
+	if x != nil && x.PeakEquity != nil {
+		return *x.PeakEquity
+	}
+	return ""
 }
 
 type StartStrategyResponse struct {
@@ -3526,7 +3560,7 @@ const file_engine_proto_rawDesc = "" +
 	" \x01(\x0e2\x1e.makerbook.engine.v1.LiquidityR\tliquidity\x12-\n" +
 	"\x04mode\x18\v \x01(\x0e2\x19.makerbook.engine.v1.ModeR\x04mode\x12\x13\n" +
 	"\x05ts_ms\x18\f \x01(\x03R\x04tsMsB\x0e\n" +
-	"\f_strategy_id\"\xe7\x01\n" +
+	"\f_strategy_id\"\xf2\x02\n" +
 	"\bPosition\x12\x1f\n" +
 	"\vstrategy_id\x18\x01 \x01(\tR\n" +
 	"strategyId\x12\x16\n" +
@@ -3536,7 +3570,12 @@ const file_engine_proto_rawDesc = "" +
 	"\frealized_pnl\x18\x05 \x01(\tR\vrealizedPnl\x12&\n" +
 	"\x0ffees_paid_quote\x18\x06 \x01(\tR\rfeesPaidQuote\x12\x1d\n" +
 	"\n" +
-	"updated_ms\x18\a \x01(\x03R\tupdatedMs\"\xe5\x01\n" +
+	"updated_ms\x18\a \x01(\x03R\tupdatedMs\x12K\n" +
+	"\n" +
+	"other_fees\x18\b \x03(\v2,.makerbook.engine.v1.Position.OtherFeesEntryR\totherFees\x1a<\n" +
+	"\x0eOtherFeesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe5\x01\n" +
 	"\n" +
 	"RiskLimits\x12&\n" +
 	"\x0fmax_order_quote\x18\x01 \x01(\tR\rmaxOrderQuote\x12,\n" +
@@ -3601,7 +3640,7 @@ const file_engine_proto_rawDesc = "" +
 	"\rrisk_rejected\x18\x0f \x01(\v2!.makerbook.engine.v1.RiskRejectedH\x00R\friskRejected\x125\n" +
 	"\x06halted\x18\x10 \x01(\v2\x1b.makerbook.engine.v1.HaltedH\x00R\x06halted\x128\n" +
 	"\aresumed\x18\x11 \x01(\v2\x1c.makerbook.engine.v1.ResumedH\x00R\aresumedB\a\n" +
-	"\x05event\"\xa0\x04\n" +
+	"\x05event\"\x9a\x05\n" +
 	"\x14StartStrategyRequest\x12\x1f\n" +
 	"\vstrategy_id\x18\x01 \x01(\tR\n" +
 	"strategyId\x125\n" +
@@ -3616,8 +3655,13 @@ const file_engine_proto_rawDesc = "" +
 	"\x15initial_quote_balance\x18\b \x01(\tR\x13initialQuoteBalance\x12M\n" +
 	"\x10initial_position\x18\t \x01(\v2\x1d.makerbook.engine.v1.PositionH\x00R\x0finitialPosition\x88\x01\x01\x123\n" +
 	"\x16owned_client_order_ids\x18\n" +
-	" \x03(\tR\x13ownedClientOrderIdsB\x13\n" +
-	"\x11_initial_position\"Q\n" +
+	" \x03(\tR\x13ownedClientOrderIds\x12-\n" +
+	"\x10day_start_equity\x18\v \x01(\tH\x01R\x0edayStartEquity\x88\x01\x01\x12$\n" +
+	"\vpeak_equity\x18\f \x01(\tH\x02R\n" +
+	"peakEquity\x88\x01\x01B\x13\n" +
+	"\x11_initial_positionB\x13\n" +
+	"\x11_day_start_equityB\x0e\n" +
+	"\f_peak_equity\"Q\n" +
 	"\x15StartStrategyResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".makerbook.engine.v1.StrategyStateR\x05state\"d\n" +
 	"\x13StopStrategyRequest\x12\x1f\n" +
@@ -3751,12 +3795,13 @@ const file_engine_proto_rawDesc = "" +
 	"\fINTERVAL_15M\x10\x03\x12\x0f\n" +
 	"\vINTERVAL_1H\x10\x04\x12\x0f\n" +
 	"\vINTERVAL_4H\x10\x05\x12\x0f\n" +
-	"\vINTERVAL_1D\x10\x06*{\n" +
+	"\vINTERVAL_1D\x10\x06*\x98\x01\n" +
 	"\fStrategyKind\x12\x1d\n" +
 	"\x19STRATEGY_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11STRATEGY_KIND_DCA\x10\x01\x12\x1f\n" +
 	"\x1bSTRATEGY_KIND_EMA_CROSS_RSI\x10\x02\x12\x14\n" +
-	"\x10STRATEGY_KIND_ML\x10\x03*\xbb\x01\n" +
+	"\x10STRATEGY_KIND_ML\x10\x03\x12\x1b\n" +
+	"\x17STRATEGY_KIND_TREND_VOL\x10\x04*\xbb\x01\n" +
 	"\rStrategyState\x12\x1e\n" +
 	"\x1aSTRATEGY_STATE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16STRATEGY_STATE_STOPPED\x10\x01\x12\x1b\n" +
@@ -3792,7 +3837,7 @@ func file_engine_proto_rawDescGZIP() []byte {
 }
 
 var file_engine_proto_enumTypes = make([]protoimpl.EnumInfo, 10)
-var file_engine_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_engine_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
 var file_engine_proto_goTypes = []any{
 	(Side)(0),                              // 0: makerbook.engine.v1.Side
 	(Mode)(0),                              // 1: makerbook.engine.v1.Mode
@@ -3840,6 +3885,7 @@ var file_engine_proto_goTypes = []any{
 	(*GetStatusResponse)(nil),              // 43: makerbook.engine.v1.GetStatusResponse
 	(*SetExchangeCredentialsRequest)(nil),  // 44: makerbook.engine.v1.SetExchangeCredentialsRequest
 	(*SetExchangeCredentialsResponse)(nil), // 45: makerbook.engine.v1.SetExchangeCredentialsResponse
+	nil,                                    // 46: makerbook.engine.v1.Position.OtherFeesEntry
 }
 var file_engine_proto_depIdxs = []int32{
 	6,  // 0: makerbook.engine.v1.Candle.interval:type_name -> makerbook.engine.v1.Interval
@@ -3851,67 +3897,68 @@ var file_engine_proto_depIdxs = []int32{
 	0,  // 6: makerbook.engine.v1.Fill.side:type_name -> makerbook.engine.v1.Side
 	5,  // 7: makerbook.engine.v1.Fill.liquidity:type_name -> makerbook.engine.v1.Liquidity
 	1,  // 8: makerbook.engine.v1.Fill.mode:type_name -> makerbook.engine.v1.Mode
-	0,  // 9: makerbook.engine.v1.Signal.side:type_name -> makerbook.engine.v1.Side
-	9,  // 10: makerbook.engine.v1.Signal.urgency:type_name -> makerbook.engine.v1.Urgency
-	6,  // 11: makerbook.engine.v1.StreamMarketRequest.interval:type_name -> makerbook.engine.v1.Interval
-	12, // 12: makerbook.engine.v1.MarketUpdate.top_of_book:type_name -> makerbook.engine.v1.TopOfBook
-	11, // 13: makerbook.engine.v1.MarketUpdate.trade:type_name -> makerbook.engine.v1.Trade
-	10, // 14: makerbook.engine.v1.MarketUpdate.candle:type_name -> makerbook.engine.v1.Candle
-	8,  // 15: makerbook.engine.v1.StrategyStatus.state:type_name -> makerbook.engine.v1.StrategyState
-	17, // 16: makerbook.engine.v1.RiskRejected.signal:type_name -> makerbook.engine.v1.Signal
-	13, // 17: makerbook.engine.v1.EngineEvent.order_update:type_name -> makerbook.engine.v1.Order
-	14, // 18: makerbook.engine.v1.EngineEvent.fill:type_name -> makerbook.engine.v1.Fill
-	15, // 19: makerbook.engine.v1.EngineEvent.position:type_name -> makerbook.engine.v1.Position
-	21, // 20: makerbook.engine.v1.EngineEvent.strategy_status:type_name -> makerbook.engine.v1.StrategyStatus
-	17, // 21: makerbook.engine.v1.EngineEvent.signal:type_name -> makerbook.engine.v1.Signal
-	22, // 22: makerbook.engine.v1.EngineEvent.risk_rejected:type_name -> makerbook.engine.v1.RiskRejected
-	23, // 23: makerbook.engine.v1.EngineEvent.halted:type_name -> makerbook.engine.v1.Halted
-	24, // 24: makerbook.engine.v1.EngineEvent.resumed:type_name -> makerbook.engine.v1.Resumed
-	7,  // 25: makerbook.engine.v1.StartStrategyRequest.kind:type_name -> makerbook.engine.v1.StrategyKind
-	6,  // 26: makerbook.engine.v1.StartStrategyRequest.interval:type_name -> makerbook.engine.v1.Interval
-	1,  // 27: makerbook.engine.v1.StartStrategyRequest.mode:type_name -> makerbook.engine.v1.Mode
-	16, // 28: makerbook.engine.v1.StartStrategyRequest.risk_limits:type_name -> makerbook.engine.v1.RiskLimits
-	15, // 29: makerbook.engine.v1.StartStrategyRequest.initial_position:type_name -> makerbook.engine.v1.Position
-	8,  // 30: makerbook.engine.v1.StartStrategyResponse.state:type_name -> makerbook.engine.v1.StrategyState
-	8,  // 31: makerbook.engine.v1.StopStrategyResponse.state:type_name -> makerbook.engine.v1.StrategyState
-	7,  // 32: makerbook.engine.v1.RunBacktestRequest.kind:type_name -> makerbook.engine.v1.StrategyKind
-	6,  // 33: makerbook.engine.v1.RunBacktestRequest.interval:type_name -> makerbook.engine.v1.Interval
-	16, // 34: makerbook.engine.v1.RunBacktestRequest.risk_limits:type_name -> makerbook.engine.v1.RiskLimits
-	32, // 35: makerbook.engine.v1.EquityChunk.points:type_name -> makerbook.engine.v1.EquityPoint
-	14, // 36: makerbook.engine.v1.BacktestFill.fill:type_name -> makerbook.engine.v1.Fill
-	31, // 37: makerbook.engine.v1.BacktestUpdate.progress:type_name -> makerbook.engine.v1.BacktestProgress
-	33, // 38: makerbook.engine.v1.BacktestUpdate.equity:type_name -> makerbook.engine.v1.EquityChunk
-	34, // 39: makerbook.engine.v1.BacktestUpdate.fill:type_name -> makerbook.engine.v1.BacktestFill
-	35, // 40: makerbook.engine.v1.BacktestUpdate.result:type_name -> makerbook.engine.v1.BacktestMetrics
-	7,  // 41: makerbook.engine.v1.StrategyRuntime.kind:type_name -> makerbook.engine.v1.StrategyKind
-	1,  // 42: makerbook.engine.v1.StrategyRuntime.mode:type_name -> makerbook.engine.v1.Mode
-	8,  // 43: makerbook.engine.v1.StrategyRuntime.state:type_name -> makerbook.engine.v1.StrategyState
-	15, // 44: makerbook.engine.v1.StrategyRuntime.position:type_name -> makerbook.engine.v1.Position
-	13, // 45: makerbook.engine.v1.StrategyRuntime.open_orders:type_name -> makerbook.engine.v1.Order
-	42, // 46: makerbook.engine.v1.GetStatusResponse.strategies:type_name -> makerbook.engine.v1.StrategyRuntime
-	18, // 47: makerbook.engine.v1.EngineService.StreamMarket:input_type -> makerbook.engine.v1.StreamMarketRequest
-	20, // 48: makerbook.engine.v1.EngineService.StreamEvents:input_type -> makerbook.engine.v1.StreamEventsRequest
-	26, // 49: makerbook.engine.v1.EngineService.StartStrategy:input_type -> makerbook.engine.v1.StartStrategyRequest
-	28, // 50: makerbook.engine.v1.EngineService.StopStrategy:input_type -> makerbook.engine.v1.StopStrategyRequest
-	30, // 51: makerbook.engine.v1.EngineService.RunBacktest:input_type -> makerbook.engine.v1.RunBacktestRequest
-	37, // 52: makerbook.engine.v1.EngineService.Halt:input_type -> makerbook.engine.v1.HaltRequest
-	39, // 53: makerbook.engine.v1.EngineService.Resume:input_type -> makerbook.engine.v1.ResumeRequest
-	41, // 54: makerbook.engine.v1.EngineService.GetStatus:input_type -> makerbook.engine.v1.GetStatusRequest
-	44, // 55: makerbook.engine.v1.EngineService.SetExchangeCredentials:input_type -> makerbook.engine.v1.SetExchangeCredentialsRequest
-	19, // 56: makerbook.engine.v1.EngineService.StreamMarket:output_type -> makerbook.engine.v1.MarketUpdate
-	25, // 57: makerbook.engine.v1.EngineService.StreamEvents:output_type -> makerbook.engine.v1.EngineEvent
-	27, // 58: makerbook.engine.v1.EngineService.StartStrategy:output_type -> makerbook.engine.v1.StartStrategyResponse
-	29, // 59: makerbook.engine.v1.EngineService.StopStrategy:output_type -> makerbook.engine.v1.StopStrategyResponse
-	36, // 60: makerbook.engine.v1.EngineService.RunBacktest:output_type -> makerbook.engine.v1.BacktestUpdate
-	38, // 61: makerbook.engine.v1.EngineService.Halt:output_type -> makerbook.engine.v1.HaltResponse
-	40, // 62: makerbook.engine.v1.EngineService.Resume:output_type -> makerbook.engine.v1.ResumeResponse
-	43, // 63: makerbook.engine.v1.EngineService.GetStatus:output_type -> makerbook.engine.v1.GetStatusResponse
-	45, // 64: makerbook.engine.v1.EngineService.SetExchangeCredentials:output_type -> makerbook.engine.v1.SetExchangeCredentialsResponse
-	56, // [56:65] is the sub-list for method output_type
-	47, // [47:56] is the sub-list for method input_type
-	47, // [47:47] is the sub-list for extension type_name
-	47, // [47:47] is the sub-list for extension extendee
-	0,  // [0:47] is the sub-list for field type_name
+	46, // 9: makerbook.engine.v1.Position.other_fees:type_name -> makerbook.engine.v1.Position.OtherFeesEntry
+	0,  // 10: makerbook.engine.v1.Signal.side:type_name -> makerbook.engine.v1.Side
+	9,  // 11: makerbook.engine.v1.Signal.urgency:type_name -> makerbook.engine.v1.Urgency
+	6,  // 12: makerbook.engine.v1.StreamMarketRequest.interval:type_name -> makerbook.engine.v1.Interval
+	12, // 13: makerbook.engine.v1.MarketUpdate.top_of_book:type_name -> makerbook.engine.v1.TopOfBook
+	11, // 14: makerbook.engine.v1.MarketUpdate.trade:type_name -> makerbook.engine.v1.Trade
+	10, // 15: makerbook.engine.v1.MarketUpdate.candle:type_name -> makerbook.engine.v1.Candle
+	8,  // 16: makerbook.engine.v1.StrategyStatus.state:type_name -> makerbook.engine.v1.StrategyState
+	17, // 17: makerbook.engine.v1.RiskRejected.signal:type_name -> makerbook.engine.v1.Signal
+	13, // 18: makerbook.engine.v1.EngineEvent.order_update:type_name -> makerbook.engine.v1.Order
+	14, // 19: makerbook.engine.v1.EngineEvent.fill:type_name -> makerbook.engine.v1.Fill
+	15, // 20: makerbook.engine.v1.EngineEvent.position:type_name -> makerbook.engine.v1.Position
+	21, // 21: makerbook.engine.v1.EngineEvent.strategy_status:type_name -> makerbook.engine.v1.StrategyStatus
+	17, // 22: makerbook.engine.v1.EngineEvent.signal:type_name -> makerbook.engine.v1.Signal
+	22, // 23: makerbook.engine.v1.EngineEvent.risk_rejected:type_name -> makerbook.engine.v1.RiskRejected
+	23, // 24: makerbook.engine.v1.EngineEvent.halted:type_name -> makerbook.engine.v1.Halted
+	24, // 25: makerbook.engine.v1.EngineEvent.resumed:type_name -> makerbook.engine.v1.Resumed
+	7,  // 26: makerbook.engine.v1.StartStrategyRequest.kind:type_name -> makerbook.engine.v1.StrategyKind
+	6,  // 27: makerbook.engine.v1.StartStrategyRequest.interval:type_name -> makerbook.engine.v1.Interval
+	1,  // 28: makerbook.engine.v1.StartStrategyRequest.mode:type_name -> makerbook.engine.v1.Mode
+	16, // 29: makerbook.engine.v1.StartStrategyRequest.risk_limits:type_name -> makerbook.engine.v1.RiskLimits
+	15, // 30: makerbook.engine.v1.StartStrategyRequest.initial_position:type_name -> makerbook.engine.v1.Position
+	8,  // 31: makerbook.engine.v1.StartStrategyResponse.state:type_name -> makerbook.engine.v1.StrategyState
+	8,  // 32: makerbook.engine.v1.StopStrategyResponse.state:type_name -> makerbook.engine.v1.StrategyState
+	7,  // 33: makerbook.engine.v1.RunBacktestRequest.kind:type_name -> makerbook.engine.v1.StrategyKind
+	6,  // 34: makerbook.engine.v1.RunBacktestRequest.interval:type_name -> makerbook.engine.v1.Interval
+	16, // 35: makerbook.engine.v1.RunBacktestRequest.risk_limits:type_name -> makerbook.engine.v1.RiskLimits
+	32, // 36: makerbook.engine.v1.EquityChunk.points:type_name -> makerbook.engine.v1.EquityPoint
+	14, // 37: makerbook.engine.v1.BacktestFill.fill:type_name -> makerbook.engine.v1.Fill
+	31, // 38: makerbook.engine.v1.BacktestUpdate.progress:type_name -> makerbook.engine.v1.BacktestProgress
+	33, // 39: makerbook.engine.v1.BacktestUpdate.equity:type_name -> makerbook.engine.v1.EquityChunk
+	34, // 40: makerbook.engine.v1.BacktestUpdate.fill:type_name -> makerbook.engine.v1.BacktestFill
+	35, // 41: makerbook.engine.v1.BacktestUpdate.result:type_name -> makerbook.engine.v1.BacktestMetrics
+	7,  // 42: makerbook.engine.v1.StrategyRuntime.kind:type_name -> makerbook.engine.v1.StrategyKind
+	1,  // 43: makerbook.engine.v1.StrategyRuntime.mode:type_name -> makerbook.engine.v1.Mode
+	8,  // 44: makerbook.engine.v1.StrategyRuntime.state:type_name -> makerbook.engine.v1.StrategyState
+	15, // 45: makerbook.engine.v1.StrategyRuntime.position:type_name -> makerbook.engine.v1.Position
+	13, // 46: makerbook.engine.v1.StrategyRuntime.open_orders:type_name -> makerbook.engine.v1.Order
+	42, // 47: makerbook.engine.v1.GetStatusResponse.strategies:type_name -> makerbook.engine.v1.StrategyRuntime
+	18, // 48: makerbook.engine.v1.EngineService.StreamMarket:input_type -> makerbook.engine.v1.StreamMarketRequest
+	20, // 49: makerbook.engine.v1.EngineService.StreamEvents:input_type -> makerbook.engine.v1.StreamEventsRequest
+	26, // 50: makerbook.engine.v1.EngineService.StartStrategy:input_type -> makerbook.engine.v1.StartStrategyRequest
+	28, // 51: makerbook.engine.v1.EngineService.StopStrategy:input_type -> makerbook.engine.v1.StopStrategyRequest
+	30, // 52: makerbook.engine.v1.EngineService.RunBacktest:input_type -> makerbook.engine.v1.RunBacktestRequest
+	37, // 53: makerbook.engine.v1.EngineService.Halt:input_type -> makerbook.engine.v1.HaltRequest
+	39, // 54: makerbook.engine.v1.EngineService.Resume:input_type -> makerbook.engine.v1.ResumeRequest
+	41, // 55: makerbook.engine.v1.EngineService.GetStatus:input_type -> makerbook.engine.v1.GetStatusRequest
+	44, // 56: makerbook.engine.v1.EngineService.SetExchangeCredentials:input_type -> makerbook.engine.v1.SetExchangeCredentialsRequest
+	19, // 57: makerbook.engine.v1.EngineService.StreamMarket:output_type -> makerbook.engine.v1.MarketUpdate
+	25, // 58: makerbook.engine.v1.EngineService.StreamEvents:output_type -> makerbook.engine.v1.EngineEvent
+	27, // 59: makerbook.engine.v1.EngineService.StartStrategy:output_type -> makerbook.engine.v1.StartStrategyResponse
+	29, // 60: makerbook.engine.v1.EngineService.StopStrategy:output_type -> makerbook.engine.v1.StopStrategyResponse
+	36, // 61: makerbook.engine.v1.EngineService.RunBacktest:output_type -> makerbook.engine.v1.BacktestUpdate
+	38, // 62: makerbook.engine.v1.EngineService.Halt:output_type -> makerbook.engine.v1.HaltResponse
+	40, // 63: makerbook.engine.v1.EngineService.Resume:output_type -> makerbook.engine.v1.ResumeResponse
+	43, // 64: makerbook.engine.v1.EngineService.GetStatus:output_type -> makerbook.engine.v1.GetStatusResponse
+	45, // 65: makerbook.engine.v1.EngineService.SetExchangeCredentials:output_type -> makerbook.engine.v1.SetExchangeCredentialsResponse
+	57, // [57:66] is the sub-list for method output_type
+	48, // [48:57] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	48, // [48:48] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_engine_proto_init() }
@@ -3955,7 +4002,7 @@ func file_engine_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_engine_proto_rawDesc), len(file_engine_proto_rawDesc)),
 			NumEnums:      10,
-			NumMessages:   36,
+			NumMessages:   37,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

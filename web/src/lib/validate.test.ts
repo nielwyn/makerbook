@@ -3,11 +3,13 @@ import type { DcaParams, EmaCrossRsiParams, RiskLimits } from './types';
 import {
 	defaultDcaParams,
 	defaultEmaCrossRsiParams,
+	defaultTrendVolParams,
 	defaultRiskLimits,
 	isDecimal,
 	isU32,
 	validateDcaParams,
 	validateEmaCrossRsiParams,
+	validateTrendVolParams,
 	parseMlParams,
 	prefixErrors,
 	validateNonNegativeDecimal,
@@ -115,6 +117,30 @@ describe('validateEmaCrossRsiParams', () => {
 		['quote_amount', { quote_amount: '0' }]
 	])('rejects %s', (field, patch) => {
 		expect(validateEmaCrossRsiParams({ ...ema, ...patch })).toHaveProperty(field);
+	});
+});
+
+describe('validateTrendVolParams', () => {
+	const tv = defaultTrendVolParams();
+	it('accepts the defaults and the bounds', () => {
+		expect(validateTrendVolParams(tv)).toEqual({});
+		expect(
+			validateTrendVolParams({ sma_period: 20, target_vol: '0.05', vol_lookback: 5, band: '0.5' })
+		).toEqual({});
+		expect(
+			validateTrendVolParams({ sma_period: 400, target_vol: '2', vol_lookback: 365, band: '0.01' })
+		).toEqual({});
+	});
+	it.each([
+		['sma_period', { sma_period: 19 }],
+		['sma_period', { sma_period: 401 }],
+		['target_vol', { target_vol: '0.04' }],
+		['target_vol', { target_vol: '2.1' }],
+		['vol_lookback', { vol_lookback: 4 }],
+		['band', { band: '0' }],
+		['band', { band: '0.6' }]
+	])('rejects %s', (field, patch) => {
+		expect(validateTrendVolParams({ ...tv, ...patch })).toHaveProperty(field);
 	});
 });
 

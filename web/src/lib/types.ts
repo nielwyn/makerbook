@@ -12,7 +12,7 @@ export type OrderStatus =
 	'pending_new' | 'new' | 'partially_filled' | 'filled' | 'canceled' | 'rejected' | 'expired';
 export type Liquidity = 'maker' | 'taker';
 export type Interval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
-export type StrategyKind = 'dca' | 'ema_cross_rsi' | 'ml';
+export type StrategyKind = 'dca' | 'ema_cross_rsi' | 'ml' | 'trend_vol';
 export type StrategyState = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 export type Urgency = 'passive' | 'urgent';
 export type BacktestStatus = 'queued' | 'running' | 'done' | 'failed' | 'canceled';
@@ -47,7 +47,7 @@ export const INTERVAL_MS: Readonly<Record<Interval, number>> = {
 	'4h': 14_400_000,
 	'1d': 86_400_000
 };
-export const STRATEGY_KINDS: readonly StrategyKind[] = ['dca', 'ema_cross_rsi', 'ml'];
+export const STRATEGY_KINDS: readonly StrategyKind[] = ['dca', 'ema_cross_rsi', 'ml', 'trend_vol'];
 export const BACKTEST_STATUSES: readonly BacktestStatus[] = [
 	'queued',
 	'running',
@@ -135,6 +135,8 @@ export interface Position {
 	avg_entry_price: Decimal;
 	realized_pnl: Decimal;
 	fees_paid_quote: Decimal;
+	/** Fees in a third asset (e.g. BNB), unconverted: asset → amount (C2, 2026-12-20). */
+	other_fees?: Record<string, Decimal>;
 	updated_ms: number;
 }
 
@@ -174,7 +176,14 @@ export interface EmaCrossRsiParams {
 }
 /** `ml` params are defined by step 11; they travel as opaque JSON. */
 export type MlParams = Record<string, unknown>;
-export type StrategyParams = DcaParams | EmaCrossRsiParams | MlParams;
+/** C2 TrendVolParams (trend filter × vol target, 2026-12-20). */
+export interface TrendVolParams {
+	sma_period: number;
+	target_vol: Decimal;
+	vol_lookback: number;
+	band: Decimal;
+}
+export type StrategyParams = DcaParams | EmaCrossRsiParams | TrendVolParams | MlParams;
 
 // ---- C2 backtest
 export interface EquityPoint {

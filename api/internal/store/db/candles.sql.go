@@ -12,6 +12,51 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+const listCandleCloses = `-- name: ListCandleCloses :many
+SELECT close_time, close FROM candles
+WHERE symbol = $1 AND interval = $2
+  AND close_time >= $3 AND close_time < $4
+ORDER BY open_time
+`
+
+type ListCandleClosesParams struct {
+	Symbol    string
+	Interval  string
+	StartTime pgtype.Timestamptz
+	EndTime   pgtype.Timestamptz
+}
+
+type ListCandleClosesRow struct {
+	CloseTime pgtype.Timestamptz
+	Close     decimal.Decimal
+}
+
+// Closes of candles closing in [start_time, end_time), oldest first (risk seed marks).
+func (q *Queries) ListCandleCloses(ctx context.Context, arg ListCandleClosesParams) ([]ListCandleClosesRow, error) {
+	rows, err := q.db.Query(ctx, listCandleCloses,
+		arg.Symbol,
+		arg.Interval,
+		arg.StartTime,
+		arg.EndTime,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCandleClosesRow
+	for rows.Next() {
+		var i ListCandleClosesRow
+		if err := rows.Scan(&i.CloseTime, &i.Close); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCandles = `-- name: ListCandles :many
 SELECT symbol, interval, open_time, close_time, open, high, low, close, volume, quote_volume, trades FROM candles
 WHERE symbol = $1 AND interval = $2
