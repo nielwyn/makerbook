@@ -1,5 +1,77 @@
-# DISPATCH.md — for the dispatcher only (step agents don't read this)
+# DISPATCH.md — single source of truth for the dispatcher (step agents don't read this)
+Read this first after any context loss. Everything durable lives here or is linked from §MAP. Update it whenever state changes (dated, terse).
 
+
+## STATE (2026-12-20)
+- Steps 00–14 done + merged (README table). Post-14 fixes on main: halt sweep (b5993c9), start-cancel guard + 30 s start deadline (c7ee670), option B untracked-order recording (69e7271), ntfy alerts (5e7b6b4).
+- Verified on staging: smoke 8/8, e2e 10/10, D-004 clean SIGTERM (exit 0, 0.15 s), F6 backfill (599 candles/10 h, 0 gaps), option B on real testnet (orphan fill recorded, recon 18/18, 0 diffs), 5 ntfy test alerts received.
+- Live = Binance spot TESTNET only, staging only. No mainnet path exists (host allow-list). Real money: NOT approved; needs S2 edge + S3 fixes + explicit user approval (first run ≤ $40, trade-only key, IP whitelist, sub-account).
+- Verdict of 2026-12-20 review: plumbing sound/safe; profitability unproven (EMA×RSI 1m likely negative after fees; DCA never sells).
+
+## PLAN
+- S1 safety fixes — user approved; START AFTER the QUICK run ends (2026-12-21 09:00 +07), in a subagent, then verify + deploy staging + test alert: (1) alerts: strategies-running dropped, market data stale; (2) `make backup` + restore drill + doc for offline .env copy; (3) docker log rotation + Prometheus volume; (4) re-send halt to engine after restart; (5) RUNBOOK.md (plain-language operator guide).
+- S2 profit study — RUNNING (backtest agent, offline, nice 19). Output docs/review/2026-12-21-backtest.md. Then weeks of paper trading on mainnet data vs buy-and-hold (after QUICK run).
+- S3 real-money blockers — only if S2 finds an edge: duplicate submit after timeout (trade.rs place_order), unknown-status orders written off early + fills dropped (live.rs reconcile/order_state.rs), vanished orders stay open, halt in-flight/retry gaps, rate limiting (weight/Retry-After), fee asset BTC/BNB + dust, filters (maxQty/maxNotional/PERCENT_PRICE_BY_SIDE/MAX_NUM_ORDERS, rule refresh), withdraw-disabled key check, Ed25519, order expiry/re-pricing, account-wide daily loss cap (daily limit resets on start today), spread/flash-crash breaker, USDT depeg stop, symbol status/maintenance.
+- Checklist with per-item status: docs/review/checklist.md (being re-verified, see RUNNING).
+
+## RUNNING (update when done)
+- QUICK run #2: results testing/results/quick-20261220T0357*Z (path in scratchpad quick_dir2), until 2026-12-21 09:00 +07. At 04:33Z: Q-03..Q-10 all PASS; Q-11 soak 128 samples running. On finish: read summary.md/status.txt/quick.log, scan logs, fix, report.
+- Backtest study agent → docs/review/2026-12-21-backtest.md (commits + pushes itself).
+- Checklist verification agents (read-only, worktrees in scratchpad, no commits) → scratchpad verify-exec.md / verify-ops.md / verify-quant.md → merge verdicts into docs/review/checklist.md, commit.
+- Do NOT touch staging (containers, ports 3100/8180/3101/9190, testnet) until QUICK ends.
+
+## DECISIONS (dated, user-made unless noted)
+- 2026-12-19 Go DB = pgxpool + sqlc. Frontend = TypeScript only (justify any .js). One subagent per step; dispatcher re-verifies.
+- 2026-12-19 F1 (API sends owned ids) + F3 (opaque cursor) contract changes approved. F2 declined (dispatcher choice). F11 index migration NOT approved yet.
+- 2026-12-19 Test plan tiers SMOKE/QUICK/LONG; Playwright Chromium only; QUICK approved (ran overnight).
+- 2026-12-20 Personal single-user bot: size work for one operator, no team process.
+- 2026-12-20 C4 §4 change approved → option B (engine records fills of untracked `mb` orders).
+- 2026-12-20 Alerts via ntfy (not Telegram). Topic in .env.staging MAKERBOOK_NTFY_TOPIC (never commit/print in tracked files).
+- 2026-12-20 Overview diagram = static SVG (docs/overview.svg, generator docs/overview_gen.py); Mermaid rejected (bad UX).
+- 2026-12-20 S1 approved (after QUICK, in subagent); S2 backtests approved to run now offline; checklist verification per item approved.
+- Use subagents for multi-step work so the main chat stays free.
+
+## OPEN QUESTIONS (need user)
+- Normal (non-staging) stack: wanted? `.env` now holds only testnet keys → `make up` broken until restored.
+- F11 fills index migration; F5 SvelteKit 3 (deferred); LONG test (user leaning: just keep staging running).
+- Real money: after S2/S3 only.
+
+## DEFECTS (all FIXED + verified)
+- D-001 HALT disabled after login until reload → reactive auth state (43d462b); e2e 10/10.
+- D-002 nginx logged ws JWT in query → noquery log_format; smoke S-07 scans all services.
+- D-003 testnet rejected 28-decimal qty (-1100) → normalize wire decimals (5c8ef4a).
+- D-004 engine ignored SIGTERM with open streams (exit 137) → close streams + 5 s grace (step 14); staging exit 0 in 0.15 s.
+- D-005 orphan order survived engine kill + halt, filled unrecorded → halt sweep (b5993c9) + option B (69e7271).
+- D-006 cold live start ~5 s hit API 5 s deadline → StartStrategy 30 s (c7ee670).
+- D-007 canceled start left strategy `starting` forever → StartGuard marks `error` (c7ee670).
+- Q-05 test bug (no paper fill was correct) → check only flags fills owed (b5993c9).
+
+## FOLLOW-UPS
+- Done: F1, F3, F4, F9-fake (step 13); F6, F8-live-feed metrics (step 14); F7 (Playwright e2e); F10 (pins, Grafana empty-pw guard, API host port var). F2 declined.
+- Open: F5 SvelteKit 3 / npm audit (deferred). F8-ml: ml/train.py never run, no Rust↔Python feature parity test, MlStrategy can stack buys. F9-rotate: no re-encryption tool for credential key rotation. F11: fills (ts,id) index (migration, needs approval); after restart each live start re-reconciles.
+
+## QUICK RESULTS
+- Run #1 2026-12-19/20 (quick-20261219T181438Z, 43d462b): Q-01..04, 06..10 PASS; Q-05, Q-11 FAIL → D-005..D-007. Soak 39 samples: RSS engine 20.7→25.6 MB, api 27.1→30.9 MB; tick→order p99 ≤ 0.50 s; 15 live fills; 0 secret hits.
+- Run #2: see RUNNING.
+
+## ENV FACTS / GOTCHAS
+- Remote uses SHA-256 objects. jq missing (python3). Prepend ~/go/bin to PATH (sqlc there). Parallel agents need separate ports/DB containers.
+- Never stop chronohook-db (holds host 5432) or llama-server (holds host 8080). Stop only what you start.
+- Dev DB: `make dev-db` (makerbook-pg, 127.0.0.1:55432, runs --rm: re-run make, not docker start); MAKERBOOK_TEST_DATABASE_URL printed by make.
+- Staging: `make staging-up` (images :staging), web 3100, api 8180, grafana 3101 (admin pw in .env.staging), prometheus 9190. Open UI at localhost, not 127.0.0.1 (WS origin). Normal stack: 3000/3001/8080→MAKERBOOK_API_HOST_PORT/9090, images :local.
+- Secrets: .env = testnet keys only (export lines; chmod 600); .env.staging = bootstrap login, JWT secret, credential encryption key, Grafana pw, ntfy topic (chmod 600). Both gitignored. Load keys: `( set -a; . ./.env; set +a; ... )`. Never print them.
+- Testnet key is registered in staging DB via POST /api/credentials; API pushes it to the engine on connect.
+- Tools: testing/tools/{smoke.py, recon.py, killswitch.py, chaos.sh, soak.sh, quick.py}; e2e needs E2E_EMAIL/E2E_PASSWORD from .env.staging BOOTSTRAP vars. quick.py strategy names carry a run suffix.
+- Grafana 13.4 receiver test API: POST /apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers/<name>/test (old endpoint 410). Receiver name for ntfy-phone: ag7t4cuxfrta8f.
+- Usage limits (HTTP 429) can kill agents: resume with SendMessage.
+
+## MAP (where details live)
+- Plan/rules: AGENTS.md, 00-overview.md, 01-conventions.md, contracts/C1–C8, proto/engine.proto, step files NN-*.md, README.md (step table + overview image).
+- Testing: testing/TEST-PLAN.md (human), testing/TEST-PLAN.agent.md, testing/README.md, results in testing/results/ (gitignored).
+- Reviews: docs/review/2026-12-20-{summary,trading,binance,tech}.md, docs/review/checklist.md, docs/review/2026-12-21-backtest.md (pending).
+- Memory (Claude): ~/.claude/projects/-home-nielwyn-Documents-makerbook/memory/ (pgxpool, TypeScript, personal-use, hub pointer).
+
+## DISPATCH PROTOCOL (steps)
 Order: 02 → A(03‖04) → 06 → 05 → 07 → D(08a‖10a) → 08b → C(09‖11) → 10b → 12. (08 = 08a+08b, 10 = 10a+10b; split to keep each agent's context small. 05 reuses 06's RiskManager/OrderState.)
 Parallel groups: each agent in its own git worktree (`git worktree add ../mb-NN -b step-NN`), merged in listed order:
 - A: 03, 04 — conflict: engine/Cargo.toml members/deps → merge 03 first
@@ -34,33 +106,3 @@ Step file template (terse; agents are the only readers):
 ## Acceptance   (commands + observable behaviour)
 ## Out of scope
 ```
-
-Dispatcher gotchas: the remote uses SHA-256 objects · jq is not installed (use python3) · prepend ~/go/bin to PATH · parallel agents need separate ports and DB containers · host port 5432 is held by an unrelated chronohook-db container and 8080 may be held by the user's llama-server (never stop either) · the frontend is TypeScript only.
-
-Follow-up status (2026-12-19, user approved the F1 and F3 contract changes): F1, F3, F4 and F9 done in step 13 (merged). F2 declined (per-order cancel meets the 1 s budget). F10 done by the dispatcher (images pinned, Grafana refuses an empty password, README says localhost). F5–F8 open.
-Remaining user action: testnet keys → run the `#[ignore]` testnet tests, then the 48 h soak (procedure in the step 10b report: live DCA, 6-hourly DB vs exchange diff, ≥3 restarts each, kill switch < 1 s).
-
-Open follow-ups:
-- F1 (10a): after engine restart, reconciled live orders have no strategy owner → their events aren't emitted. Fix options: (a) contract change — add `repeated string owned_client_order_ids` to StartStrategyRequest (API sends DB open orders of that strategy); (b) derive owner by encoding a strategy prefix in ClientOrderId::new_random (domain change). Recommend (a).
-- F2 (10a): Exchange trait has no bulk cancel; halt uses concurrent per-order DELETE. Optional contract add: cancel_open_orders(symbol).
-- F3 (08a): before_ms cursor is strict; rows sharing the boundary ms can be skipped across pages. Fix = compound cursor (C7 change).
-- F4 (10a): user-stream task + live executors not shut down on engine drop; --help lacks testnet env vars.
-- F5 (09): npm audit flags SvelteKit 2 / cookie (1 high, 2 low); fixes need Kit 3. Static SPA, mostly server-side advisories. Revisit when moving to Kit 3.
-- F6 (09): dashboard chart starts empty — GET /api/candles only returns DB-stored candles; nothing backfills history. Needs an API/engine backfill (e.g. API persists `candle` events, or fetches klines on first subscribe).
-- F7 (09): no real-browser click-through yet (modal focus trap, banner, chart render); smoke was API-level via Node through the Vite proxy.
-- F8 (11): the testnet (live) market feed isn't wired to WsObserver (no lag or reconnect metrics for live). ml/train.py has never been run (no numpy, sklearn or skl2onnx here). There is no Rust↔Python feature-parity test. MlStrategy can stack buys while a passive buy is still open; only max_open_orders limits it.
-- F9 (10b): rotating the encryption key leaves old credential rows unreadable; there's no re-encryption tool. testengine.Fake lacks SetExchangeCredentials.
-- F10 (12): compose secrets use ${VAR:-}, so an empty GRAFANA_ADMIN_PASSWORD falls back to Grafana's default admin login (Grafana is bound to 127.0.0.1, and `make env` always fills the password). CORS/WS origin is http://localhost:3000, so opening the UI at 127.0.0.1:3000 likely fails the WS origin check. prom/prometheus and grafana/grafana use :latest; pin them. The API host port is now MAKERBOOK_API_HOST_PORT (default 8080).
-- F11 (13): no index on fills (ts, id), so cursor pages slow down as fills grow; needs a new migration (schema change, needs approval). On SIGTERM, paper strategies cancel their open orders (they die with the process) while live orders stay open. After a restart, each live strategy start re-reconciles the symbol (one extra round of exchange calls).
-- D-001 (testing, FIXED): HALT button stayed disabled after signing in until the page was reloaded. KillSwitch.svelte `$derived(token() !== null && status !== null)` reads non-reactive localStorage. Fix: keep the token in reactive state. Evidence: e2e "HALT is enabled right after signing in (no reload)" fails.
-- D-002 (testing, FIXED): nginx's default access log recorded `/api/ws?token=<JWT>`, so session tokens leaked into the web container logs. Fixed with a no-query log_format; smoke S-07 now scans every service. Before the fix S-07 failed with 18 token hits; after it passed with 0.
-- Staging and normal stack share image tags (makerbook-*:local); building one replaces the other's images.
-  D-001 fix: api.ts onTokenChange listeners plus reactive state/auth.svelte.ts; KillSwitch reads auth.loggedIn. Before: e2e 1 failed / 9 passed on the old UI; after: 10/10, smoke 8/8.
-- D-004 (testing, FIXED in step 14, VERIFIED on staging 2026-12-20): engine ignored SIGTERM while API streams were open; Docker SIGKILLed it after 30 s (exit 137 twice). Now: docker stop with the API's event stream open → exit 0 in 0.15 s.
-- QUICK run 2026-12-19/20 (testing/results/quick-20261219T181438Z, commit 43d462b): Q-01..04, 06..10 PASS; Q-05, Q-11 FAIL → D-005, D-007 below. Soak 39/39 samples: RSS engine 20.7→25.6 MB, api 27.1→30.9 MB (flat-ish), tick→order p99 ≤ 0.50 s, 15 live fills, 0 secret hits, 0 mainnet trading hosts.
-- D-005 (testing, FIXED b5993c9): an order left resting by an engine restart (Q-09 engine-kill) was owned by no one: the API marks strategies stopped on restart (C4 §4 warns only), and halt cancelled only executor-tracked orders, so the q09 halt cancelled 0 and the order filled on testnet 4.5 h later, unrecorded (recon 3 diffs from 00:09Z = soak bad samples 28–37). Fix: halt also lists testnet open orders (BTCUSDT + every live symbol) and cancels untracked `mb`-prefixed ids, emitting order_update. Verified: Q-09 rerun → "halt sweep: canceled untracked live order", canceled=1, recon 0. The missed fill was recovered via F1 (restart q09-rest → owned id adopted → recon 0 diffs, 17/17 fills). Halt latency now includes one testnet round trip (smoke S-04: 476 ms, was 8–50 ms; limit 1 s).
-  Option B (C4 §4, approved 2026-12-20, FIXED 69e7271): engine watches the BTCUSDT live executor from credential push (no strategy needed) and forwards unowned `mb` order/fill events; API files fills under the order's strategy; live start claims open + unsettled orders; claimed fills with ts <= restored position.updated_ms are not re-applied. Verified on testnet: live DCA order rested through engine-kill (strategy stopped), filled 3.8 min later → DB fill under its strategy, recon 18/18, 0 diffs.
-- D-006 (testing, FIXED c7ee670): first live start after an engine restart takes ~5 s (venue + user stream + 24 h reconcile); the API's 5 s deadline cancelled it (503). StartStrategy now has a 30 s deadline (measured 5.37 s → 200).
-- D-007 (testing, FIXED c7ee670): a StartStrategy cancelled mid-launch left the strategy `starting` in the engine forever (start and stop both 409 until engine restart). Guard marks it `error` with a message; test start_canceled_mid_launch_becomes_error_and_can_start_again.
-- Q-05 (test bug, FIXED b5993c9): "paper DCA: no fill in 30 min" was correct behaviour — limit 46662.93, window low 46686.28 (paper fills need a trade strictly through the limit). Q-05 now fails only if the market traded through an unfilled limit. quick.py strategy names now carry a run suffix (rerun hit "name already exists").
-- F6 candle backfill VERIFIED on staging 2026-12-20: after the 03:30Z restart, /api/candles 10 h = 599 closed 1m candles, 0 gaps across restarts; dashboard shows 499 candles (~2 h 15 min), 0 console errors.
