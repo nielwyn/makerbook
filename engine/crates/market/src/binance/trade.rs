@@ -156,6 +156,166 @@ impl TimeSync {
     }
 }
 
+/// Binance spot REST request-weight limit per minute (exchangeInfo REQUEST_WEIGHT).
+const WEIGHT_LIMIT_1M: u32 = 6_000;
+/// Binance spot order limits (exchangeInfo ORDERS): per 10 s and per day.
+const ORDER_LIMIT_10S: u32 = 100;
+const ORDER_LIMIT_1D: u32 = 200_000;
+/// Share of a limit (percent) at which the gate pauses requests until the window rolls over.
+const PAUSE_AT_PCT: u32 = 90;
+/// Pause after a 429 without Retry-After.
+const DEFAULT_429_PAUSE: Duration = Duration::from_secs(60);
+/// Ban assumed after a 418 without Retry-After.
+const DEFAULT_418_PAUSE: Duration = Duration::from_secs(120);
+
+/// What a signed request does, for the [`RateGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReqKind {
+    /// Places an order (counts against the order limits).
+    Order,
+    /// Cancels an order: allowed through a 429 back-off (weight 1, needed to get flat), never
+    /// through a 418 ban.
+    Cancel,
+    /// Anything else.
+    Other,
+}
+
+/// Usage reported by one response (X-MBX-USED-WEIGHT-1M, X-MBX-ORDER-COUNT-10S/-1D).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) weight_1m: Option<u32>,
+    pub(crate) orders_10s: Option<u32>,
+    pub(crate) orders_1d: Option<u32>,
+}
+
+impl Usage {
+    fn from_headers(status: u16, h: &reqwest::header::HeaderMap) -> Self {
+        let num = |name: &str| {
+            h.get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let n32 = |name: &str| num(name).map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+        Self {
+            status,
+            retry_after: num("retry-after").map(Duration::from_secs),
+            weight_1m: n32("x-mbx-used-weight-1m"),
+            orders_10s: n32("x-mbx-order-count-10s"),
+            orders_1d: n32("x-mbx-order-count-1d"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    /// 418: nothing goes out until then.
+    banned_until: Option<Instant>,
+    /// 429 or weight near the limit: only cancels go out until then.
+    backoff_until: Option<Instant>,
+    /// Order count near a limit: no new orders until then.
+    orders_until: Option<Instant>,
+}
+
+/// Account-wide request governor shared by every signed request of one client: honours
+/// Retry-After on 429/418 and pauses before the weight / order-count limits are hit, so no
+/// request is fired in a tight loop after a rate limit (checklist #7). A blocked request fails
+/// fast with [`ExchangeError::RateLimited`] (with the remaining wait) and is never sent.
+#[derive(Debug, Default)]
+pub(crate) struct RateGate {
+    s: Mutex<GateState>,
+}
+
+fn remaining(until: Option<Instant>, now: Instant) -> Option<Duration> {
+    until
+        .filter(|u| *u > now)
+        .map(|u| u.saturating_duration_since(now))
+}
+
+/// Time until the next multiple of `window_ms` on the wall clock (Binance windows are aligned).
+fn until_window_end(wall_ms: TsMs, window_ms: i64) -> Duration {
+    let left = window_ms - wall_ms.rem_euclid(window_ms);
+    Duration::from_millis(u64::try_from(left).unwrap_or(0))
+}
+
+fn later(a: Option<Instant>, b: Instant) -> Option<Instant> {
+    Some(a.map_or(b, |a| a.max(b)))
+}
+
+impl RateGate {
+    /// Ok when a request of `kind` may go out now.
+    pub(crate) fn check(&self, kind: ReqKind, now: Instant) -> Result<(), ExchangeError> {
+        let s = lock(&self.s);
+        let blocked = remaining(s.banned_until, now)
+            .or_else(|| {
+                (kind != ReqKind::Cancel)
+                    .then(|| remaining(s.backoff_until, now))
+                    .flatten()
+            })
+            .or_else(|| {
+                (kind == ReqKind::Order)
+                    .then(|| remaining(s.orders_until, now))
+                    .flatten()
+            });
+        match blocked {
+            Some(d) => Err(ExchangeError::RateLimited {
+                retry_after_ms: Some(u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Updates the gate from one response.
+    pub(crate) fn record(&self, u: &Usage, now: Instant, wall_ms: TsMs) {
+        let mut s = lock(&self.s);
+        match u.status {
+            418 => {
+                let d = u.retry_after.unwrap_or(DEFAULT_418_PAUSE);
+                tracing::error!(
+                    pause_ms = d.as_millis() as u64,
+                    "binance IP ban (418); pausing all requests"
+                );
+                s.banned_until = later(s.banned_until, now + d);
+            }
+            429 => {
+                let d = u.retry_after.unwrap_or(DEFAULT_429_PAUSE);
+                tracing::warn!(
+                    pause_ms = d.as_millis() as u64,
+                    "binance rate limit (429); backing off"
+                );
+                s.backoff_until = later(s.backoff_until, now + d);
+            }
+            _ => {}
+        }
+        if u.weight_1m
+            .is_some_and(|w| w >= WEIGHT_LIMIT_1M * PAUSE_AT_PCT / 100)
+        {
+            let d = until_window_end(wall_ms, 60_000);
+            tracing::warn!(
+                weight = u.weight_1m,
+                pause_ms = d.as_millis() as u64,
+                "request weight near limit; pausing"
+            );
+            s.backoff_until = later(s.backoff_until, now + d);
+        }
+        if u.orders_10s
+            .is_some_and(|n| n >= ORDER_LIMIT_10S * PAUSE_AT_PCT / 100)
+        {
+            s.orders_until = later(s.orders_until, now + until_window_end(wall_ms, 10_000));
+        }
+        if u.orders_1d
+            .is_some_and(|n| n >= ORDER_LIMIT_1D * PAUSE_AT_PCT / 100)
+        {
+            tracing::warn!(
+                orders = u.orders_1d,
+                "daily order count near limit; pausing new orders"
+            );
+            s.orders_until = later(s.orders_until, now + until_window_end(wall_ms, DAY_MS));
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerTime {
@@ -176,6 +336,8 @@ pub struct BinanceTestnet {
     http: reqwest::Client,
     md: BinanceMarketData,
     pub(crate) time: std::sync::Arc<TimeSync>,
+    /// Shared request governor (429/418/weight/order count).
+    gate: RateGate,
     /// Binance orderId → our client order id (myTrades only carries orderId).
     order_ids: Mutex<BTreeMap<u64, ClientOrderId>>,
 }
@@ -225,6 +387,7 @@ impl BinanceTestnet {
             http,
             md,
             time: std::sync::Arc::default(),
+            gate: RateGate::default(),
             order_ids: Mutex::new(BTreeMap::new()),
         })
     }
@@ -252,11 +415,9 @@ impl BinanceTestnet {
         };
         let resp = rb.send().await.map_err(net)?;
         let status = resp.status();
-        let retry_after_s = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
+        let usage = Usage::from_headers(status.as_u16(), resp.headers());
+        self.gate.record(&usage, Instant::now(), local_now_ms());
+        let retry_after_s = usage.retry_after.map(|d| d.as_secs());
         let body = resp.text().await.map_err(net)?;
         if status.is_success() {
             return Ok(body);
@@ -288,8 +449,36 @@ impl BinanceTestnet {
         Ok(after.saturating_add(offset))
     }
 
-    /// Signed request: params + recvWindow + timestamp, signature over that query string.
+    /// Signed request through the [`RateGate`]. A -1021 (timestamp outside recvWindow; the
+    /// request was not executed) resyncs the server-time offset and retries once with a fresh
+    /// timestamp and signature.
     async fn signed(
+        &self,
+        method: Method,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<String, ExchangeError> {
+        let kind = match (method, path) {
+            (Method::Delete, _) => ReqKind::Cancel,
+            (Method::Post, "/api/v3/order") => ReqKind::Order,
+            _ => ReqKind::Other,
+        };
+        self.gate.check(kind, Instant::now())?;
+        match self.signed_once(method, path, params).await {
+            Err(ExchangeError::Rejected { code: -1021, .. }) => {
+                tracing::warn!(
+                    path,
+                    "timestamp outside recvWindow (-1021); resyncing and retrying once"
+                );
+                self.gate.check(kind, Instant::now())?;
+                self.signed_once(method, path, params).await
+            }
+            other => other,
+        }
+    }
+
+    /// One signed request: params + recvWindow + timestamp, signature over that query string.
+    async fn signed_once(
         &self,
         method: Method,
         path: &str,
@@ -935,6 +1124,158 @@ pub(crate) mod tests {
         let e = c.place_order(&req()).await.unwrap_err();
         assert!(matches!(e, ExchangeError::Timeout), "{e:?}");
         assert_eq!(s.requests.lock().unwrap().len(), 2);
+    }
+
+    /// Was `verify_ops_429_does_not_gate_next_request` (checklist #7): after a 429 the next
+    /// request went out 2 ms later. Now the gate holds every non-cancel request (fails fast,
+    /// nothing sent) for the Retry-After window; a cancel still goes out.
+    #[tokio::test]
+    async fn after_429_requests_wait_but_cancels_go_out() {
+        let cancel = r#"{"symbol":"BTCUSDT","origClientOrderId":"mb0190a1b2c3d47e5f8a9b000000000001","orderId":30,"orderListId":-1,"clientOrderId":"x1","transactTime":5,"price":"40000","origQty":"0.001","executedQty":"0","cummulativeQuoteQty":"0","status":"CANCELED","timeInForce":"GTC","type":"LIMIT_MAKER","side":"BUY"}"#;
+        let s = stub(vec![
+            Reply {
+                delay_ms: 0,
+                status: 429,
+                body: r#"{"code":-1003,"msg":"Too many requests"}"#.into(),
+            },
+            ok(cancel),
+            ok("[]"),
+        ])
+        .await;
+        let c = client(&s.url, 2_000);
+        let e = c.place_order(&req()).await.unwrap_err();
+        assert!(matches!(e, ExchangeError::RateLimited { .. }), "{e:?}");
+        let next = c.open_orders(&req().symbol).await;
+        assert!(
+            matches!(next, Err(ExchangeError::RateLimited { retry_after_ms: Some(ms) }) if ms > 50_000),
+            "{next:?}"
+        );
+        assert!(c.place_order(&req()).await.is_err());
+        assert_eq!(
+            s.requests.lock().unwrap().len(),
+            1,
+            "request sent inside the back-off"
+        );
+        let o = c
+            .cancel_order(&req().symbol, &req().client_order_id)
+            .await
+            .unwrap();
+        assert_eq!(o.status, OrderStatus::Canceled);
+        assert_eq!(s.requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn rate_gate_honours_retry_after_ban_weight_and_order_count() {
+        let g = RateGate::default();
+        let t = Instant::now();
+        let wall = 1_704_067_230_000; // 30 s into a minute, 0 s into a 10 s window
+        let blocked = |g: &RateGate, k, at| g.check(k, at).is_err();
+        assert!(!blocked(&g, ReqKind::Other, t));
+        // 429 with Retry-After 5 s: others wait 5 s, cancels pass.
+        g.record(
+            &Usage {
+                status: 429,
+                retry_after: Some(Duration::from_secs(5)),
+                ..Usage::default()
+            },
+            t,
+            wall,
+        );
+        assert!(blocked(&g, ReqKind::Other, t + Duration::from_secs(4)));
+        assert!(blocked(&g, ReqKind::Order, t));
+        assert!(!blocked(&g, ReqKind::Cancel, t));
+        assert!(!blocked(&g, ReqKind::Other, t + Duration::from_secs(5)));
+        // 418 ban: everything, cancels included.
+        let g = RateGate::default();
+        g.record(
+            &Usage {
+                status: 418,
+                retry_after: None,
+                ..Usage::default()
+            },
+            t,
+            wall,
+        );
+        assert!(blocked(&g, ReqKind::Cancel, t + Duration::from_secs(119)));
+        assert!(!blocked(&g, ReqKind::Cancel, t + Duration::from_secs(120)));
+        // Weight at 90 %: pause until the minute rolls over (30 s left).
+        let g = RateGate::default();
+        g.record(
+            &Usage {
+                status: 200,
+                weight_1m: Some(5_399),
+                ..Usage::default()
+            },
+            t,
+            wall,
+        );
+        assert!(!blocked(&g, ReqKind::Other, t));
+        g.record(
+            &Usage {
+                status: 200,
+                weight_1m: Some(5_400),
+                ..Usage::default()
+            },
+            t,
+            wall,
+        );
+        assert!(blocked(&g, ReqKind::Other, t + Duration::from_secs(29)));
+        assert!(!blocked(&g, ReqKind::Cancel, t));
+        assert!(!blocked(&g, ReqKind::Other, t + Duration::from_secs(30)));
+        // Order count near the 10 s limit: only new orders wait.
+        let g = RateGate::default();
+        g.record(
+            &Usage {
+                status: 200,
+                orders_10s: Some(95),
+                ..Usage::default()
+            },
+            t,
+            wall + 3_000,
+        );
+        assert!(blocked(&g, ReqKind::Order, t + Duration::from_secs(6)));
+        assert!(!blocked(&g, ReqKind::Other, t));
+        assert!(!blocked(&g, ReqKind::Order, t + Duration::from_secs(7)));
+        g.record(
+            &Usage {
+                status: 200,
+                orders_1d: Some(199_000),
+                ..Usage::default()
+            },
+            t,
+            wall,
+        );
+        assert!(blocked(&g, ReqKind::Order, t + Duration::from_secs(3_600)));
+    }
+
+    /// Was `verify_ops_cancel_minus_1021_is_not_retried` (checklist #9): -1021 means the
+    /// request was not executed, so it is re-signed after a resync and retried once.
+    #[tokio::test]
+    async fn minus_1021_resyncs_and_retries_once() {
+        let skew = || Reply {
+            delay_ms: 0,
+            status: 400,
+            body:
+                r#"{"code":-1021,"msg":"Timestamp for this request is outside of the recvWindow."}"#
+                    .into(),
+        };
+        let s = stub(vec![skew(), ok(ORDER_FULL), skew(), skew()]).await;
+        let c = client(&s.url, 2_000);
+        let r = req();
+        let o = c.cancel_order(&r.symbol, &r.client_order_id).await.unwrap();
+        assert_eq!(o.client_order_id, r.client_order_id);
+        assert_eq!(s.requests.lock().unwrap().len(), 2);
+        // Twice in a row: the error comes back after one retry (no loop).
+        let e = c
+            .get_order(&r.symbol, &r.client_order_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, ExchangeError::Rejected { code: -1021, .. }),
+            "{e:?}"
+        );
+        assert_eq!(s.requests.lock().unwrap().len(), 4);
+        assert!(c.time.current().is_none(), "offset must be invalidated");
     }
 
     #[tokio::test]
