@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { venue } from '$lib/state/venue.svelte';
+	import { capText } from '$lib/venue';
 	import { ApiError } from '$lib/api';
 	import {
 		INTERVALS,
@@ -438,7 +439,7 @@
 	{#if mode === 'live'}
 		<p class="rounded border border-amber-600 bg-amber-950 p-2 text-sm text-amber-300" role="alert">
 			{venue.value === 'mainnet'
-				? 'Live mode places REAL-MONEY orders on Binance spot mainnet (capped at 25 USDT at risk, trend_vol on BTCUSDT only).'
+				? `Live mode places REAL-MONEY orders on Binance spot mainnet (${capText(venue.cap, 'capped at')}, trend_vol on BTCUSDT only).`
 				: 'Live mode places real orders on the Binance spot testnet with your stored trade-only keys.'}
 		</p>
 	{/if}

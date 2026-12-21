@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
+
+	"github.com/shopspring/decimal"
 )
 
 // Config is the API process configuration.
@@ -26,6 +29,27 @@ type Config struct {
 	// also needs MAKERBOOK_ALLOW_MAINNET=1). On mainnet the API adds the mainnet strategy checks
 	// and the UI shows the real-money banner. The engine enforces the same rules on its own.
 	Venue string
+	// MainnetCapQuote is MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE, same rule as the engine: optional
+	// decimal, 0 < v <= 25 (the compiled cap), default 25. Shown by GET /api/health on mainnet.
+	MainnetCapQuote decimal.Decimal
+}
+
+// MaxMainnetCapQuote is the engine's compiled mainnet cap (USDT at risk).
+var MaxMainnetCapQuote = decimal.NewFromInt(25)
+
+func parseMainnetCap(s string) (decimal.Decimal, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return MaxMainnetCapQuote, nil
+	}
+	d, err := decimal.NewFromString(s)
+	if err != nil {
+		return decimal.Decimal{}, fmt.Errorf("config: MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE: invalid decimal %q", s)
+	}
+	if !d.IsPositive() || d.GreaterThan(MaxMainnetCapQuote) {
+		return decimal.Decimal{}, fmt.Errorf("config: MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE must be > 0 and <= %s (compiled cap), got %s", MaxMainnetCapQuote, d)
+	}
+	return d, nil
 }
 
 // IsMainnet reports whether the API serves a mainnet (real money) stack.
@@ -87,6 +111,10 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("config: MAKERBOOK_KEY_ENCRYPTION_KEY is required")
 	}
 	if err := checkKeyEncryptionKey(c.KeyEncryptionKey); err != nil {
+		return Config{}, err
+	}
+	var err error
+	if c.MainnetCapQuote, err = parseMainnetCap(getenv("MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE")); err != nil {
 		return Config{}, err
 	}
 	switch c.DefaultMode {

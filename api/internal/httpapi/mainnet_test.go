@@ -32,7 +32,7 @@ func TestValidateMainnet(t *testing.T) {
 		{"trend_vol", "BTCUSDT", "live", "1000", "at most 25 USDT"},
 	}
 	for _, tt := range tests {
-		err := validateMainnet(tt.kind, tt.symbol, tt.mode, d(tt.quote))
+		err := validateMainnet(tt.kind, tt.symbol, tt.mode, d(tt.quote), d("25"))
 		if tt.wantErr == "" {
 			if err != nil {
 				t.Errorf("%+v: %v", tt, err)
@@ -68,6 +68,9 @@ func TestMainnetHealthAndStrategyRules(t *testing.T) {
 	e.do("GET", "/api/health", "", "", http.StatusOK, &h)
 	if h.Venue != "mainnet" {
 		t.Fatalf("venue %q", h.Venue)
+	}
+	if h.MainnetCapQuote != "25" {
+		t.Fatalf("cap %q", h.MainnetCapQuote)
 	}
 	// Live DCA, live ETHUSDT and > 25 USDT are refused with friendly 400s.
 	body := e.api("POST", "/api/strategies", strings.Replace(strategyBody("dca-live"), `"interval"`, `"mode":"live","interval"`, 1), http.StatusBadRequest, nil)
@@ -105,8 +108,8 @@ func TestTestnetHealthVenue(t *testing.T) {
 	e := newEnv(t)
 	var h healthOut
 	e.do("GET", "/api/health", "", "", http.StatusOK, &h)
-	if h.Venue != "testnet" {
-		t.Fatalf("venue %q", h.Venue)
+	if h.Venue != "testnet" || h.MainnetCapQuote != "" {
+		t.Fatalf("venue %q cap %q", h.Venue, h.MainnetCapQuote)
 	}
 	// Testnet keeps the old rules: a live DCA is fine.
 	e.api("POST", "/api/strategies", strings.Replace(strategyBody("dca-live"), `"interval"`, `"mode":"live","interval"`, 1), http.StatusCreated, nil)
@@ -143,4 +146,20 @@ func TestMainnetCredentialRefusedIsNotKept(t *testing.T) {
 		t.Fatalf("got %d", len(list.Items))
 	}
 	noKeyMaterial(t, "logs", e.logs.String())
+}
+
+func TestValidateMainnetLoweredCap(t *testing.T) {
+	c := decimal.NewFromInt(20)
+	if err := validateMainnet("trend_vol", "BTCUSDT", "live", decimal.RequireFromString("20"), c); err != nil {
+		t.Fatal(err)
+	}
+	err := validateMainnet("trend_vol", "BTCUSDT", "live", decimal.RequireFromString("20.01"), c)
+	if err == nil || !strings.Contains(err.Error(), "at most 20 USDT") {
+		t.Fatalf("got %v", err)
+	}
+	a := &api{}
+	a.Cfg.MainnetCapQuote = c
+	if !a.mainnetCap().Equal(c) || !(&api{}).mainnetCap().Equal(decimal.NewFromInt(25)) {
+		t.Fatal("mainnetCap")
+	}
 }

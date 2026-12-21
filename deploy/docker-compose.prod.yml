@@ -28,6 +28,8 @@ services:
       MAKERBOOK_CORS_ORIGIN: http://localhost:3200
       MAKERBOOK_VENUE: ${MAKERBOOK_VENUE:-testnet}
       MAKERBOOK_ALLOW_MAINNET: ${MAKERBOOK_ALLOW_MAINNET:-0}
+      # Same value as the engine's; the API only shows it (GET /api/health mainnet_cap_quote).
+      MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE: ${MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE:-}
     ports: !override
       - "127.0.0.1:${MAKERBOOK_API_HOST_PORT:-8280}:8080"
 
