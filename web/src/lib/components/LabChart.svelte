@@ -9,6 +9,7 @@
 		type ISeriesApi,
 		type UTCTimestamp
 	} from 'lightweight-charts';
+	import { removeSeriesSafe } from '$lib/chartTeardown';
 	import type { ChartLine } from '$lib/lab';
 
 	interface Props {
@@ -22,6 +23,8 @@
 	/** Values under the crosshair, by line id (display only). */
 	let hover = $state<Record<string, number | undefined>>({});
 	let hoverTime = $state<number | null>(null);
+	// Charts already removed: their cleanup runs before the series effect's cleanup.
+	const gone = new WeakSet<IChartApi>();
 	$effect(() => {
 		if (!el) return;
 		const c = createChart(el, {
@@ -35,6 +38,7 @@
 		});
 		chart = c;
 		return () => {
+			gone.add(c);
 			c.remove();
 			chart = null;
 		};
@@ -74,7 +78,11 @@
 		c.subscribeCrosshairMove(onMove);
 		return () => {
 			c.unsubscribeCrosshairMove(onMove);
-			for (const m of made) c.removeSeries(m.s);
+			removeSeriesSafe(
+				c,
+				made.map((m) => m.s),
+				gone.has(c)
+			);
 		};
 	});
 
