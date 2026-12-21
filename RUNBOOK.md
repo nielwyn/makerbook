@@ -24,7 +24,7 @@ Each notification says what happened (first sentence) and what to do. `RESOLVED:
 
 | Alert | Means | Do |
 |---|---|---|
-| **Engine restarted while strategies were running** | Engine crashed, the host rebooted, or you redeployed. The API marked all strategies `stopped`; they do not restart by themselves. Testnet orders may still be open. | Planned redeploy: just start the strategies again. Otherwise: UI > HALT (cancels all open orders) > RESUME > start the strategies. Find the cause: `docker logs makerbook-staging-engine-1 --since 30m`. |
+| **Engine restarted while strategies were running** | Engine crashed, the host rebooted, or you redeployed. Strategies that were running are **auto-resumed** within a few minutes (not ones you stopped, not errored ones, never while halted); trend_vol then applies the latest missed daily close. Check each strategy's message: "auto-resumed after engine restart" = fine. If it says "not auto-resumed" or "auto-resume failed" (separate alert), read the reason and start it by hand. Unexpected restart: also check the cause. Find the cause: `docker logs makerbook-staging-engine-1 --since 30m`. |
 | **Strategies stopped** | Fewer strategies run now than at some point in the last hour. | You stopped them: ignore (clears within 1 h or when they run again). Otherwise UI > Strategies, read the error column (risk stop, exchange error, engine restart), fix, start again. |
 | **Market data stale** | No trade / book update / candle from a feed (`testnet/btcusdt` or `public/btcusdt`) for 3+ min while strategies run. New entries are blocked. | Check internet and Binance status (the testnet goes down sometimes). `docker logs makerbook-staging-engine-1 --since 15m \| grep -i "market ws"`. Not back in 10 min: HALT. |
 | **Engine halted** | Kill switch is on for 1+ min. | If you pressed it: fine. To trade again: RESUME, then start strategies. |
@@ -48,7 +48,7 @@ API, DISPATCH.md GOTCHAS). No notifications at all: `MAKERBOOK_NTFY_TOPIC` empty
 
 ## 4. Restart / redeploy staging
 - Restart one service: `docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.staging.yml -p makerbook-staging --env-file .env.staging restart api`
-  (restarting the **engine** stops all strategies → you get the "Engine restarted" alert).
+  (restarting the **engine** briefly stops strategies → you get the "Engine restarted" alert; they auto-resume).
 - Redeploy from main: `git pull --rebase`, then build **one image at a time** (host memory):
   `S="docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.staging.yml -p makerbook-staging --env-file .env.staging"`;
   `nice $S build engine && nice $S build api && nice $S build web && $S up -d --wait`.
