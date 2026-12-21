@@ -1931,7 +1931,9 @@ async fn mainnet_cap_refuses_buy_after_restart_with_position() {
         .set_exchange_credentials(creds_req("fake-key-1", true))
         .await
         .unwrap();
-    tv_warmup(&h);
+    // Latest warm-up close > 2 h old: no start catch-up (it would close the 0.2 BTC on the
+    // flat bars); hour 0 decides.
+    *h.md.klines.lock().unwrap() = (-22..-2).map(|i| candle_1h(i, dec!(100))).collect();
     // Restart: the strategy already holds 0.2 BTC (~20 USDT) plus 25 USDT quote. trend_vol
     // wants ~25 more → 45 at risk > 25: refused, nothing sent.
     let mut r = tv_req(&sid(1), "25");
@@ -1994,4 +1996,209 @@ async fn mainnet_key_recheck_failure_halts() {
         "{}",
         err.message()
     );
+}
+
+// ---------------------------------------------------------------- trend_vol catch-up at start (approved 2026-12-21)
+
+/// Hourly bars rising 1% each, opens at hours `range` (constant log return → vol 0 → target 1
+/// once above the SMA); returns the last close.
+fn tv_uptrend(h: &Harness, range: std::ops::Range<i64>) -> Decimal {
+    let mut p = dec!(100);
+    let mut bars = Vec::new();
+    for i in range {
+        p *= dec!(1.01);
+        bars.push(candle_1h(i, p.round_dp(2)));
+    }
+    let last = bars.last().map(|c| c.close).unwrap();
+    *h.md.klines.lock().unwrap() = bars;
+    last
+}
+
+fn tv_paper_req(id: &str, quote: &str) -> pb::StartStrategyRequest {
+    let mut r = tv_req(id, quote);
+    r.mode = pb::Mode::Paper.into();
+    r
+}
+
+/// Events within `d` (for "nothing happens" checks).
+async fn quiet(s: &mut Streaming<pb::EngineEvent>, d: Duration) -> Vec<pb::EngineEvent> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + d;
+    while let Ok(Some(Ok(e))) = tokio::time::timeout_at(deadline, s.next()).await {
+        out.push(e);
+    }
+    out
+}
+
+fn signals(evs: &[pb::EngineEvent]) -> usize {
+    evs.iter().filter(|e| kind(e) == "signal").count()
+}
+
+const QUIET: Duration = Duration::from_millis(700);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trend_vol_catches_up_latest_close_once_at_start() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_uptrend(&h, -21..0);
+    h.client
+        .start_strategy(tv_paper_req(&sid(1), "150"))
+        .await
+        .unwrap();
+    h.md.set_tob(last - dec!(0.01), last);
+    let mut got = read_until(&mut ev, |e| kind(e) == "position").await;
+    got.extend(quiet(&mut ev, QUIET).await);
+    assert_eq!(
+        signals(&got),
+        1,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+    let fills = got.iter().filter(|e| kind(e) == "fill").count();
+    assert_eq!(fills, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trend_vol_catch_up_skips_when_position_is_at_target() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_uptrend(&h, -21..0);
+    // ~99% invested already (the engine acted on that close before it restarted).
+    let mut r = tv_paper_req(&sid(1), "1.5");
+    r.initial_position = Some(pb::Position {
+        strategy_id: sid(1),
+        symbol: "BTCUSDT".into(),
+        qty: "1.2".into(),
+        avg_entry_price: last.to_string(),
+        realized_pnl: "0".into(),
+        fees_paid_quote: "0".into(),
+        updated_ms: T0 - 1,
+        other_fees: Default::default(),
+    });
+    h.client.start_strategy(r).await.unwrap();
+    h.md.set_tob(last - dec!(0.01), last);
+    let got = quiet(&mut ev, QUIET).await;
+    assert_eq!(
+        signals(&got),
+        0,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trend_vol_catch_up_waits_when_latest_close_is_too_old() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    // Latest bar opened at -3 h, closed 2 h + 1 ms before now: older than 2 intervals.
+    let last = tv_uptrend(&h, -24..-2);
+    h.client
+        .start_strategy(tv_paper_req(&sid(1), "150"))
+        .await
+        .unwrap();
+    h.md.set_tob(last - dec!(0.01), last);
+    let got = quiet(&mut ev, QUIET).await;
+    assert_eq!(
+        signals(&got),
+        0,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+    // The next close decides as usual: one buy.
+    let px = last + dec!(1);
+    h.md.set_tob(px - dec!(0.01), px);
+    for i in 0..60 {
+        h.md.candle(i, px);
+    }
+    let mut got = read_until(&mut ev, |e| kind(e) == "position").await;
+    got.extend(quiet(&mut ev, QUIET).await);
+    assert_eq!(
+        signals(&got),
+        1,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trend_vol_restarts_do_not_repeat_the_catch_up() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_uptrend(&h, -21..0);
+    h.client
+        .start_strategy(tv_paper_req(&sid(1), "150"))
+        .await
+        .unwrap();
+    h.md.set_tob(last - dec!(0.01), last);
+    let got = read_until(&mut ev, |e| kind(e) == "position").await;
+    assert_eq!(signals(&got), 1);
+    let mut quote = dec!(150);
+    for e in &got {
+        if let Some(Event::Fill(f)) = &e.event {
+            quote -= f.price.parse::<Decimal>().unwrap() * f.qty.parse::<Decimal>().unwrap();
+            if f.fee_asset == "USDT" {
+                quote -= f.fee.parse::<Decimal>().unwrap();
+            }
+        }
+    }
+    let position = got
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event {
+            Some(Event::Position(p)) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap();
+    // Restart twice from the stored state: the same close is not traded again.
+    for _ in 0..2 {
+        h.client
+            .stop_strategy(pb::StopStrategyRequest {
+                strategy_id: sid(1),
+                cancel_open_orders: true,
+            })
+            .await
+            .unwrap();
+        let mut r = tv_paper_req(&sid(1), &quote.to_string());
+        r.initial_position = Some(position.clone());
+        h.client.start_strategy(r).await.unwrap();
+        h.md.set_tob(last - dec!(0.02), last);
+        h.md.set_tob(last - dec!(0.01), last);
+        let got = quiet(&mut ev, QUIET).await;
+        assert_eq!(
+            signals(&got),
+            0,
+            "{:?}",
+            got.iter().map(kind).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mainnet_cap_refuses_catch_up_buy() {
+    let LiveHarness { mut h, venue, .. } = mainnet_harness().await;
+    *venue.restrictions.lock().unwrap() = Ok(safe_key());
+    let mut ev = events(&mut h.client, "", 0).await;
+    h.client
+        .set_exchange_credentials(creds_req("fake-key-1", true))
+        .await
+        .unwrap();
+    let last = tv_uptrend(&h, -21..0);
+    // Holds 0.1 BTC (~12 USDT) + 25 USDT; the missed close wants ~25 more → ~37 > 25.
+    let mut r = tv_req(&sid(1), "25");
+    r.initial_position = Some(pb::Position {
+        strategy_id: sid(1),
+        symbol: "BTCUSDT".into(),
+        qty: "0.1".into(),
+        avg_entry_price: "100".into(),
+        realized_pnl: "0".into(),
+        fees_paid_quote: "0".into(),
+        updated_ms: T0 - 1,
+        other_fees: Default::default(),
+    });
+    h.client.start_strategy(r).await.unwrap();
+    h.md.set_tob(last - dec!(0.01), last);
+    let got = read_until(&mut ev, |e| is_rejected(e).is_some()).await;
+    let reason = got.iter().find_map(is_rejected).unwrap();
+    assert!(reason.contains("mainnet cap"), "{reason}");
+    assert!(venue.orders.lock().unwrap().is_empty());
 }
