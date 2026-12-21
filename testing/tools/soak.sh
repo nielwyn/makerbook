@@ -82,6 +82,11 @@ for ln in os.environ["SOAK_REC"].splitlines():
     except Exception:
         pass
 print(json.dumps(d))')"
+	# keep the full recon output (diff details: client order ids / fill ids only) for any non-clean sample
+	if [ "$diffs" != "0" ] || [ "$rec_rc" != "0" ]; then
+		mkdir -p "$RESULTS"
+		printf '%s\n' "$rec_out" >"$RESULTS/recon-${ts//:/}.txt"
+	fi
 	errs="$(compose logs --no-color --since "$since" api engine 2>/dev/null |
 		grep -cE '"level"[[:space:]]*:[[:space:]]*"ERROR"|level=ERROR' || true)"
 	SOAK_TS="$ts" SOAK_INTERVAL="$INTERVAL" SOAK_REC_RC="$rec_rc" SOAK_DIFFS="$diffs" \
