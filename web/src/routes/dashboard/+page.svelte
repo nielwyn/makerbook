@@ -2,9 +2,11 @@
 	import { api } from '$lib/api';
 	import { isCandleGap, mergeCandles } from '$lib/candles';
 	import CandleChart from '$lib/components/CandleChart.svelte';
+	import Skeleton from '$lib/components/Skeleton.svelte';
 	import FillsTable from '$lib/components/FillsTable.svelte';
 	import PositionsTable from '$lib/components/PositionsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
+	import { showSkeleton } from '$lib/loading';
 	import { engine } from '$lib/state/engine.svelte';
 	import { onReconnected, onWs, subscribeMarket } from '$lib/state/events.svelte';
 	import {
@@ -31,6 +33,7 @@
 	let fills = $state<Fill[]>([]);
 	let strategyNames = $state<Record<string, string>>({});
 	let error = $state<string | null>(null);
+	let accountLoaded = $state(false);
 	let chartError = $state<string | null>(null);
 
 	const status = $derived(engine.status);
@@ -50,6 +53,7 @@
 			fills = f.items;
 			strategyNames = Object.fromEntries(s.map((x) => [x.id, x.name]));
 			error = null;
+			accountLoaded = true;
 		} catch (e) {
 			error = msg(e);
 		}
@@ -151,7 +155,7 @@
 
 <div class="grid gap-4 lg:grid-cols-4">
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-		<h2 class="mb-2 font-semibold">Engine</h2>
+		<h2 class="mb-2 font-semibold">Trading engine</h2>
 		{#if status}
 			<dl class="grid grid-cols-2 gap-y-1 text-sm">
 				<dt class="text-slate-400">Connected</dt>
@@ -160,15 +164,15 @@
 				</dd>
 				<dt class="text-slate-400">Halted</dt>
 				<dd class={status.halted ? 'text-red-400' : ''}>{status.halted ? 'yes' : 'no'}</dd>
-				<dt class="text-slate-400">Live enabled</dt>
-				<dd>{status.live_enabled ? 'yes' : 'no'}</dd>
-				<dt class="text-slate-400">Version</dt>
-				<dd>{status.version ?? '—'}</dd>
-				<dt class="text-slate-400">Started</dt>
-				<dd class="text-xs">{status.started_ms !== null ? fmtTime(status.started_ms) : '—'}</dd>
+				<dt class="text-slate-400" title="Whether strategies may trade real money">Real money</dt>
+				<dd>{status.live_enabled ? 'allowed' : 'off'}</dd>
+				<dt class="text-slate-400">Running since</dt>
+				<dd class="text-xs" title="Engine version {status.version ?? 'unknown'}">
+					{status.started_ms !== null ? fmtTime(status.started_ms) : '—'}
+				</dd>
 			</dl>
 		{:else}
-			<p class="text-sm text-slate-400">Loading…</p>
+			<Skeleton lines={4} label="Loading engine status" />
 		{/if}
 	</section>
 
@@ -176,7 +180,7 @@
 		<div class="mb-2 flex flex-wrap items-end gap-3">
 			<h2 class="font-semibold">Market</h2>
 			<div>
-				<label for="dash-symbol" class="block text-xs text-slate-400">Symbol</label>
+				<label for="dash-symbol" class="block text-xs text-slate-400">Market</label>
 				<select
 					id="dash-symbol"
 					class="rounded border border-slate-600 bg-slate-800 px-2 py-1 text-sm"
@@ -186,7 +190,7 @@
 				</select>
 			</div>
 			<div>
-				<label for="dash-interval" class="block text-xs text-slate-400">Interval</label>
+				<label for="dash-interval" class="block text-xs text-slate-400">Candle size</label>
 				<select
 					id="dash-interval"
 					class="rounded border border-slate-600 bg-slate-800 px-2 py-1 text-sm"
@@ -197,32 +201,35 @@
 			</div>
 			<div class="ml-auto text-sm" aria-live="polite">
 				{#if top}
-					<span class="text-cyan-400">bid {fmtDecimal(top.bid.price, 2)}</span>
+					<span class="text-cyan-400" title="Highest price a buyer offers">
+						buy {fmtDecimal(top.bid.price, 2)}
+					</span>
 					<span class="text-slate-500">/</span>
-					<span class="text-pink-400">ask {fmtDecimal(top.ask.price, 2)}</span>
-					<span class="text-xs text-slate-500">{fmtTime(top.ts_ms)}</span>
+					<span class="text-pink-400" title="Lowest price a seller wants">
+						sell {fmtDecimal(top.ask.price, 2)}
+					</span>
 				{:else}
-					<span class="text-slate-500">no top of book yet</span>
+					<span class="text-slate-500">waiting for live prices…</span>
 				{/if}
 			</div>
 		</div>
 		{#if chartError}<p class="mb-2 text-sm text-red-400" role="alert">{chartError}</p>{/if}
 		<CandleChart {candles} {top} />
 		<p class="mt-1 text-xs text-slate-500">
-			{candles.length} candles{#if candles.length > 0}, last close {fmtDecimal(
+			{#if candles.length > 0}Latest price {fmtDecimal(
 					candles[candles.length - 1]?.close ?? '0',
 					2
-				)}{/if}
+				)} USDT{/if}
 		</p>
 	</section>
 </div>
 
 <section class="mt-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
-	<h2 class="mb-2 font-semibold">Positions</h2>
-	<PositionsTable {positions} {strategyNames} />
+	<h2 class="mb-2 font-semibold">What you hold</h2>
+	<PositionsTable {positions} {strategyNames} loading={showSkeleton(accountLoaded, error)} />
 </section>
 
 <section class="mt-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 	<h2 class="mb-2 font-semibold">Recent fills</h2>
-	<FillsTable {fills} />
+	<FillsTable {fills} loading={showSkeleton(accountLoaded, error)} />
 </section>

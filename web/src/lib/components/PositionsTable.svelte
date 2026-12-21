@@ -1,13 +1,15 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { fmtDecimal, fmtTime, signDecimal } from '$lib/format';
+	import SkeletonRows from './SkeletonRows.svelte';
+	import { fmtDecimal, fmtQty, fmtTime, signDecimal } from '$lib/format';
 	import type { Position } from '$lib/types';
 
 	interface Props {
 		positions: Position[];
 		strategyNames?: Record<string, string>;
+		loading?: boolean;
 	}
-	let { positions, strategyNames = {} }: Props = $props();
+	let { positions, strategyNames = {}, loading = false }: Props = $props();
 </script>
 
 <div class="overflow-x-auto">
@@ -15,10 +17,10 @@
 		<thead class="text-left text-xs text-slate-400 uppercase">
 			<tr>
 				<th class="py-1 pr-3">Strategy</th>
-				<th class="py-1 pr-3">Symbol</th>
-				<th class="py-1 pr-3 text-right">Qty</th>
-				<th class="py-1 pr-3 text-right">Avg entry</th>
-				<th class="py-1 pr-3 text-right">Realized P&amp;L</th>
+				<th class="py-1 pr-3">Market</th>
+				<th class="py-1 pr-3 text-right">Holding</th>
+				<th class="py-1 pr-3 text-right">Avg buy price</th>
+				<th class="py-1 pr-3 text-right">Profit/loss</th>
 				<th class="py-1 pr-3 text-right">Fees</th>
 				<th class="py-1">Updated</th>
 			</tr>
@@ -35,7 +37,7 @@
 						</a>
 					</td>
 					<td class="py-1 pr-3">{p.symbol}</td>
-					<td class="py-1 pr-3 text-right font-mono">{fmtDecimal(p.qty, 6)}</td>
+					<td class="py-1 pr-3 text-right font-mono">{fmtQty(p.qty)}</td>
 					<td class="py-1 pr-3 text-right font-mono">{fmtDecimal(p.avg_entry_price, 2)}</td>
 					<td
 						class="py-1 pr-3 text-right font-mono {signDecimal(p.realized_pnl) < 0
@@ -50,7 +52,11 @@
 					<td class="py-1 text-xs text-slate-400">{fmtTime(p.updated_ms)}</td>
 				</tr>
 			{:else}
-				<tr><td colspan="7" class="py-3 text-center text-slate-500">No positions</td></tr>
+				{#if loading}<SkeletonRows cols={7} rows={2} />{:else}
+					<tr>
+						<td colspan="7" class="py-3 text-center text-slate-500">Nothing held right now</td>
+					</tr>
+				{/if}
 			{/each}
 		</tbody>
 	</table>

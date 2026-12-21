@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { api, ApiError } from '$lib/api';
+	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
 	import { fmtTime } from '$lib/format';
 	import type { Credential } from '$lib/types';
@@ -9,7 +10,7 @@
 	const KEY_RE = /^[A-Za-z0-9]{16,256}$/;
 
 	let credentials = $state<Credential[]>([]);
-	let loading = $state(true);
+	let loaded = $state(false);
 	let error = $state<string | null>(null);
 
 	// Key material lives only in these two inputs and is cleared after every submit.
@@ -32,10 +33,9 @@
 		try {
 			credentials = await api.credentials.list();
 			error = null;
+			loaded = true;
 		} catch (e) {
 			error = msg(e);
-		} finally {
-			loading = false;
 		}
 	}
 
@@ -111,12 +111,11 @@
 	>
 		<strong>MAINNET — REAL MONEY. Binance spot mainnet key.</strong>
 		<ul class="mt-1 list-disc pl-5">
-			<li>Enable only spot trading. Withdrawals must be OFF.</li>
-			<li>Margin, futures and universal/internal transfer permissions must be off.</li>
-			<li>The key must be restricted to your IP (trusted IPs only).</li>
+			<li>Spot trading only. Withdrawals OFF (also margin, futures and transfers).</li>
+			<li>Restricted to your IP (trusted IPs only).</li>
 		</ul>
-		The engine checks these permissions when you save and every hour; a key that fails is refused and
-		trading halts. Keys are encrypted at rest and never shown again.
+		Checked on save and every hour; a failing key is refused and trading halts. Keys are encrypted and
+		never shown again.
 	</div>
 {:else}
 	<div
@@ -136,7 +135,7 @@
 		<table class="w-full text-sm">
 			<thead class="text-left text-xs text-slate-400 uppercase">
 				<tr>
-					<th class="py-1 pr-3">Label</th>
+					<th class="py-1 pr-3">Name</th>
 					<th class="py-1 pr-3">Exchange</th>
 					<th class="py-1 pr-3">Created</th>
 					<th class="py-1 pr-3">Network</th>
@@ -168,18 +167,19 @@
 						</td>
 					</tr>
 				{:else}
-					<tr>
-						<td colspan="5" class="py-3 text-center text-slate-500">
-							{loading ? 'Loading…' : 'No credentials yet'}
-						</td>
-					</tr>
+					{#if !loaded && !error}
+						<SkeletonRows cols={5} rows={2} />
+					{:else if loaded}
+						<tr>
+							<td colspan="5" class="py-3 text-center text-slate-500">No credentials yet</td>
+						</tr>
+					{/if}
 				{/each}
 			</tbody>
 		</table>
 	</div>
 	<p class="mt-2 text-xs text-slate-500">
-		The engine uses the newest credential. Deleting one does not remove keys the engine already
-		holds until it restarts or receives another credential.
+		The engine uses the newest key. Deleting one only takes effect after the engine restarts.
 	</p>
 </section>
 
@@ -191,7 +191,7 @@
 	</h2>
 	<form class="grid max-w-lg gap-3" autocomplete="off" {onsubmit}>
 		<label class="grid gap-1 text-sm">
-			<span class="text-slate-400">Label</span>
+			<span class="text-slate-400">Label (your own name for this key)</span>
 			<input class={input} type="text" bind:value={label} maxlength={LABEL_MAX} required />
 		</label>
 		<label class="grid gap-1 text-sm">

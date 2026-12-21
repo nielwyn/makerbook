@@ -1,14 +1,7 @@
 <script lang="ts">
-	import {
-		ColorType,
-		createChart,
-		CrosshairMode,
-		LineSeries,
-		LineStyle,
-		type IChartApi,
-		type ISeriesApi,
-		type UTCTimestamp
-	} from 'lightweight-charts';
+	import { whenVisible } from '$lib/loading';
+	import Skeleton from './Skeleton.svelte';
+	import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
 	import type { ChartLine } from '$lib/lab';
 
 	interface Props {
@@ -22,9 +15,16 @@
 	/** Values under the crosshair, by line id (display only). */
 	let hover = $state<Record<string, number | undefined>>({});
 	let hoverTime = $state<number | null>(null);
-
+	type LC = typeof import('lightweight-charts');
+	let lc: LC | null = $state(null);
 	$effect(() => {
 		if (!el) return;
+		return whenVisible(el, () => void import('lightweight-charts').then((m) => (lc = m)));
+	});
+
+	$effect(() => {
+		if (!el || !lc) return;
+		const { createChart, ColorType, CrosshairMode } = lc;
 		const c = createChart(el, {
 			height,
 			autoSize: true,
@@ -43,7 +43,8 @@
 
 	$effect(() => {
 		const c = chart;
-		if (!c) return;
+		if (!c || !lc) return;
+		const { LineSeries, LineStyle } = lc;
 		const made: { id: string; s: ISeriesApi<'Line'> }[] = [];
 		for (const l of lines) {
 			const s = c.addSeries(LineSeries, {
@@ -115,11 +116,14 @@
 			</li>
 		{/each}
 	</ul>
-	<div
-		bind:this={el}
-		class="w-full"
-		style="height: {height}px"
-		role="img"
-		aria-label="Return since start, percent, per strategy and buy-and-hold"
-	></div>
+	<div class="relative">
+		<div
+			bind:this={el}
+			class="w-full"
+			style="height: {height}px"
+			role="img"
+			aria-label="Return since start, percent, per strategy and buy-and-hold"
+		></div>
+		{#if !chart}<div class="absolute inset-0"><Skeleton {height} label="Loading chart" /></div>{/if}
+	</div>
 </div>

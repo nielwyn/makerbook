@@ -68,7 +68,7 @@ export function keyParams(s: Pick<LabStrategy, 'kind' | 'params'>): string {
 	const v = (k: string) => (p[k] === undefined || p[k] === null ? '—' : String(p[k]));
 	switch (s.kind) {
 		case 'trend_vol':
-			return `SMA ${v('sma_period')} · target vol ${v('target_vol')} · vol lookback ${v('vol_lookback')} · band ${v('band')}`;
+			return `Trend ${v('sma_period')}d · swing ${v('target_vol')} · look-back ${v('vol_lookback')}d · dead zone ${v('band')}`;
 		case 'ema_cross_rsi':
 			return `EMA ${v('fast_period')}/${v('slow_period')} · RSI ${v('rsi_period')} · ${v('quote_amount')} per buy`;
 		case 'dca':

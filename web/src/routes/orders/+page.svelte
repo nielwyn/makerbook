@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { api, ApiError } from '$lib/api';
 	import OrdersTable from '$lib/components/OrdersTable.svelte';
+	import { showSkeleton } from '$lib/loading';
 	import Pagination from '$lib/components/Pagination.svelte';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import { ORDER_STATUSES, type Order, type OrderStatus, type Strategy } from '$lib/types';
@@ -13,6 +14,7 @@
 	let orders = $state<Order[]>([]);
 	let next = $state<string | null>(null);
 	let loading = $state(false);
+	let loaded = $state(false);
 	let error = $state<string | null>(null);
 	let gen = 0;
 
@@ -38,6 +40,7 @@
 			orders = p.items;
 			next = p.next_cursor;
 			error = null;
+			loaded = true;
 		} catch (e) {
 			if (g === gen) error = msg(e);
 		} finally {
@@ -124,6 +127,6 @@
 {#if error}<p class="mb-3 text-sm text-red-400" role="alert">{error}</p>{/if}
 
 <section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-	<OrdersTable {orders} />
+	<OrdersTable {orders} loading={showSkeleton(loaded, error)} />
 	<Pagination hasMore={next !== null} {loading} onmore={more} />
 </section>

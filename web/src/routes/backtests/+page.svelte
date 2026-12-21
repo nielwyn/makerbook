@@ -2,8 +2,10 @@
 	import { resolve } from '$app/paths';
 	import { api, ApiError } from '$lib/api';
 	import BacktestForm from '$lib/components/BacktestForm.svelte';
+	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import Pagination from '$lib/components/Pagination.svelte';
 	import { fmtPct, fmtTime } from '$lib/format';
+	import { showSkeleton } from '$lib/loading';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import type { BacktestIn, BacktestRun, BacktestStatus } from '$lib/types';
 
@@ -12,6 +14,7 @@
 	let runs = $state<BacktestRun[]>([]);
 	let next = $state<string | null>(null);
 	let loading = $state(false);
+	let loaded = $state(false);
 	let error = $state<string | null>(null);
 	let creating = $state(false);
 
@@ -34,6 +37,7 @@
 			runs = p.items;
 			next = p.next_cursor;
 			error = null;
+			loaded = true;
 		} catch (e) {
 			error = msg(e);
 		} finally {
@@ -117,9 +121,9 @@
 		<thead class="text-left text-xs text-slate-400 uppercase">
 			<tr>
 				<th class="py-1 pr-3">Created</th>
-				<th class="py-1 pr-3">Kind</th>
+				<th class="py-1 pr-3">Type</th>
 				<th class="py-1 pr-3">Market</th>
-				<th class="py-1 pr-3">Range (UTC)</th>
+				<th class="py-1 pr-3">Period (UTC)</th>
 				<th class="py-1 pr-3">Status</th>
 				<th class="py-1 pr-3">Progress</th>
 				<th class="py-1 pr-3 text-right">Return</th>
@@ -134,7 +138,9 @@
 					</td>
 					<td class="py-1.5 pr-3">{r.kind}</td>
 					<td class="py-1.5 pr-3">{r.symbol} {r.interval}</td>
-					<td class="py-1.5 pr-3 text-xs">{fmtTime(r.start_ms)} → {fmtTime(r.end_ms)}</td>
+					<td class="py-1.5 pr-3 text-xs">
+						{fmtTime(r.start_ms).slice(0, 10)} → {fmtTime(r.end_ms).slice(0, 10)}
+					</td>
 					<td
 						class="py-1.5 pr-3 {r.status === 'failed'
 							? 'text-red-400'
@@ -175,11 +181,15 @@
 					</td>
 				</tr>
 			{:else}
-				<tr>
-					<td colspan="8" class="py-3 text-center text-slate-500">
-						{loading ? 'Loading…' : 'No backtests yet'}
-					</td>
-				</tr>
+				{#if showSkeleton(loaded, error)}
+					<SkeletonRows cols={8} />
+				{:else if loaded}
+					<tr>
+						<td colspan="8" class="py-3 text-center text-slate-500">
+							No backtests yet. A backtest replays a strategy on past prices.
+						</td>
+					</tr>
+				{/if}
 			{/each}
 		</tbody>
 	</table>

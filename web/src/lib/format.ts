@@ -107,3 +107,10 @@ export function cmpDecimal(a: Decimal, b: Decimal): -1 | 0 | 1 {
 export function signDecimal(s: Decimal): -1 | 0 | 1 {
 	return parseDecimal(s) ? cmpDecimal(s, '0') : 0;
 }
+
+/** Coin amount: up to `maxDp` decimals, trailing zeros trimmed ("0.01500000" → "0.015"). */
+export function fmtQty(s: Decimal, maxDp = 8): string {
+	const out = fmtDecimal(s, maxDp);
+	if (!parseDecimal(s) || !out.includes('.')) return out;
+	return out.replace(/0+$/, '').replace(/\.$/, '');
+}

@@ -2,6 +2,8 @@
 	import { resolve } from '$app/paths';
 	import { api } from '$lib/api';
 	import HealthStrip from '$lib/components/HealthStrip.svelte';
+	import Skeleton from '$lib/components/Skeleton.svelte';
+	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import LabChart from '$lib/components/LabChart.svelte';
 	import { fmtDecimal, fmtPct, fmtTime, signDecimal } from '$lib/format';
 	import {
@@ -92,21 +94,18 @@
 		return (signDecimal(s) > 0 ? '+' : '') + fmtPct(s, 2);
 	}
 	const VS_TEXT = {
-		ahead: 'ahead of B&H',
-		behind: 'behind B&H',
-		even: 'same as B&H',
+		ahead: 'strategy ahead',
+		behind: 'strategy behind',
+		even: 'same',
 		unknown: '—'
 	};
 </script>
 
 <h1 class="mb-1 text-2xl font-semibold">Strategy lab</h1>
 <p class="mb-3 max-w-3xl text-sm text-slate-400">
-	Forward test: every strategy (paper and live) since the day it was created, next to simply holding
-	the coin over the same days. <strong class="text-slate-200">
-		Judge after months, not days; few trades expected
-	</strong> (the daily strategies trade at most once a day, often not for weeks). A strategy that stays
-	in USDT while the coin falls is doing its job. Paper results ignore real-world slippage beyond the engine's
-	model.
+	How each strategy is doing since it started, compared with just holding the coin.
+	<strong class="text-slate-200">Judge after months, not days.</strong>
+	Trades are rare, and staying in USDT while the coin falls is the strategy working.
 </p>
 
 {#if summary}
@@ -116,8 +115,14 @@
 
 <section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 	<h2 class="mb-2 font-semibold">Strategies</h2>
-	{#if !summary}
-		<p class="text-sm text-slate-400">Loading…</p>
+	{#if !summary && !error}
+		<div class="overflow-x-auto">
+			<table class="w-full text-sm">
+				<tbody><SkeletonRows cols={8} rows={5} /></tbody>
+			</table>
+		</div>
+	{:else if !summary}
+		<p class="text-sm text-slate-400">Could not load the lab data.</p>
 	{:else if items.length === 0}
 		<p class="text-sm text-slate-400">
 			No strategies yet. Create the lab variants with <code>testing/tools/lab_setup.py</code> (see RUNBOOK
@@ -131,14 +136,19 @@
 						<th class="py-1 pr-3">Name</th>
 						<th class="py-1 pr-3">Mode</th>
 						<th class="py-1 pr-3">Market</th>
-						<th class="py-1 pr-3">Key params</th>
-						<th class="py-1 pr-3">Since</th>
+						<th class="py-1 pr-3">Settings</th>
+						<th class="py-1 pr-3">Started</th>
 						<th class="py-1 pr-3 text-right">Return</th>
-						<th class="py-1 pr-3 text-right">B&amp;H same period</th>
-						<th class="py-1 pr-3 text-right">Max drawdown</th>
+						<th class="py-1 pr-3 text-right">Just holding</th>
+						<th class="py-1 pr-3 text-right">Worst drop</th>
 						<th class="py-1 pr-3 text-right">Trades</th>
-						<th class="py-1 pr-3 text-right">BTC/coin exposure</th>
-						<th class="py-1">State</th>
+						<th
+							class="py-1 pr-3 text-right"
+							title="Share of the account held in the coin right now"
+						>
+							In coin
+						</th>
+						<th class="py-1">Status</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -162,7 +172,7 @@
 								</span>
 							</td>
 							<td class="py-1 pr-3 whitespace-nowrap">{s.symbol} {s.interval}</td>
-							<td class="py-1 pr-3 text-xs text-slate-300">{s.kind}: {keyParams(s)}</td>
+							<td class="py-1 pr-3 text-xs text-slate-300">{keyParams(s)}</td>
 							<td class="py-1 pr-3 text-xs whitespace-nowrap">
 								{fmtTime(s.start_ms).slice(0, 10)}
 								<span class="text-slate-500">({daysSince(s.start_ms, now)} d)</span>
@@ -195,30 +205,32 @@
 				</tbody>
 			</table>
 		</div>
-		<p class="mt-2 text-xs text-slate-500">
-			Return = (USDT + coin × latest price) vs the initial balance. B&amp;H = the coin's price
-			change from the strategy's start to the latest stored close. Max drawdown = the largest fall
-			from a previous high (daily closes and fills). Exposure = share of equity held in the coin
-			now.
-		</p>
+		<details class="mt-2 text-xs text-slate-500">
+			<summary class="cursor-pointer">What do these columns mean?</summary>
+			<p class="mt-1">
+				Return: account value now vs the starting balance (grey: value / start, USDT). Just holding:
+				the coin's price change over the same days. Worst drop: the biggest fall from a previous
+				high. In coin: share of the account held in the coin now.
+			</p>
+		</details>
 	{/if}
 </section>
 
 {#if twins.length > 0}
 	<section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
-		<h2 class="mb-1 font-semibold">Live vs paper twin</h2>
+		<h2 class="mb-1 font-semibold">Real money vs practice</h2>
 		<p class="mb-2 text-xs text-slate-400">
-			Same strategy and settings. Differences come from real fills, fees, the smaller live balance
-			(exchange minimum order sizes) and the different start day.
+			Same settings, practice vs real money. Gaps come from real fees, the smaller live balance and
+			the start day.
 		</p>
 		<table class="w-full text-sm">
 			<thead class="text-left text-xs text-slate-400 uppercase">
 				<tr>
 					<th class="py-1 pr-3">Live</th>
-					<th class="py-1 pr-3">Paper twin</th>
+					<th class="py-1 pr-3">Paper copy</th>
 					<th class="py-1 pr-3 text-right">Return live / paper</th>
 					<th class="py-1 pr-3 text-right">Trades live / paper</th>
-					<th class="py-1 pr-3 text-right">Exposure live / paper</th>
+					<th class="py-1 pr-3 text-right">In coin live / paper</th>
 				</tr>
 			</thead>
 			<tbody>
@@ -241,10 +253,15 @@
 	</section>
 {/if}
 
-{#if items.length > 0}
+{#if !summary && !error}
+	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
+		<h2 class="mb-2 font-semibold">Return since start</h2>
+		<Skeleton height={320} label="Loading chart" />
+	</section>
+{:else if items.length > 0}
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<div class="mb-2 flex flex-wrap items-end gap-3">
-			<h2 class="font-semibold">Return since start (daily)</h2>
+			<h2 class="font-semibold">Return since start</h2>
 			<div class="ml-auto">
 				<label for="lab-pick" class="block text-xs text-slate-400">Show</label>
 				<select
@@ -259,8 +276,7 @@
 		</div>
 		<LabChart {lines} />
 		<p class="mt-2 text-xs text-slate-500">
-			Each line is % since that strategy's own start. Dashed = buy-and-hold over the same days (with
-			"All", from the earliest start of that coin; pick one strategy for its exact B&amp;H).
+			Each line is % since that strategy's start. Dashed = just holding the coin.
 		</p>
 	</section>
 {/if}

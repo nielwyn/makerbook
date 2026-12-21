@@ -81,7 +81,7 @@ describe('findTwins', () => {
 describe('keyParams', () => {
 	it('describes trend_vol', () => {
 		expect(keyParams({ kind: 'trend_vol', params: TV })).toBe(
-			'SMA 50 · target vol 0.4 · vol lookback 30 · band 0.10'
+			'Trend 50d · swing 0.4 · look-back 30d · dead zone 0.10'
 		);
 	});
 	it('describes dca and ema', () => {
