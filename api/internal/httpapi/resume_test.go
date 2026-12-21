@@ -184,6 +184,56 @@ func TestAutoResumeSkipsOwnerStoppedAndErrored(t *testing.T) {
 	}
 }
 
+// docker restart: the engine stops its strategies itself on SIGTERM (stopping/stopped with
+// store.EngineShutdownMessage) before the new run starts. Those are resumed; an owner stop is not.
+func TestAutoResumeAfterGracefulShutdown(t *testing.T) {
+	e := newEnv(t)
+	r := newResumer(t, e)
+	shut := e.createStrategy("shut")
+	halfway := e.createStrategy("halfway")
+	owner := e.createStrategy("owner")
+	for _, st := range []store.Strategy{shut, halfway, owner} {
+		e.start(st)
+	}
+	e.api("POST", "/api/strategies/"+owner.ID.String()+"/stop", "", http.StatusOK, nil)
+	ctx := context.Background()
+	status := func(id uuid.UUID, state enginepb.StrategyState, msg *string) *enginepb.EngineEvent {
+		return e.f.Emit(&enginepb.EngineEvent{Event: &enginepb.EngineEvent_StrategyStatus{StrategyStatus: &enginepb.StrategyStatus{
+			StrategyId: id.String(), State: state, Message: msg,
+		}}})
+	}
+	shutdown := ptr(store.EngineShutdownMessage)
+	evs := []*enginepb.EngineEvent{
+		status(shut.ID, enginepb.StrategyState_STRATEGY_STATE_STOPPING, shutdown),
+		status(shut.ID, enginepb.StrategyState_STRATEGY_STATE_STOPPED, shutdown),
+		// Its final stopped never reached the API.
+		status(halfway.ID, enginepb.StrategyState_STRATEGY_STATE_STOPPING, shutdown),
+	}
+	for _, ev := range evs {
+		if _, _, _, err := e.s.ApplyEvent(ctx, e.f.RunID(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := e.strategy(shut.ID); got.State != "stopped" || msgOf(got) != store.EngineShutdownMessage {
+		t.Fatalf("shutdown-stopped %+v", got)
+	}
+	newRun := e.restartEngine()
+	if got := e.strategy(halfway.ID); got.State != "stopped" || msgOf(got) != store.EngineShutdownMessage {
+		t.Fatalf("shutdown-stopping after reconcile %+v", got)
+	}
+	if res := r.Resume(ctx, "old", newRun); res != (ResumeResult{Started: 2}) {
+		t.Fatalf("result %+v", res)
+	}
+	for _, st := range []store.Strategy{shut, halfway} {
+		if got := e.strategy(st.ID); got.State != "running" || msgOf(got) != AutoResumedMessage || startsOf(e.f, st.ID) != 2 {
+			t.Fatalf("%s after resume %+v starts %d", st.Name, got, startsOf(e.f, st.ID))
+		}
+	}
+	if got := e.strategy(owner.ID); got.State != "stopped" || msgOf(got) != "" || startsOf(e.f, owner.ID) != 1 {
+		t.Fatalf("owner-stopped %+v starts %d", got, startsOf(e.f, owner.ID))
+	}
+}
+
 func TestAutoResumeNothingWhileHalted(t *testing.T) {
 	e := newEnv(t)
 	r := newResumer(t, e)

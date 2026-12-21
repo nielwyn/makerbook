@@ -33,9 +33,10 @@ const (
 type ResumeResult struct{ Started, Skipped, Failed int }
 
 // Resumer restarts, after an engine restart, the strategies that were starting or running when
-// the previous engine run ended (Reconcile stopped them with store.EngineRestartedMessage). It
-// uses the same gates and StartStrategyRequest as POST /strategies/{id}/start. Strategies the
-// owner stopped (message cleared), that were stopping, or that ended in error are never
+// the previous engine run ended: Reconcile stopped them with store.EngineRestartedMessage, or the
+// engine stopped them itself on a graceful shutdown (store.EngineShutdownMessage). It uses the
+// same gates and StartStrategyRequest as POST /strategies/{id}/start. Strategies the owner
+// stopped (no message), that were being stopped by the owner, or that ended in error are never
 // candidates; nothing starts while the kill switch is recorded as halted. Each engine run is
 // handled once; Resume calls are serialized.
 type Resumer struct {
@@ -130,7 +131,7 @@ func (r *Resumer) resumeOne(ctx context.Context, log *slog.Logger, st store.Stra
 			r.fail(ctx, log, st, "read strategy: "+err.Error(), res)
 			return
 		}
-		if cur.State != "stopped" || cur.StateMessage == nil || *cur.StateMessage != store.EngineRestartedMessage {
+		if cur.State != "stopped" || !store.IsEngineRestartMark(cur.StateMessage) {
 			log.Info("auto-resume: strategy changed since the engine restart, leaving it", "state", cur.State)
 			r.a.Metrics.AutoResume("skipped")
 			res.Skipped++
@@ -229,10 +230,13 @@ func (r *Resumer) fail(ctx context.Context, log *slog.Logger, st store.Strategy,
 	res.Failed++
 }
 
-// mark replaces the engine-restart message (so the strategy is no candidate any more) and
-// broadcasts the reason. A strategy the owner changed meanwhile is left alone.
+// mark replaces the engine-restart/shutdown message (so the strategy is no candidate any more)
+// and broadcasts the reason. A strategy the owner changed meanwhile is left alone.
 func (r *Resumer) mark(ctx context.Context, log *slog.Logger, st store.Strategy, msg string) {
-	ok, err := r.a.Store.ReplaceStrategyMessage(ctx, st.ID, "stopped", store.EngineRestartedMessage, msg)
+	if !store.IsEngineRestartMark(st.StateMessage) {
+		return
+	}
+	ok, err := r.a.Store.ReplaceStrategyMessage(ctx, st.ID, "stopped", *st.StateMessage, msg)
 	if err != nil {
 		log.Error("auto-resume: store reason", "strategy_id", st.ID.String(), "err", err)
 		return
