@@ -82,6 +82,7 @@ func NewRouter(d Deps) http.Handler {
 	protect("GET /api/credentials", a.listCredentials)
 	protect("POST /api/credentials", a.createCredential)
 	protect("DELETE /api/credentials/{id}", a.deleteCredential)
+	protect("GET /api/lab/summary", a.labSummary)
 	handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { notFound(w, "route") }))
 
 	var h http.Handler = mux
