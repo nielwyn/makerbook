@@ -8,6 +8,8 @@ import {
 	daysSince,
 	findTwins,
 	healthItems,
+	liveAges,
+	liveItem,
 	keyParams,
 	liveMarkets,
 	normDecimal,
@@ -144,9 +146,9 @@ describe('healthItems', () => {
 		key_check: { status: 'ok', message: null }
 	};
 	it('all green', () => {
-		const it = healthItems(h, 61_000, 5_000);
+		const it = healthItems(h, 61_000, [{ symbol: 'BTCUSDT', ageMs: 5_000 }]);
 		expect(it.map((x) => x.level)).toEqual(['ok', 'info', 'ok', 'ok', 'info', 'ok']);
-		expect(it[3]!.value).toBe('5 s ago');
+		expect(it[3]!.value).toBe('BTCUSDT 5 s ago');
 		expect(it[4]!.value).toBe('1 min ago');
 		expect(it[1]!.value).toContain('real money');
 	});
@@ -158,7 +160,7 @@ describe('healthItems', () => {
 				key_check: { status: 'failed', message: 'mainnet key check failed: ip' }
 			},
 			0,
-			10 * 60_000
+			[{ symbol: 'BTCUSDT', ageMs: 10 * 60_000 }]
 		);
 		expect(bad.map((x) => x.level)).toEqual(['bad', 'info', 'bad', 'bad', 'info', 'bad']);
 		expect(bad[5]!.title).toContain('ip');
@@ -167,7 +169,7 @@ describe('healthItems', () => {
 		const t = healthItems(
 			{ ...h, venue: 'testnet', key_check: { status: 'not_applicable', message: null } },
 			0,
-			null
+			[]
 		);
 		expect(t[3]!.value).toBe('waiting…');
 		expect(t[5]!.value).toContain('n/a');
@@ -245,5 +247,25 @@ describe('liveMarkets', () => {
 			{ symbol: 'ETHUSDT', interval: '1d' }
 		]);
 		expect(liveMarkets([])).toEqual([{ symbol: 'BTCUSDT', interval: '1d' }]);
+	});
+});
+
+describe('liveAges / liveItem', () => {
+	it('keeps one stable line per market across interleaved frames', () => {
+		const seen = new Map<string, number>();
+		seen.set('BTCUSDT', 1000);
+		seen.set('ETHUSDT', 2000);
+		seen.set('BTCUSDT', 4000); // newer BTC frame must not touch ETH
+		const it = liveItem(liveAges(seen, ['BTCUSDT', 'ETHUSDT'], 5000));
+		expect(it.value).toBe('BTCUSDT 1 s ago · ETHUSDT 3 s ago');
+		expect(it.level).toBe('ok');
+	});
+	it('waits per market, goes bad when any market is stale', () => {
+		const seen = new Map([['BTCUSDT', 0]]);
+		expect(liveItem(liveAges(seen, ['BTCUSDT', 'ETHUSDT'], 1000)).value).toContain(
+			'ETHUSDT waiting…'
+		);
+		expect(liveItem(liveAges(seen, ['BTCUSDT', 'ETHUSDT'], 999_999)).level).toBe('bad');
+		expect(liveItem(liveAges(new Map(), ['BTCUSDT'], 5)).value).toBe('waiting…');
 	});
 });

@@ -9,6 +9,7 @@
 		daysSince,
 		findTwins,
 		healthItems,
+		liveAges,
 		keyParams,
 		liveMarkets,
 		vsBuyHold
@@ -21,7 +22,10 @@
 	let summary = $state<LabSummary | null>(null);
 	let error = $state<string | null>(null);
 	let now = $state(Date.now());
-	let lastFrameMs = $state<number | null>(null);
+	// Receive time per symbol: plain map (no re-render per frame); the 1 s tick publishes it.
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- deliberately non-reactive
+	const seenAt = new Map<string, number>();
+	let ages = $state<{ symbol: string; ageMs: number | null }[]>([]);
 	let selected = $state<string>('all');
 
 	async function load() {
@@ -33,11 +37,16 @@
 		}
 	}
 
+	let symbols: string[] = [];
+	const seen = (f: { symbol: string }) => seenAt.set(f.symbol, Date.now());
+
 	$effect(() => {
 		void load();
 		const refresh = setInterval(() => void load(), REFRESH_MS);
-		const tick = setInterval(() => (now = Date.now()), 1000);
-		const seen = () => (lastFrameMs = Date.now());
+		const tick = setInterval(() => {
+			now = Date.now();
+			ages = liveAges(seenAt, symbols, now);
+		}, 1000);
 		const offs = [
 			onWs('trade', seen),
 			onWs('top_of_book', seen),
@@ -63,14 +72,13 @@
 			const [symbol, interval] = k.split('/');
 			return { symbol: symbol!, interval: interval as LabStrategy['interval'] };
 		});
-		if (!summary) return;
+		symbols = [...new Set(markets.map((m) => m.symbol))];
+		ages = liveAges(seenAt, symbols, Date.now());
 		const offs = markets.map((m) => subscribeMarket(m.symbol, m.interval));
 		return () => offs.forEach((off) => off());
 	});
 
-	const health = $derived(
-		summary ? healthItems(summary.health, now, lastFrameMs === null ? null : now - lastFrameMs) : []
-	);
+	const health = $derived(summary ? healthItems(summary.health, now, ages) : []);
 	const twins = $derived(findTwins(items));
 	const lines = $derived(chartLines(items, selected === 'all' ? null : selected));
 

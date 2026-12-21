@@ -124,11 +124,42 @@ const KEY_TEXT: Record<KeyCheckStatus, [string, Level]> = {
 };
 
 /**
- * The health strip: engine, venue, halt, market-data age, key check. liveAgeMs = time since
- * the last live market frame on this page (null = none yet); latest stored candle age is shown
- * too (a 1d strategy stores one candle a day, so it is informational only).
+ * Per-symbol age of the last live frame (receive time, not the candle/trade timestamp).
+ * `seen` maps symbol -> last receive ms; a symbol with no frame yet has age null.
  */
-export function healthItems(h: LabHealth, nowMs: number, liveAgeMs: number | null): HealthItem[] {
+export function liveAges(
+	seen: ReadonlyMap<string, number>,
+	symbols: string[],
+	nowMs: number
+): { symbol: string; ageMs: number | null }[] {
+	return symbols.map((symbol) => {
+		const t = seen.get(symbol);
+		return { symbol, ageMs: t === undefined ? null : Math.max(0, nowMs - t) };
+	});
+}
+
+/** Health item for the live feed: one "SYMBOL age" entry per market, worst age sets the level. */
+export function liveItem(ages: { symbol: string; ageMs: number | null }[]): HealthItem {
+	const label = 'Live market data';
+	if (ages.length === 0 || ages.every((a) => a.ageMs === null))
+		return { label, value: 'waiting…', level: 'info' };
+	const value = ages
+		.map((a) => `${a.symbol} ${a.ageMs === null ? 'waiting…' : ageText(a.ageMs) + ' ago'}`)
+		.join(' · ');
+	const stale = ages.some((a) => a.ageMs !== null && a.ageMs > LIVE_STALE_MS);
+	return { label, value, level: stale ? 'bad' : 'ok' };
+}
+
+/**
+ * The health strip: engine, venue, halt, market-data age, key check. `live` = per-symbol age of
+ * the last live market frame on this page; latest stored candle age is shown too (a 1d strategy
+ * stores one candle a day, so it is informational only and never mixed into the live item).
+ */
+export function healthItems(
+	h: LabHealth,
+	nowMs: number,
+	live: { symbol: string; ageMs: number | null }[]
+): HealthItem[] {
 	const out: HealthItem[] = [
 		{
 			label: 'Engine',
@@ -145,11 +176,7 @@ export function healthItems(h: LabHealth, nowMs: number, liveAgeMs: number | nul
 			value: h.engine.halted ? 'YES' : 'no',
 			level: h.engine.halted ? 'bad' : 'ok'
 		},
-		{
-			label: 'Live market data',
-			value: liveAgeMs === null ? 'waiting…' : ageText(liveAgeMs) + ' ago',
-			level: liveAgeMs === null ? 'info' : liveAgeMs > LIVE_STALE_MS ? 'bad' : 'ok'
-		},
+		liveItem(live),
 		{
 			label: 'Latest stored candle',
 			value: h.latest_candle_ms === null ? '—' : ageText(nowMs - h.latest_candle_ms) + ' ago',
