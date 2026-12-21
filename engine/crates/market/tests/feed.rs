@@ -192,15 +192,23 @@ async fn disconnect_resyncs() {
         Interval::M1,
     )
     .await;
+    let mut resyncs = h.resyncs();
     tx.send(Ok(diff(1001, 1002, 1))).await.unwrap();
     wait_tob(&h, Option::is_some).await;
+    // First sync: one bump.
+    tokio::time::timeout(WAIT, resyncs.wait_for(|n| *n == 1))
+        .await
+        .unwrap()
+        .unwrap();
     tx.send(Err(ExchangeError::Disconnected)).await.unwrap();
     wait_tob(&h, Option::is_none).await;
+    assert_eq!(*resyncs.borrow(), 2, "the outage bumps");
     assert_eq!(h.depth(5), (vec![], vec![]));
     tx.send(Ok(diff(5001, 5003, 9))).await.unwrap();
     let tob = wait_tob(&h, Option::is_some).await.unwrap();
     assert_eq!(tob.bid.price, dec!(300));
     assert_eq!(tob.ts_ms, 9);
+    assert_eq!(*resyncs.borrow(), 3, "the resync bumps");
     assert_eq!(fake.snapshot_calls.load(Ordering::SeqCst), 2);
     h.shutdown().await;
 }

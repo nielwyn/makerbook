@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -190,21 +191,29 @@ func (s *Store) ListActiveMarkets(ctx context.Context) ([]Market, error) {
 	return out, nil
 }
 
-// ListEngineRestartStopped returns every strategy (all users) that Reconcile stopped because the
-// engine restarted while it was starting or running (state stopped, state_message
-// EngineRestartedMessage), oldest first.
+// ListEngineRestartStopped returns every strategy (all users) the engine, not the owner, stopped
+// while it was starting or running: Reconcile after an engine restart (state_message
+// EngineRestartedMessage) or the engine's graceful shutdown (EngineShutdownMessage). State
+// stopped, oldest first.
 func (s *Store) ListEngineRestartStopped(ctx context.Context) ([]Strategy, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
-	msg := EngineRestartedMessage
-	rows, err := s.q.ListStrategiesByStateMessage(ctx, db.ListStrategiesByStateMessageParams{State: "stopped", StateMessage: ptrText(&msg)})
-	if err != nil {
-		return nil, mapErr("list engine-restart stopped strategies", err)
+	var out []Strategy
+	for _, msg := range []string{EngineRestartedMessage, EngineShutdownMessage} {
+		rows, err := s.q.ListStrategiesByStateMessage(ctx, db.ListStrategiesByStateMessageParams{State: "stopped", StateMessage: ptrText(&msg)})
+		if err != nil {
+			return nil, mapErr("list engine-restart stopped strategies", err)
+		}
+		for _, r := range rows {
+			out = append(out, strategyFromDB(r))
+		}
 	}
-	out := make([]Strategy, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, strategyFromDB(r))
-	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].CreatedMs != out[j].CreatedMs {
+			return out[i].CreatedMs < out[j].CreatedMs
+		}
+		return out[i].ID.String() < out[j].ID.String()
+	})
 	return out, nil
 }
 

@@ -38,6 +38,10 @@ use crate::mainnet::{self, AtRiskBook};
 use crate::metrics::EngineMetrics;
 use crate::pb;
 
+/// strategy_status message of the `stopping`/`stopped` the engine emits for each strategy it
+/// stops on a graceful shutdown (SIGTERM, e.g. `docker restart`). Unlike an owner stop (no
+/// message), the API auto-resumes these on the next engine run.
+pub const SHUTDOWN_STOP_MESSAGE: &str = "engine shutting down";
 /// Halt must finish within 1 s (C4 rule 6); we wait this long for cancels and stops.
 const HALT_TIMEOUT: Duration = Duration::from_millis(900);
 /// The live symbol the engine always watches once credentials are set (the project trades
@@ -55,6 +59,13 @@ const MAX_KLINES_PER_REQUEST: u16 = 1000;
 const RULES_REFRESH_EVERY: Duration = Duration::from_secs(3600);
 /// ... checked at this cadence (earlier after a -1013 filter reject).
 const RULES_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Long timers (key re-check) wake this often to compare the wall clock too.
+const TIMER_POLL_EVERY: Duration = Duration::from_secs(60);
+/// Each running strategy checks this often (and on every market-data resync) whether a candle
+/// close was missed, e.g. while the host was suspended.
+const GAP_CHECK_EVERY: Duration = Duration::from_secs(30);
+/// A close is missing (or a live candle late) once it is this far past its close time.
+const GAP_GRACE_MS: i64 = 15_000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -125,6 +136,8 @@ struct Shared {
 
 struct StopCmd {
     cancel_open: bool,
+    /// strategy_status message of the stop (None = an owner stop or the kill switch).
+    message: Option<&'static str>,
     reply: oneshot::Sender<u32>,
 }
 
@@ -197,6 +210,8 @@ pub struct Engine {
     closing: watch::Sender<bool>,
     open_market_streams: Arc<AtomicUsize>,
     open_event_streams: Arc<AtomicUsize>,
+    /// [`GAP_CHECK_EVERY`]; shorter in unit tests.
+    gap_check_every: Mutex<Duration>,
 }
 
 /// Counts one open server stream while alive.
@@ -271,6 +286,7 @@ impl Engine {
             closing: watch::channel(false).0,
             open_market_streams: Arc::default(),
             open_event_streams: Arc::default(),
+            gap_check_every: Mutex::new(GAP_CHECK_EVERY),
         })
     }
 
@@ -425,9 +441,14 @@ impl Engine {
             return;
         }
         let weak = Arc::downgrade(self);
+        let clock = Arc::clone(&self.clock);
         *slot = Some(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(mainnet::KEY_RECHECK_EVERY).await;
+                // Due by either clock: a suspend stops the monotonic one, not the wall clock.
+                let (at, wall) = (Instant::now(), clock.now_ms());
+                while elapsed_either(at, wall, clock.now_ms()) < mainnet::KEY_RECHECK_EVERY {
+                    tokio::time::sleep(TIMER_POLL_EVERY.min(mainnet::KEY_RECHECK_EVERY)).await;
+                }
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
@@ -538,7 +559,11 @@ impl Engine {
         let dyn_exec: Arc<dyn Executor> = e.clone();
         lock(&self.executors).push(dyn_exec);
         tokio::spawn(forward_unowned(Arc::clone(&e), self.emitter()));
-        tokio::spawn(keep_live_rules_fresh(Arc::downgrade(&e), Arc::clone(venue)));
+        tokio::spawn(keep_live_rules_fresh(
+            Arc::downgrade(&e),
+            Arc::clone(venue),
+            Arc::clone(&self.clock),
+        ));
         tracing::info!(%symbol, "live executor started");
         Ok(e)
     }
@@ -834,6 +859,9 @@ impl Engine {
 
         let mut last_close = None;
         let mut catch_up = None;
+        // Close time of the newest candle the task has seen (gap detection, dedupe): the
+        // warm-up's newest close, else the last window that closed before the start.
+        let mut last_close_ms = interval.align(self.clock.now_ms()).saturating_sub(1);
         let warmup = strategy.warmup_candles();
         if warmup > 0 {
             let now = self.clock.now_ms();
@@ -847,6 +875,9 @@ impl Engine {
                 .await
                 .map_err(|e| fail(exchange_status("warmup klines", &e)))?;
             let mut closed: Vec<&Candle> = hist.iter().filter(|c| c.closed).collect();
+            if let Some(latest) = closed.last() {
+                last_close_ms = latest.close_time_ms;
+            }
             // trend_vol catch-up: the latest close is decided like a live close once the task
             // runs (a daily close missed while the engine was off still trades, once).
             if strategy.kind() == StrategyKind::TrendVol {
@@ -942,6 +973,11 @@ impl Engine {
             }),
             mark,
             catch_up,
+            md,
+            resync: market.feed.resyncs(),
+            last_close_ms,
+            last_resync_ms: None,
+            gap_check_every: *lock(&self.gap_check_every),
         };
         // Count a restored position and open buys before the first candle.
         task.sync_shared();
@@ -983,7 +1019,7 @@ impl Engine {
                 "strategy {id} is still starting"
             )));
         };
-        let canceled = send_stop(&control, cancel_open)
+        let canceled = send_stop(&control, cancel_open, None)
             .await
             .ok_or_else(|| Status::internal("strategy task did not stop"))?;
         let state = lock(&shared).state;
@@ -1009,7 +1045,7 @@ impl Engine {
         let stops = controls.iter().map(|c| {
             let (canceled, stopped) = (Arc::clone(&canceled), Arc::clone(&stopped));
             async move {
-                if let Some(n) = send_stop(c, true).await {
+                if let Some(n) = send_stop(c, true, None).await {
                     canceled.fetch_add(n, Ordering::SeqCst);
                     stopped.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1146,7 +1182,7 @@ impl Engine {
             .collect();
         let stops = controls
             .iter()
-            .map(|(mode, c)| send_stop(c, *mode != Mode::Live));
+            .map(|(mode, c)| send_stop(c, *mode != Mode::Live, Some(SHUTDOWN_STOP_MESSAGE)));
         if tokio::time::timeout(STOP_TIMEOUT, futures_util::future::join_all(stops))
             .await
             .is_err()
@@ -1614,22 +1650,29 @@ async fn refresh_live_rules(exec: &LiveExecutor, venue: &SwitchableExchange, rul
     }
 }
 
-/// Refreshes a live executor's rules hourly, or within a minute of a -1013 reject. Ends when
-/// the executor is dropped.
+/// Refreshes a live executor's rules hourly (by either clock, so a suspend does not postpone
+/// it), or within a minute of a -1013 reject. Ends when the executor is dropped.
 async fn keep_live_rules_fresh(
     exec: std::sync::Weak<LiveExecutor>,
     venue: Arc<SwitchableExchange>,
+    clock: Arc<dyn Clock>,
 ) {
-    let mut since = Duration::ZERO;
+    let (mut at, mut wall) = (Instant::now(), clock.now_ms());
     loop {
         tokio::time::sleep(RULES_CHECK_EVERY).await;
-        since += RULES_CHECK_EVERY;
         let Some(e) = exec.upgrade() else { return };
-        if since >= RULES_REFRESH_EVERY || e.rules_stale() {
+        if elapsed_either(at, wall, clock.now_ms()) >= RULES_REFRESH_EVERY || e.rules_stale() {
             refresh_live_rules(&e, &venue, true).await;
-            since = Duration::ZERO;
+            (at, wall) = (Instant::now(), clock.now_ms());
         }
     }
+}
+
+/// Time since (`at`, `wall_ms`) by whichever clock says more: the monotonic clock stops while
+/// the host is suspended (`systemctl suspend`), the wall clock keeps going.
+fn elapsed_either(at: Instant, wall_ms: TsMs, now_wall_ms: TsMs) -> Duration {
+    let wall = u64::try_from(now_wall_ms.saturating_sub(wall_ms)).unwrap_or(0);
+    at.elapsed().max(Duration::from_millis(wall))
 }
 
 /// A trend_vol catch-up close must have closed at most this long ago (2 intervals).
@@ -1664,9 +1707,20 @@ fn reject_code(c: RejectCode) -> &'static str {
 }
 
 /// Sends a stop command and waits for the reply (canceled order count).
-async fn send_stop(control: &mpsc::Sender<StopCmd>, cancel_open: bool) -> Option<u32> {
+async fn send_stop(
+    control: &mpsc::Sender<StopCmd>,
+    cancel_open: bool,
+    message: Option<&'static str>,
+) -> Option<u32> {
     let (reply, rx) = oneshot::channel();
-    control.send(StopCmd { cancel_open, reply }).await.ok()?;
+    control
+        .send(StopCmd {
+            cancel_open,
+            message,
+            reply,
+        })
+        .await
+        .ok()?;
     tokio::time::timeout(STOP_TIMEOUT, rx).await.ok()?.ok()
 }
 
@@ -1705,9 +1759,21 @@ struct StrategyTask {
     mainnet_cap: Option<(Decimal, Arc<AtRiskBook>)>,
     /// Last close (mark price for the at-risk value).
     mark: Decimal,
-    /// trend_vol start: the latest warm-up close, decided through the normal candle path once
-    /// a top of book exists (orders need one), unless a live close comes first.
+    /// A close decided late through the normal candle path once the top of book is fresh
+    /// (orders need one), unless a live close comes first: trend_vol's latest warm-up close
+    /// at start, or (any kind) the latest close missed during a gap.
     catch_up: Option<Candle>,
+    /// REST klines to fill candle gaps.
+    md: Arc<dyn MarketData>,
+    /// The feed's outage/resync counter (see `MarketFeedHandle::resyncs`).
+    resync: watch::Receiver<u64>,
+    /// Close time of the newest candle fed to the strategy (or pending as `catch_up`). Live
+    /// candles at or before it are duplicates.
+    last_close_ms: TsMs,
+    /// Engine time the last feed resync was seen: aggregated live candles whose window was
+    /// open then may be partial and are taken from REST instead.
+    last_resync_ms: Option<TsMs>,
+    gap_check_every: Duration,
 }
 
 impl StrategyTask {
@@ -1718,10 +1784,15 @@ impl StrategyTask {
         mut exec_rx: broadcast::Receiver<ExecEvent>,
     ) {
         let mut tob = self.tob.clone();
+        let mut resync = self.resync.clone();
+        let mut resync_open = true;
+        let every = self.gap_check_every;
+        let mut gap_tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        gap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            if self.catch_up.is_some() && tob.borrow_and_update().is_some() {
+            if self.catch_up.is_some() && self.fresh_tob(&mut tob) {
                 if let Some(c) = self.catch_up.take() {
-                    tracing::info!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "trend_vol catch-up: deciding the latest close at start");
+                    tracing::info!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "catch-up: deciding a late close");
                     if !self.on_candle(&c, &mut exec_rx).await {
                         return;
                     }
@@ -1751,9 +1822,7 @@ impl StrategyTask {
                 },
                 c = candles.recv() => match c {
                     Ok(c) => {
-                        // A live close supersedes the catch-up (still fed, without orders).
-                        self.skip_catch_up();
-                        if !self.on_candle(&c, &mut exec_rx).await {
+                        if !self.on_live_candle(c, &mut exec_rx).await {
                             return;
                         }
                     }
@@ -1765,7 +1834,162 @@ impl StrategyTask {
                         return;
                     }
                 },
+                r = resync.changed(), if resync_open => match r {
+                    Ok(()) => {
+                        resync.borrow_and_update();
+                        self.last_resync_ms = Some(self.em.clock.now_ms());
+                        self.check_gap().await;
+                    }
+                    Err(_) => resync_open = false,
+                },
+                _ = gap_tick.tick() => self.check_gap().await,
             }
+        }
+    }
+
+    /// The top of book is there and fresh (marks it seen).
+    fn fresh_tob(&self, tob: &mut watch::Receiver<Option<TopOfBook>>) -> bool {
+        let now = self.em.clock.now_ms();
+        tob.borrow_and_update()
+            .as_ref()
+            .is_some_and(|t| stale_tob_age(now, Some(t), self.max_tob_age_ms).is_none())
+    }
+
+    /// A closed candle from the live feed. Duplicates (at or before `last_close_ms`, e.g. a
+    /// close already taken from REST after a gap) are dropped. A late one (it closed more
+    /// than [`GAP_GRACE_MS`] ago: the feed was frozen, e.g. host suspend) only triggers the
+    /// gap check, which takes the closes from REST. Missing closes before an on-time candle
+    /// are fetched and fed without orders; after a feed resync an aggregated candle may be
+    /// partial, so its REST version is decided instead. Returns false when the task must exit.
+    async fn on_live_candle(
+        &mut self,
+        c: Candle,
+        exec_rx: &mut broadcast::Receiver<ExecEvent>,
+    ) -> bool {
+        let interval = self.strategy.interval();
+        if !c.closed || c.symbol != self.symbol || c.interval != interval {
+            return true;
+        }
+        if c.close_time_ms <= self.last_close_ms {
+            tracing::debug!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "live close already processed; skipped");
+            return true;
+        }
+        let now = self.em.clock.now_ms();
+        if now.saturating_sub(c.close_time_ms) > GAP_GRACE_MS {
+            tracing::warn!(strategy_id = %self.id, close_time_ms = c.close_time_ms, late_ms = now - c.close_time_ms, "late live close (feed was frozen?); taking closes from REST");
+            self.check_gap().await;
+            return true;
+        }
+        // A live close supersedes a pending catch-up (still fed, without orders).
+        self.skip_catch_up();
+        let gap = c.open_time_ms > self.last_close_ms.saturating_add(1);
+        let suspect =
+            interval != Interval::M1 && self.last_resync_ms.is_some_and(|r| r >= c.open_time_ms);
+        let mut decide = c;
+        if gap || suspect {
+            let from = self.last_close_ms.saturating_add(1);
+            match self
+                .closed_klines(from, decide.close_time_ms.saturating_add(1))
+                .await
+            {
+                Ok(rest) => {
+                    if gap {
+                        tracing::warn!(strategy_id = %self.id, from_ms = from, to_ms = decide.open_time_ms, "candle gap before a live close; feeding the missed closes without orders");
+                    }
+                    for m in rest {
+                        if m.open_time_ms == decide.open_time_ms {
+                            if suspect {
+                                tracing::info!(strategy_id = %self.id, close_time_ms = m.close_time_ms, "live close may be partial after a feed resync; using the REST close");
+                                decide = m;
+                            }
+                        } else if m.close_time_ms < decide.open_time_ms {
+                            self.feed_without_orders(&m);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(strategy_id = %self.id, error = %e, "gap klines failed; deciding the live close as is");
+                }
+            }
+        }
+        self.last_close_ms = decide.close_time_ms;
+        self.on_candle(&decide, exec_rx).await
+    }
+
+    /// Missed-close check (every `gap_check_every`, on each feed resync, on a late live
+    /// candle), by the engine's wall clock, which keeps going while the host is suspended.
+    /// When the next close is overdue, the closes after `last_close_ms` are fetched from REST:
+    /// all but the newest are fed without orders, the newest becomes the catch-up (decided
+    /// through the normal candle path, with every risk check, once the book is fresh), unless
+    /// it is older than 2 intervals. No-op while a catch-up is pending or nothing is overdue.
+    async fn check_gap(&mut self) {
+        if self.catch_up.is_some() {
+            return;
+        }
+        let interval = self.strategy.interval();
+        let now = self.em.clock.now_ms();
+        let due = self
+            .last_close_ms
+            .saturating_add(interval.duration_ms())
+            .saturating_add(GAP_GRACE_MS);
+        if now < due {
+            return;
+        }
+        let from = self.last_close_ms.saturating_add(1);
+        let mut missed = match self.closed_klines(from, now).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(strategy_id = %self.id, error = %e, "missed-close klines failed; retrying later");
+                return;
+            }
+        };
+        missed.retain(|c| c.close_time_ms < now);
+        let Some(latest) = missed.pop() else {
+            tracing::debug!(strategy_id = %self.id, "close overdue but not on REST yet; retrying later");
+            return;
+        };
+        tracing::warn!(strategy_id = %self.id, missed = missed.len() + 1, latest_close_ms = latest.close_time_ms, "missed closes (feed gap, e.g. host suspend); catching up");
+        for m in &missed {
+            self.feed_without_orders(m);
+        }
+        let age = now.saturating_sub(latest.close_time_ms);
+        if age <= catch_up_max_age_ms(interval) {
+            self.last_close_ms = latest.close_time_ms;
+            self.catch_up = Some(latest);
+        } else {
+            tracing::info!(strategy_id = %self.id, age_ms = age, "latest missed close is older than 2 intervals; fed without orders, waiting for the next close");
+            self.feed_without_orders(&latest);
+        }
+    }
+
+    /// Closed candles of the strategy's symbol/interval with open time in [from_ms, to_ms),
+    /// after `last_close_ms`, oldest first (the newest 1000 windows at most).
+    fn closed_klines(
+        &self,
+        from_ms: TsMs,
+        to_ms: TsMs,
+    ) -> impl std::future::Future<Output = Result<Vec<Candle>, ExchangeError>> + Send + 'static
+    {
+        let (md, symbol) = (Arc::clone(&self.md), self.symbol.clone());
+        let (interval, after) = (self.strategy.interval(), self.last_close_ms);
+        async move {
+            let d = interval.duration_ms();
+            let max_span = d.saturating_mul(i64::from(MAX_KLINES_PER_REQUEST));
+            let newest_from = interval
+                .align(to_ms.saturating_sub(max_span))
+                .saturating_add(d);
+            let from_ms = from_ms.max(newest_from);
+            let windows = to_ms.saturating_sub(from_ms) / d + 1;
+            let limit = u16::try_from(windows)
+                .unwrap_or(MAX_KLINES_PER_REQUEST)
+                .min(MAX_KLINES_PER_REQUEST);
+            let mut v = md.klines(&symbol, interval, from_ms, to_ms, limit).await?;
+            v.retain(|c| {
+                c.closed && c.symbol == symbol && c.interval == interval && c.close_time_ms > after
+            });
+            v.sort_by_key(|c| c.open_time_ms);
+            v.dedup_by_key(|c| c.open_time_ms);
+            Ok(v)
         }
     }
 
@@ -1775,7 +1999,13 @@ impl StrategyTask {
         let Some(c) = self.catch_up.take() else {
             return;
         };
-        tracing::info!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "trend_vol catch-up skipped: no top of book before the next close");
+        tracing::info!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "catch-up skipped: no fresh top of book before the next close");
+        self.feed_without_orders(&c);
+    }
+
+    /// Feeds a close to the strategy (history, mark, risk close) and drops its signals.
+    fn feed_without_orders(&mut self, c: &Candle) {
+        self.last_close_ms = self.last_close_ms.max(c.close_time_ms);
         self.mark = c.close;
         self.risk.on_close(c.close);
         let view = strategy_view(&self.position, &self.rules, c.close);
@@ -1785,7 +2015,7 @@ impl StrategyTask {
             top_of_book: None,
             open_orders: self.open.len(),
         };
-        let _ = self.strategy.on_candle(&c, &ctx);
+        let _ = self.strategy.on_candle(c, &ctx);
     }
 
     fn reserved(&self) -> Decimal {
@@ -2116,9 +2346,10 @@ impl StrategyTask {
             self.drain(exec_rx);
             0
         };
+        let message = cmd.as_ref().and_then(|c| c.message).map(str::to_string);
         for state in [StrategyState::Stopping, StrategyState::Stopped] {
             lock(&self.shared).state = state;
-            self.em.status(self.id, state, None);
+            self.em.status(self.id, state, message.clone());
         }
         self.sync_shared();
         self.em.metrics.strategies_running.dec();
@@ -2239,6 +2470,14 @@ mod tests {
     }
 
     fn engine_with(md: Arc<FakeMd>, backfill_candles: u16, now: TsMs) -> Arc<Engine> {
+        engine_clock(md, backfill_candles, Arc::new(ManualClock::new(now)))
+    }
+
+    fn engine_clock(
+        md: Arc<FakeMd>,
+        backfill_candles: u16,
+        clock: Arc<ManualClock>,
+    ) -> Arc<Engine> {
         let config = EngineConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             live_enabled: false,
@@ -2254,7 +2493,7 @@ mod tests {
             venue: Venue::Testnet,
             mainnet_max_at_risk_quote: crate::mainnet::MAINNET_MAX_AT_RISK_QUOTE,
         };
-        Engine::new(config, md, Arc::new(ManualClock::new(now)))
+        Engine::new(config, md, clock)
     }
 
     #[async_trait::async_trait]
@@ -2820,5 +3059,94 @@ mod tests {
             let err = engine.start_strategy(req).await.unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
+    }
+
+    fn depth(id: u64, ts_ms: TsMs) -> MarketEvent {
+        let lvl = |p: Decimal| makerbook_domain::BookLevel {
+            price: p,
+            qty: dec!(1),
+        };
+        MarketEvent::Depth(makerbook_domain::DepthUpdate {
+            symbol: Symbol::parse("BTCUSDT").unwrap(),
+            first_update_id: id,
+            final_update_id: id,
+            bids: vec![lvl(dec!(49999))],
+            asks: vec![lvl(dec!(50000))],
+            ts_ms,
+        })
+    }
+
+    fn signal_times(events: &mut broadcast::Receiver<makerbook_domain::EngineEvent>) -> Vec<TsMs> {
+        let mut out = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            if let EventPayload::Signal(s) = e.payload {
+                out.push(s.ts_ms);
+            }
+        }
+        out
+    }
+
+    /// Host suspended across 1m closes, no market-data reconnect seen: the periodic check (by
+    /// the wall clock) finds the missed closes, feeds the older ones without orders and decides
+    /// the newest once the book is fresh again; the live copy of that close is a duplicate.
+    #[tokio::test]
+    async fn periodic_check_catches_up_missed_closes_once() {
+        let md = Arc::new(FakeMd::default());
+        *lock(&md.history) = Some((0..5).map(|i| closed_candle(T0 + i * MIN, true)).collect());
+        let clock = Arc::new(ManualClock::new(T0));
+        let engine = engine_clock(md.clone(), 0, clock.clone());
+        *lock(&engine.gap_check_every) = Duration::from_millis(20);
+        let (_, mut events) = engine.bus.subscribe_from("", 0).unwrap();
+        engine
+            .start_strategy(paper_dca_req("0190a1b2-c3d4-7e5f-8a9b-000000000012"))
+            .await
+            .unwrap();
+        md.push(Ok(depth(1, T0)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(signal_times(&mut events).is_empty(), "nothing due yet");
+        assert!(
+            lock(&md.kline_calls).is_empty(),
+            "no REST while nothing is due"
+        );
+
+        // Wake 20 s after the 5th missed close; the book is 5 min old.
+        let now = T0 + 5 * MIN + 20_000;
+        clock.set(now);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            signal_times(&mut events).is_empty(),
+            "waits for a fresh book"
+        );
+        let calls = lock(&md.kline_calls).clone();
+        assert_eq!(calls[0].0, T0, "fetches from the first missed open");
+
+        md.push(Ok(depth(2, now)));
+        let p = wait_for(&mut events, |p| matches!(p, EventPayload::Signal(_))).await;
+        let EventPayload::Signal(s) = p else {
+            unreachable!()
+        };
+        assert_eq!(
+            s.ts_ms,
+            T0 + 5 * MIN - 1,
+            "decided on the newest missed close"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(signal_times(&mut events).is_empty(), "exactly one decision");
+
+        // The live feed delivers that close late after all, then nothing is overdue.
+        md.candle(4, dec!(1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            signal_times(&mut events).is_empty(),
+            "duplicate close ignored"
+        );
+    }
+
+    #[test]
+    fn elapsed_either_takes_the_wall_clock_across_a_suspend() {
+        let at = Instant::now();
+        assert!(elapsed_either(at, T0, T0 + 3_600_000) >= Duration::from_secs(3600));
+        // Wall clock stepped back: the monotonic time still counts.
+        assert!(elapsed_either(at, T0, T0 - 5_000) < Duration::from_secs(1));
     }
 }

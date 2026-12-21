@@ -1,6 +1,6 @@
 //! End-to-end gRPC tests: in-process server on 127.0.0.1:0, tonic client, scripted market data.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,8 @@ struct FakeMarketData {
     klines: Mutex<Vec<Candle>>,
     /// Makes every klines request fail.
     klines_fail: AtomicBool,
+    /// Event time of the depth diffs `set_tob` sends (0 = T0).
+    depth_ts: AtomicI64,
 }
 
 impl FakeMarketData {
@@ -83,8 +85,18 @@ impl FakeMarketData {
             final_update_id: id,
             bids,
             asks,
-            ts_ms: T0,
+            ts_ms: match self.depth_ts.load(Ordering::SeqCst) {
+                0 => T0,
+                ts => ts,
+            },
         }));
+    }
+
+    /// The market stream reconnected after an outage (e.g. the host was suspended).
+    fn disconnect(&self) {
+        for tx in self.subs.lock().unwrap().iter() {
+            let _ = tx.send(Err(ExchangeError::Disconnected));
+        }
     }
 
     fn candle(&self, i: i64, close: Decimal) {
@@ -141,9 +153,11 @@ impl MarketData for FakeMarketData {
         symbol: &Symbol,
         _limit: u16,
     ) -> Result<BookSnapshot, ExchangeError> {
+        // Bridges the newest diff sent, so the book also resyncs after a disconnect.
+        let id = self.next_update_id.load(Ordering::SeqCst).saturating_sub(1);
         Ok(BookSnapshot {
             symbol: symbol.clone(),
-            last_update_id: 0,
+            last_update_id: id,
             bids: vec![],
             asks: vec![],
         })
@@ -187,6 +201,7 @@ impl MarketData for FakeMarketData {
 
 struct Harness {
     md: Arc<FakeMarketData>,
+    clock: Arc<ManualClock>,
     engine: Arc<Engine>,
     client: EngineServiceClient<Channel>,
     _stop: oneshot::Sender<()>,
@@ -236,8 +251,8 @@ async fn harness_venue(
     let md = Arc::new(FakeMarketData::default());
     let clock = Arc::new(ManualClock::new(T0));
     let engine = match factory {
-        Some(f) => Engine::new_with(config, md.clone(), clock, f),
-        None => Engine::new(config, md.clone(), clock),
+        Some(f) => Engine::new_with(config, md.clone(), clock.clone(), f),
+        None => Engine::new(config, md.clone(), clock.clone()),
     };
     let (stop, stop_rx) = oneshot::channel::<()>();
     tokio::spawn(makerbook_engine::serve_with_listener(
@@ -252,6 +267,7 @@ async fn harness_venue(
         .unwrap();
     Harness {
         md,
+        clock,
         engine,
         client,
         _stop: stop,
@@ -489,6 +505,12 @@ async fn dca_paper_flow_events_status_and_resume() {
     })
     .await;
     assert_eq!(strategy_state(&tail[0]), Some(pb::StrategyState::Stopping));
+    // An owner stop carries no message (the API never auto-resumes it).
+    for e in &tail {
+        if let Some(Event::StrategyStatus(st)) = &e.event {
+            assert_eq!(st.message, None);
+        }
+    }
     // Unknown strategy → NOT_FOUND.
     let err = h
         .client
@@ -1524,10 +1546,18 @@ async fn shutdown_stops_strategies_without_cancelling_live_orders() {
     read_until(&mut ev, |e| order_status(e) == Some(pb::OrderStatus::New)).await;
 
     h.engine.shutdown().await;
-    read_until(&mut ev, |e| {
+    let got = read_until(&mut ev, |e| {
         strategy_state(e) == Some(pb::StrategyState::Stopped)
     })
     .await;
+    // Engine-initiated: marked so the API auto-resumes it on the next engine run.
+    let Some(Event::StrategyStatus(st)) = &got.last().unwrap().event else {
+        unreachable!()
+    };
+    assert_eq!(
+        st.message.as_deref(),
+        Some(makerbook_engine::SHUTDOWN_STOP_MESSAGE)
+    );
     assert_eq!(venue.cancels.load(Ordering::SeqCst), 0);
     assert_eq!(venue.orders.lock().unwrap()[0].status, OrderStatus::New);
     assert!(!h.engine.is_halted());
@@ -2201,4 +2231,136 @@ async fn mainnet_cap_refuses_catch_up_buy() {
     let reason = got.iter().find_map(is_rejected).unwrap();
     assert!(reason.contains("mainnet cap"), "{reason}");
     assert!(venue.orders.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------- missed closes after a suspend (approved 2026-12-21)
+
+/// The host wakes up at `now`: the clock jumps, the market stream reports its outage, then the
+/// book resyncs with a fresh top of book at `px`.
+fn wake(h: &Harness, now: TsMs, px: Decimal) {
+    h.clock.set(now);
+    h.md.disconnect();
+    h.md.depth_ts.store(now, Ordering::SeqCst);
+    h.md.set_tob(px - dec!(0.01), px);
+}
+
+/// Paper trend_vol started at T0 on 21 rising hourly bars; the start catch-up buys once.
+async fn tv_started(h: &mut Harness, ev: &mut Streaming<pb::EngineEvent>) -> Decimal {
+    let last = tv_uptrend(h, -21..0);
+    h.client
+        .start_strategy(tv_paper_req(&sid(1), "150"))
+        .await
+        .unwrap();
+    h.md.set_tob(last - dec!(0.01), last);
+    let mut got = read_until(ev, |e| kind(e) == "position").await;
+    got.extend(quiet(ev, QUIET).await);
+    assert_eq!(signals(&got), 1, "start catch-up");
+    last
+}
+
+/// Appends hourly bars opening at hours `range` to the REST history, each 10% down (below the
+/// SMA: trend_vol, fully long after the start, wants to sell on any of them); returns the last
+/// close.
+fn tv_more(h: &Harness, range: std::ops::Range<i64>, mut p: Decimal) -> Decimal {
+    let mut k = h.md.klines.lock().unwrap();
+    for i in range {
+        p = (p * dec!(0.9)).round_dp(2);
+        k.push(candle_1h(i, p));
+    }
+    p
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspend_across_a_close_decides_it_once_after_wake() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_started(&mut h, &mut ev).await;
+    // Frozen from T0 to T0 + 1 h 5 min: hour 0 closed meanwhile, never delivered live.
+    let px = tv_more(&h, 0..1, last);
+    wake(&h, T0 + 65 * MIN, px);
+    let mut got = read_until(&mut ev, |e| kind(e) == "signal").await;
+    got.extend(quiet(&mut ev, QUIET).await);
+    assert_eq!(
+        signals(&got),
+        1,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+    let ts: Vec<i64> = got
+        .iter()
+        .filter_map(|e| match &e.event {
+            Some(Event::Signal(s)) => Some(s.ts_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ts, vec![T0 + 60 * MIN - 1], "decided on hour 0's close");
+    // The live feed then delivers hour 0 after all: no second decision.
+    for i in 0..60 {
+        h.md.candle(i, px);
+    }
+    let got = quiet(&mut ev, QUIET).await;
+    assert_eq!(
+        signals(&got),
+        0,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_missed_closes_only_the_latest_trades() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_started(&mut h, &mut ev).await;
+    // Frozen across 4 hourly closes (hours 0..3).
+    let px = tv_more(&h, 0..4, last);
+    wake(&h, T0 + 4 * 60 * MIN + 2 * MIN, px);
+    let mut got = read_until(&mut ev, |e| kind(e) == "signal").await;
+    got.extend(quiet(&mut ev, QUIET).await);
+    let sigs: Vec<i64> = got
+        .iter()
+        .filter_map(|e| match &e.event {
+            Some(Event::Signal(s)) => Some(s.ts_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sigs, vec![T0 + 4 * 60 * MIN - 1], "only hour 3 decides");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_without_a_gap_does_nothing() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_started(&mut h, &mut ev).await;
+    // A short outage inside hour 0: no close was missed.
+    let px = tv_more(&h, 0..1, last);
+    wake(&h, T0 + 10 * MIN, px);
+    let got = quiet(&mut ev, QUIET).await;
+    assert_eq!(
+        signals(&got),
+        0,
+        "{:?}",
+        got.iter().map(kind).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missed_close_waits_for_a_fresh_book() {
+    let mut h = harness(false).await;
+    let mut ev = events(&mut h.client, "", 0).await;
+    let last = tv_started(&mut h, &mut ev).await;
+    let px = tv_more(&h, 0..1, last);
+    // Woke; the old book (event time T0) is still there and an hour old: no decision on it.
+    let now = T0 + 65 * MIN;
+    h.clock.set(now);
+    h.md.disconnect();
+    let got = quiet(&mut ev, QUIET).await;
+    assert_eq!(signals(&got), 0);
+    // A fresh book arrives: the missed close is decided once.
+    h.md.depth_ts.store(now, Ordering::SeqCst);
+    h.md.set_tob(px - dec!(0.01), px);
+    let mut got = read_until(&mut ev, |e| kind(e) == "signal").await;
+    got.extend(quiet(&mut ev, QUIET).await);
+    assert_eq!(signals(&got), 1);
+    assert!(got.iter().all(|e| is_rejected(e).is_none()));
 }

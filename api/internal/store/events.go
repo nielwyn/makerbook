@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -178,6 +179,18 @@ func (s *Store) ApplyEvent(ctx context.Context, runID string, ev *enginepb.Engin
 // auto-resume: an owner stop clears the message, an error keeps state=error.
 const EngineRestartedMessage = "engine restarted"
 
+// EngineShutdownMessage is the strategy_status message the engine sends with the stopping/stopped
+// of each strategy it stops on a graceful shutdown (SIGTERM, e.g. docker restart; must match the
+// engine's SHUTDOWN_STOP_MESSAGE). Like EngineRestartedMessage it marks an auto-resume candidate:
+// the owner did not stop it.
+const EngineShutdownMessage = "engine shutting down"
+
+// IsEngineRestartMark reports whether a stopped strategy's state_message says the engine, not the
+// owner, stopped it (EngineRestartedMessage or EngineShutdownMessage).
+func IsEngineRestartMark(msg *string) bool {
+	return msg != nil && (*msg == EngineRestartedMessage || *msg == EngineShutdownMessage)
+}
+
 // engineRestartedWhileStopping is the state_message for strategies that were being stopped when
 // the engine restarted: the owner wanted them stopped, so they are never auto-resumed.
 const engineRestartedWhileStopping = "engine restarted while stopping"
@@ -229,6 +242,21 @@ func (s *Store) Reconcile(ctx context.Context, st *enginepb.GetStatusResponse) e
 				if _, err := q.SyncStrategyState(ctx, db.SyncStrategyStateParams{ID: id, State: state}); err != nil {
 					return fmt.Errorf("reconcile strategy state %s: %w", id, err)
 				}
+			}
+		}
+		// Stopping because the engine shut down (its final stopped never arrived): stopped,
+		// still marked for auto-resume.
+		shutdown := EngineShutdownMessage
+		shuttingDown, err := q.ListStrategiesByStateMessage(ctx, db.ListStrategiesByStateMessageParams{State: "stopping", StateMessage: ptrText(&shutdown)})
+		if err != nil {
+			return fmt.Errorf("reconcile shutdown-stopping strategies: %w", err)
+		}
+		for _, r := range shuttingDown {
+			if slices.Contains(keep, r.ID) {
+				continue
+			}
+			if _, err := q.SetStrategyState(ctx, db.SetStrategyStateParams{ID: r.ID, State: "stopped", StateMessage: ptrText(&shutdown)}); err != nil {
+				return fmt.Errorf("reconcile stop shutdown-stopping strategy %s: %w", r.ID, err)
 			}
 		}
 		stopping := engineRestartedWhileStopping

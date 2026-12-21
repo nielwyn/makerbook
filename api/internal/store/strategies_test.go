@@ -145,4 +145,27 @@ func TestEngineRestartStoppedCandidates(t *testing.T) {
 	if got, _ := s.ListEngineRestartStopped(ctx); len(got) != 0 {
 		t.Fatalf("still candidates %+v", got)
 	}
+	// Stopped by the engine's graceful shutdown: a candidate too; an owner stop (no message) and
+	// an error are not.
+	shut := seedStrategy(t, s, user, "shut")
+	owner := seedStrategy(t, s, user, "owner")
+	errored := seedStrategy(t, s, user, "errored")
+	msg := EngineShutdownMessage
+	for id, st := range map[uuid.UUID]string{shut.ID: "stopped", owner.ID: "stopped", errored.ID: "error"} {
+		m := &msg
+		if id == owner.ID {
+			m = nil
+		}
+		if _, err := s.SetStrategyState(ctx, id, st, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err = s.ListEngineRestartStopped(ctx)
+	if err != nil || len(got) != 1 || got[0].ID != shut.ID {
+		t.Fatalf("shutdown candidates %+v %v", got, err)
+	}
+	whileStopping := engineRestartedWhileStopping
+	if !IsEngineRestartMark(got[0].StateMessage) || IsEngineRestartMark(nil) || IsEngineRestartMark(&whileStopping) {
+		t.Fatal("IsEngineRestartMark")
+	}
 }

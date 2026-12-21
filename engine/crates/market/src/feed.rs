@@ -46,6 +46,7 @@ impl MarketFeed {
         let (trades_tx, _) = broadcast::channel(TRADES_CAPACITY);
         let (candles_tx, _) = broadcast::channel(CANDLES_CAPACITY);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (resync_tx, resync_rx) = watch::channel(0);
         let sync = Arc::new(Mutex::new(BookSync::new(symbol.clone())));
         let worker = Worker {
             md,
@@ -55,6 +56,7 @@ impl MarketFeed {
             tob_tx,
             trades_tx: trades_tx.clone(),
             candles_tx: candles_tx.clone(),
+            resync_tx,
             last_depth_ts: 0,
         };
         let task = tokio::spawn(worker.run(stream, shutdown_rx));
@@ -62,6 +64,7 @@ impl MarketFeed {
             tob_rx,
             trades_tx,
             candles_tx,
+            resync_rx,
             sync,
             shutdown_tx,
             task,
@@ -74,6 +77,7 @@ pub struct MarketFeedHandle {
     tob_rx: watch::Receiver<Option<TopOfBook>>,
     trades_tx: broadcast::Sender<Trade>,
     candles_tx: broadcast::Sender<Candle>,
+    resync_rx: watch::Receiver<u64>,
     sync: Arc<Mutex<BookSync>>,
     shutdown_tx: oneshot::Sender<()>,
     task: JoinHandle<()>,
@@ -88,6 +92,13 @@ impl MarketFeedHandle {
     /// Closed candles at the feed's interval.
     pub fn subscribe_candles(&self) -> broadcast::Receiver<Candle> {
         self.candles_tx.subscribe()
+    }
+
+    /// Counts stream outages and book resyncs: bumped on every `Disconnected` from the market
+    /// stream and every time the book (re)syncs from a snapshot. Candles may be missing or
+    /// partial around a bump (e.g. after the host was suspended), so consumers re-check them.
+    pub fn resyncs(&self) -> watch::Receiver<u64> {
+        self.resync_rx.clone()
     }
 
     /// Public trades.
@@ -120,6 +131,7 @@ struct Worker {
     tob_tx: watch::Sender<Option<TopOfBook>>,
     trades_tx: broadcast::Sender<Trade>,
     candles_tx: broadcast::Sender<Candle>,
+    resync_tx: watch::Sender<u64>,
     last_depth_ts: TsMs,
 }
 
@@ -171,6 +183,7 @@ impl Worker {
             Err(ExchangeError::Disconnected) => {
                 tracing::warn!(symbol = %self.symbol, "market stream disconnected; resyncing book");
                 lock(&self.sync).on_disconnect();
+                self.bump_resync();
                 self.publish_tob();
             }
             Err(e) => tracing::warn!(symbol = %self.symbol, error = %e, "market stream error"),
@@ -191,6 +204,7 @@ impl Worker {
                     let id = snap.last_update_id;
                     if lock(&self.sync).on_snapshot(snap) == SyncAction::None {
                         tracing::info!(symbol = %self.symbol, last_update_id = id, "book synced");
+                        self.bump_resync();
                         return Ok(());
                     }
                     tracing::debug!(symbol = %self.symbol, last_update_id = id, "snapshot did not bridge; refetching");
@@ -205,6 +219,10 @@ impl Worker {
                 _ = tokio::time::sleep(delay) => {}
             }
         }
+    }
+
+    fn bump_resync(&self) {
+        self.resync_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn publish_tob(&self) {
