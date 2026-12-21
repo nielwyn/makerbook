@@ -10,6 +10,7 @@ import type {
 	Fill,
 	HaltResult,
 	Interval,
+	LabSummary,
 	Order,
 	OrderStatus,
 	Page,
@@ -221,6 +222,9 @@ export const api = {
 		list: () => items(request<{ items: Credential[] }>('GET', '/credentials')),
 		create: (c: CredentialIn) => request<Credential>('POST', '/credentials', { body: c }),
 		remove: (id: string) => request<void>('DELETE', `/credentials/${enc(id)}`)
+	},
+	lab: {
+		summary: () => request<LabSummary>('GET', '/lab/summary')
 	},
 	halt: (reason: string) => request<HaltResult>('POST', '/halt', { body: { reason } }),
 	resume: (reason: string) => request<EngineStatus>('POST', '/resume', { body: { reason } })

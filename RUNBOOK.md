@@ -169,3 +169,28 @@ The bot cannot move funds and never will. To stop for good:
   `MAKERBOOK_KEY_ENCRYPTION_KEY` to read the stored key; deleting the key on Binance makes it useless).
 - Logs: `docker logs makerbook-prod-engine-1 --since 30m` (keys never logged).
 - Anything beyond this approval (more money, other strategies/symbols) needs a new approval.
+
+## 10. Lab (paper forward test)
+**What:** UI > **Lab** (`/lab`) lists every strategy (live and paper) with its return since the
+day it was created, the coin's buy-and-hold return over the **same** days, max drawdown, trades,
+current coin exposure, a daily equity chart (each strategy vs dashed B&H) and a "live vs paper
+twin" row. A health strip on top shows engine connected, venue, halted, live market-data age,
+latest stored candle and (mainnet) the key check, so you don't need Grafana for a quick look.
+Data: `GET /api/lab/summary` (computed from fills + stored candles; nothing new is stored).
+
+**How to read it:** forward test = honest out-of-sample evidence. Judge after **months, not
+days**; daily strategies trade rarely. A variant that holds USDT while the coin falls should show
+a smaller drawdown than B&H; that is the expected benefit (see docs/research/SUMMARY.md), not
+extra profit. "Key check: ok" means no failure was reported (the engine re-checks hourly).
+
+**Set up the variants** (paper, 1000 USDT each; never touches live strategies, refuses if a lab
+name is live):
+`python3 testing/tools/lab_setup.py --api http://localhost:8280/api --env-file .env.prod --dry-run`
+then the same without `--dry-run`. Re-running is safe (starts stopped variants, changes nothing
+else). Variants: `lab-tv-20d`, `lab-tv-50d-twin` (copies the live params), `lab-tv-100d`,
+`lab-tv-200d`, `lab-tv-50d-eth` (ETHUSDT).
+
+**Add a variant:** add a line to `LAB` in `testing/tools/lab_setup.py` and run it with
+`--only <name>` (or create a paper strategy in the UI). **Remove one:** UI > Strategies > stop it >
+delete it (it disappears from the lab; its order history stays in Orders). Paper strategies never count toward the mainnet
+25 USDT cap.

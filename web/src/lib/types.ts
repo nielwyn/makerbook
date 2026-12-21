@@ -364,3 +364,52 @@ export const WS_MESSAGE_TYPES: readonly WsMessageType[] = [
 export type WsClientMessage =
 	| { type: 'subscribe_market'; data: { symbol: string; interval: Interval } }
 	| { type: 'unsubscribe_market'; data: { symbol: string; interval: Interval } };
+
+// ---- Paper strategy lab (GET /api/lab/summary, added 2026-12-21)
+export interface LabPoint {
+	ts_ms: number;
+	equity: Decimal;
+	/** Percent since the strategy's start ("12.5" = +12.5 %). */
+	return_pct: Decimal;
+	/** Buy-and-hold of the symbol over the same period; null while no start price is known. */
+	bh_return_pct: Decimal | null;
+}
+export interface LabStrategy {
+	strategy_id: string;
+	name: string;
+	kind: StrategyKind;
+	symbol: string;
+	interval: Interval;
+	mode: Mode;
+	state: StrategyState;
+	state_message: string | null;
+	params: StrategyParams;
+	initial_quote: Decimal;
+	start_ms: number;
+	equity: Decimal;
+	return_pct: Decimal;
+	max_drawdown_pct: Decimal;
+	/** Orders with at least one fill. */
+	trades: number;
+	fills: number;
+	quote_qty: Decimal;
+	base_qty: Decimal;
+	exposure_pct: Decimal;
+	mark_price: Decimal | null;
+	mark_ms: number | null;
+	bh_start_price: Decimal | null;
+	bh_return_pct: Decimal | null;
+	points: LabPoint[];
+}
+export type KeyCheckStatus = 'not_applicable' | 'no_key' | 'failed' | 'ok';
+export interface LabHealth {
+	engine: EngineStatus;
+	venue: 'testnet' | 'mainnet';
+	latest_candle_ms: number | null;
+	key_check: { status: KeyCheckStatus; message: string | null };
+}
+export interface LabSummary {
+	generated_ms: number;
+	health: LabHealth;
+	items: LabStrategy[];
+}

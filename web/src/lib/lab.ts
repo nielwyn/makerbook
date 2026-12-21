@@ -1,0 +1,247 @@
+// Paper strategy lab helpers (pure; unit-tested). Decimals stay strings: comparisons use
+// cmpDecimal; numbers appear only for chart pixels (01 §2 exception, marked below).
+import { cmpDecimal, parseDecimal } from './format';
+import type { KeyCheckStatus, LabHealth, LabStrategy } from './types';
+
+/** Categorical line colours, fixed order, validated for the dark chart surface (#0f172a). */
+export const SERIES_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23'];
+/** Buy-and-hold reference line: neutral, dashed. */
+export const BH_COLOR = '#94a3b8';
+/** Strategies past the colour count (shown only one at a time). */
+export const EXTRA_COLOR = '#cbd5e1';
+
+/** Normalises a decimal string so "0.40" and "0.4" compare equal ("-0" → "0"). */
+export function normDecimal(s: string): string {
+	const p = parseDecimal(s);
+	if (!p) return s;
+	const frac = p.frac.replace(/0+$/, '');
+	const zero = p.int === '0' && frac === '';
+	return (p.neg && !zero ? '-' : '') + p.int + (frac ? '.' + frac : '');
+}
+
+/** Stable JSON of params: sorted keys, decimal strings normalised (twin matching). */
+export function canonicalParams(v: unknown): string {
+	if (typeof v === 'string') return JSON.stringify(normDecimal(v));
+	if (Array.isArray(v)) return '[' + v.map(canonicalParams).join(',') + ']';
+	if (v && typeof v === 'object') {
+		const o = v as Record<string, unknown>;
+		return (
+			'{' +
+			Object.keys(o)
+				.sort()
+				.map((k) => JSON.stringify(k) + ':' + canonicalParams(o[k]))
+				.join(',') +
+			'}'
+		);
+	}
+	return JSON.stringify(v ?? null);
+}
+
+function sameSetup(a: LabStrategy, b: LabStrategy): boolean {
+	return (
+		a.kind === b.kind &&
+		a.symbol === b.symbol &&
+		a.interval === b.interval &&
+		canonicalParams(a.params) === canonicalParams(b.params)
+	);
+}
+
+export interface TwinPair {
+	live: LabStrategy;
+	paper: LabStrategy;
+}
+
+/** Paper strategies with exactly the live strategy's kind/symbol/interval/params. */
+export function findTwins(items: LabStrategy[]): TwinPair[] {
+	const out: TwinPair[] = [];
+	for (const live of items.filter((s) => s.mode === 'live')) {
+		for (const paper of items.filter((s) => s.mode === 'paper')) {
+			if (sameSetup(live, paper)) out.push({ live, paper });
+		}
+	}
+	return out;
+}
+
+/** Short, plain description of the key parameters. */
+export function keyParams(s: Pick<LabStrategy, 'kind' | 'params'>): string {
+	const p = (s.params ?? {}) as Record<string, unknown>;
+	const v = (k: string) => (p[k] === undefined || p[k] === null ? '—' : String(p[k]));
+	switch (s.kind) {
+		case 'trend_vol':
+			return `SMA ${v('sma_period')} · target vol ${v('target_vol')} · vol lookback ${v('vol_lookback')} · band ${v('band')}`;
+		case 'ema_cross_rsi':
+			return `EMA ${v('fast_period')}/${v('slow_period')} · RSI ${v('rsi_period')} · ${v('quote_amount')} per buy`;
+		case 'dca':
+			return `${v('quote_amount')} every ${v('every_n_candles')} candles`;
+		default:
+			return canonicalParams(s.params);
+	}
+}
+
+/** Strategy return vs buy-and-hold over the same period. */
+export function vsBuyHold(
+	s: Pick<LabStrategy, 'return_pct' | 'bh_return_pct'>
+): 'ahead' | 'behind' | 'even' | 'unknown' {
+	if (s.bh_return_pct === null) return 'unknown';
+	const c = cmpDecimal(s.return_pct, s.bh_return_pct);
+	return c > 0 ? 'ahead' : c < 0 ? 'behind' : 'even';
+}
+
+/** Whole days since start (at least 0). */
+export function daysSince(startMs: number, nowMs: number): number {
+	return Math.max(0, Math.floor((nowMs - startMs) / 86_400_000));
+}
+
+/** "42 s", "3 min", "5 h", "2 d"; "—" for null or negative. */
+export function ageText(ageMs: number | null): string {
+	if (ageMs === null || ageMs < 0 || !Number.isFinite(ageMs)) return '—';
+	const s = Math.floor(ageMs / 1000);
+	if (s < 60) return `${s} s`;
+	const m = Math.floor(s / 60);
+	if (m < 60) return `${m} min`;
+	const h = Math.floor(m / 60);
+	if (h < 48) return `${h} h`;
+	return `${Math.floor(h / 24)} d`;
+}
+
+export type Level = 'ok' | 'warn' | 'bad' | 'info';
+
+export interface HealthItem {
+	label: string;
+	value: string;
+	level: Level;
+	title?: string;
+}
+
+/** Live feed (WS trade/book frames) older than this is shown as stale (matches the alert). */
+export const LIVE_STALE_MS = 180_000;
+
+const KEY_TEXT: Record<KeyCheckStatus, [string, Level]> = {
+	not_applicable: ['n/a (testnet)', 'info'],
+	no_key: ['no key stored', 'warn'],
+	failed: ['FAILED', 'bad'],
+	ok: ['ok (no failure reported)', 'ok']
+};
+
+/**
+ * The health strip: engine, venue, halt, market-data age, key check. liveAgeMs = time since
+ * the last live market frame on this page (null = none yet); latest stored candle age is shown
+ * too (a 1d strategy stores one candle a day, so it is informational only).
+ */
+export function healthItems(h: LabHealth, nowMs: number, liveAgeMs: number | null): HealthItem[] {
+	const out: HealthItem[] = [
+		{
+			label: 'Engine',
+			value: h.engine.connected ? 'connected' : 'DISCONNECTED',
+			level: h.engine.connected ? 'ok' : 'bad'
+		},
+		{
+			label: 'Venue',
+			value: h.venue === 'mainnet' ? 'mainnet (real money)' : 'testnet',
+			level: 'info'
+		},
+		{
+			label: 'Halted',
+			value: h.engine.halted ? 'YES' : 'no',
+			level: h.engine.halted ? 'bad' : 'ok'
+		},
+		{
+			label: 'Live market data',
+			value: liveAgeMs === null ? 'waiting…' : ageText(liveAgeMs) + ' ago',
+			level: liveAgeMs === null ? 'info' : liveAgeMs > LIVE_STALE_MS ? 'bad' : 'ok'
+		},
+		{
+			label: 'Latest stored candle',
+			value: h.latest_candle_ms === null ? '—' : ageText(nowMs - h.latest_candle_ms) + ' ago',
+			level: 'info'
+		}
+	];
+	const [value, level] = KEY_TEXT[h.key_check.status] ?? ['unknown', 'warn'];
+	out.push({
+		label: 'Key check',
+		value,
+		level,
+		title: h.key_check.message ?? undefined
+	});
+	return out;
+}
+
+export interface ChartLine {
+	id: string;
+	label: string;
+	color: string;
+	dashed: boolean;
+	data: { time: number; value: number }[];
+}
+
+/** Day start (UTC, seconds) of a ms timestamp: one chart point per day. */
+function daySec(ms: number): number {
+	return Math.floor(ms / 86_400_000) * 86_400;
+}
+
+function toDaily(points: { ts_ms: number; v: string | null }[]): { time: number; value: number }[] {
+	const out: { time: number; value: number }[] = [];
+	for (const p of points) {
+		if (p.v === null) continue;
+		// Chart pixel maths only: percent strings become JS numbers here (01 §2 exception).
+		const value = Number(p.v);
+		if (!Number.isFinite(value)) continue;
+		const time = daySec(p.ts_ms);
+		const last = out[out.length - 1];
+		if (last && last.time === time) last.value = value;
+		else if (!last || last.time < time) out.push({ time, value });
+	}
+	return out;
+}
+
+/**
+ * Chart lines: each strategy's % since its start (colour by its position in `all`, so a filter
+ * never repaints a line), plus dashed buy-and-hold lines. selectedId null = every strategy (up to
+ * the colour count) with one B&H line per symbol from its earliest-starting strategy.
+ */
+export function chartLines(all: LabStrategy[], selectedId: string | null): ChartLine[] {
+	const colored = all.slice(0, SERIES_COLORS.length);
+	const shown = selectedId === null ? colored : all.filter((s) => s.strategy_id === selectedId);
+	const lines: ChartLine[] = [];
+	for (const s of shown) {
+		const i = all.indexOf(s);
+		lines.push({
+			id: s.strategy_id,
+			label: s.name,
+			color: SERIES_COLORS[i] ?? EXTRA_COLOR,
+			dashed: false,
+			data: toDaily(s.points.map((p) => ({ ts_ms: p.ts_ms, v: p.return_pct })))
+		});
+	}
+	const bhBy = new Map<string, LabStrategy>();
+	for (const s of shown) {
+		const cur = bhBy.get(s.symbol);
+		if (!cur || s.start_ms < cur.start_ms) bhBy.set(s.symbol, s);
+	}
+	for (const [symbol, s] of bhBy) {
+		lines.push({
+			id: 'bh-' + symbol,
+			label: `Buy & hold ${symbol}` + (selectedId === null ? ` (since ${s.name} start)` : ''),
+			color: BH_COLOR,
+			dashed: true,
+			data: toDaily(s.points.map((p) => ({ ts_ms: p.ts_ms, v: p.bh_return_pct })))
+		});
+	}
+	return lines;
+}
+
+/** Markets the page subscribes to for the live-data age: running strategies' markets, else BTCUSDT 1d. */
+export function liveMarkets(
+	items: LabStrategy[]
+): { symbol: string; interval: LabStrategy['interval'] }[] {
+	const seen = new Set<string>();
+	const out: { symbol: string; interval: LabStrategy['interval'] }[] = [];
+	for (const s of items) {
+		if (s.state !== 'running') continue;
+		const k = s.symbol + '/' + s.interval;
+		if (seen.has(k)) continue;
+		seen.add(k);
+		out.push({ symbol: s.symbol, interval: s.interval });
+	}
+	return out.length ? out : [{ symbol: 'BTCUSDT', interval: '1d' }];
+}
