@@ -14,7 +14,11 @@ func (a *api) health(w http.ResponseWriter, _ *http.Request) {
 	if venue == "" {
 		venue = "testnet"
 	}
-	writeJSON(w, http.StatusOK, healthOut{Status: "ok", Engine: a.Status.Get(), Venue: venue})
+	out := healthOut{Status: "ok", Engine: a.Status.Get(), Venue: venue}
+	if venue == "mainnet" && !a.Cfg.MainnetCapQuote.IsZero() {
+		out.MainnetCapQuote = a.Cfg.MainnetCapQuote.String()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *api) status(w http.ResponseWriter, _ *http.Request) {

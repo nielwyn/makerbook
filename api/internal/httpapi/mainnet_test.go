@@ -69,6 +69,9 @@ func TestMainnetHealthAndStrategyRules(t *testing.T) {
 	if h.Venue != "mainnet" {
 		t.Fatalf("venue %q", h.Venue)
 	}
+	if h.MainnetCapQuote != "20" {
+		t.Fatalf("cap %q", h.MainnetCapQuote)
+	}
 	// Live DCA, live ETHUSDT and > 25 USDT are refused with friendly 400s.
 	body := e.api("POST", "/api/strategies", strings.Replace(strategyBody("dca-live"), `"interval"`, `"mode":"live","interval"`, 1), http.StatusBadRequest, nil)
 	if !strings.Contains(body, "only trend_vol") {
@@ -105,8 +108,8 @@ func TestTestnetHealthVenue(t *testing.T) {
 	e := newEnv(t)
 	var h healthOut
 	e.do("GET", "/api/health", "", "", http.StatusOK, &h)
-	if h.Venue != "testnet" {
-		t.Fatalf("venue %q", h.Venue)
+	if h.Venue != "testnet" || h.MainnetCapQuote != "" {
+		t.Fatalf("venue %q cap %q", h.Venue, h.MainnetCapQuote)
 	}
 	// Testnet keeps the old rules: a live DCA is fine.
 	e.api("POST", "/api/strategies", strings.Replace(strategyBody("dca-live"), `"interval"`, `"mode":"live","interval"`, 1), http.StatusCreated, nil)

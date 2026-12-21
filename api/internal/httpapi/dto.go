@@ -67,6 +67,9 @@ type healthOut struct {
 	// Venue is "testnet" or "mainnet" (C8 MAKERBOOK_VENUE); the UI shows the real-money banner on
 	// mainnet (approved 2026-12-20).
 	Venue string `json:"venue"`
+	// MainnetCapQuote is the real at-risk cap in USDT (decimal string); only set on mainnet
+	// (approved 2026-12-20, mainnet support).
+	MainnetCapQuote string `json:"mainnet_cap_quote,omitempty"`
 }
 
 // itemsOut is an unpaginated list.

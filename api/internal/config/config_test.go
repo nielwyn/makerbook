@@ -128,3 +128,28 @@ func TestVenueOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestMainnetCapQuote(t *testing.T) {
+	tests := []struct {
+		in, want string
+		bad      bool
+	}{
+		{"", "25", false}, {"20", "20", false}, {"25", "25", false}, {"12.5", "12.5", false},
+		{"0", "", true}, {"-1", "", true}, {"25.01", "", true}, {"abc", "", true},
+	}
+	for _, tt := range tests {
+		c, err := Load(env(map[string]string{
+			"MAKERBOOK_DATABASE_URL": "postgres://x", "MAKERBOOK_JWT_SECRET": testJWT, "MAKERBOOK_KEY_ENCRYPTION_KEY": testKEK,
+			"MAKERBOOK_MAINNET_MAX_AT_RISK_QUOTE": tt.in,
+		}))
+		if tt.bad {
+			if err == nil {
+				t.Fatalf("%q: want error", tt.in)
+			}
+			continue
+		}
+		if err != nil || c.MainnetCapQuote.String() != tt.want {
+			t.Fatalf("%q: cap %v err %v", tt.in, c.MainnetCapQuote, err)
+		}
+	}
+}
