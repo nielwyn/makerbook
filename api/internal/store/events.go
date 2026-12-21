@@ -173,8 +173,14 @@ func (s *Store) ApplyEvent(ctx context.Context, runID string, ev *enginepb.Engin
 	return kind, data, applied, nil
 }
 
-// engineRestarted is the state_message for strategies the engine no longer runs.
-const engineRestarted = "engine restarted"
+// EngineRestartedMessage is the state_message Reconcile gives strategies that were starting or
+// running when the engine stopped knowing them (an engine restart). It marks them as candidates for
+// auto-resume: an owner stop clears the message, an error keeps state=error.
+const EngineRestartedMessage = "engine restarted"
+
+// engineRestartedWhileStopping is the state_message for strategies that were being stopped when
+// the engine restarted: the owner wanted them stopped, so they are never auto-resumed.
+const engineRestartedWhileStopping = "engine restarted while stopping"
 
 // Reconcile applies a GetStatus snapshot (C4 rule 4): upsert positions and open orders, sync runtime
 // strategy states, stop DB-active strategies the engine does not know. DB-open orders missing from
@@ -225,7 +231,11 @@ func (s *Store) Reconcile(ctx context.Context, st *enginepb.GetStatusResponse) e
 				}
 			}
 		}
-		msg := engineRestarted
+		stopping := engineRestartedWhileStopping
+		if _, err := q.StopStoppingStrategiesExcept(ctx, db.StopStoppingStrategiesExceptParams{StateMessage: ptrText(&stopping), Keep: keep}); err != nil {
+			return fmt.Errorf("reconcile stop stopping strategies: %w", err)
+		}
+		msg := EngineRestartedMessage
 		if _, err := q.StopActiveStrategiesExcept(ctx, db.StopActiveStrategiesExceptParams{StateMessage: ptrText(&msg), Keep: keep}); err != nil {
 			return fmt.Errorf("reconcile stop strategies: %w", err)
 		}

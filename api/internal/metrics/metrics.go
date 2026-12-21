@@ -2,7 +2,8 @@
 // listener (MAKERBOOK_METRICS_LISTEN).
 //
 // Floats in this package are metric values (seconds, counts), never money. Labels are bounded:
-// route = ServeMux pattern (never the raw path), C1 event kinds, backtest statuses.
+// route = ServeMux pattern (never the raw path), C1 event kinds, backtest statuses,
+// auto-resume results.
 // Every method is safe on a nil *Metrics (no-op), so instrumented code needs no nil checks.
 package metrics
 
@@ -27,6 +28,7 @@ type Metrics struct {
 	streamReconnects prometheus.Counter
 	backtests        *prometheus.CounterVec
 	eventsPersisted  *prometheus.CounterVec
+	autoResume       *prometheus.CounterVec
 
 	engineConnected atomic.Pointer[func() bool]
 	wsClients       atomic.Pointer[func() int]
@@ -57,9 +59,13 @@ func New(reg prometheus.Registerer) *Metrics {
 			Name: "makerbook_api_events_persisted_total",
 			Help: "Engine events newly persisted, by kind.",
 		}, []string{"kind"}),
+		autoResume: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "makerbook_api_strategy_auto_resume_total",
+			Help: "Strategies considered for auto-resume after an engine restart, by result (started, skipped, failed).",
+		}, []string{"result"}),
 	}
 	reg.MustRegister(
-		m.httpRequests, m.httpDuration, m.streamReconnects, m.backtests, m.eventsPersisted,
+		m.httpRequests, m.httpDuration, m.streamReconnects, m.backtests, m.eventsPersisted, m.autoResume,
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "makerbook_api_engine_connected",
 			Help: "1 when the engine is reachable.",
@@ -123,6 +129,13 @@ func (m *Metrics) EventStreamReconnect() {
 func (m *Metrics) EventPersisted(kind string) {
 	if m != nil && kind != "" {
 		m.eventsPersisted.WithLabelValues(kind).Inc()
+	}
+}
+
+// AutoResume counts one strategy auto-resume outcome: started, skipped or failed.
+func (m *Metrics) AutoResume(result string) {
+	if m != nil && result != "" {
+		m.autoResume.WithLabelValues(result).Inc()
 	}
 }
 

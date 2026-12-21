@@ -20,6 +20,30 @@ type StatusTracker struct {
 	mu        sync.Mutex
 	st        dto.EngineStatus
 	onConnect []func()
+	onRestart []func(prevRun, run string)
+}
+
+// OnEngineRestart registers fn to run (in its own goroutine) after the event consumer reconciled
+// the store with a GetStatus snapshot of an engine run other than the one it was following
+// (prevRun "" = none known). By then strategies the new engine does not run are stopped in the DB.
+// Used to auto-resume strategies.
+func (t *StatusTracker) OnEngineRestart(fn func(prevRun, run string)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.onRestart = append(t.onRestart, fn)
+}
+
+// engineRestarted fires the OnEngineRestart hooks when run differs from prevRun.
+func (t *StatusTracker) engineRestarted(prevRun, run string) {
+	if run == "" || prevRun == run {
+		return
+	}
+	t.mu.Lock()
+	hooks := append([]func(string, string){}, t.onRestart...)
+	t.mu.Unlock()
+	for _, fn := range hooks {
+		go fn(prevRun, run)
+	}
 }
 
 // OnConnect registers fn to run (in its own goroutine) every time the engine becomes connected:

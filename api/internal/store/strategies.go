@@ -189,3 +189,36 @@ func (s *Store) ListActiveMarkets(ctx context.Context) ([]Market, error) {
 	}
 	return out, nil
 }
+
+// ListEngineRestartStopped returns every strategy (all users) that Reconcile stopped because the
+// engine restarted while it was starting or running (state stopped, state_message
+// EngineRestartedMessage), oldest first.
+func (s *Store) ListEngineRestartStopped(ctx context.Context) ([]Strategy, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	msg := EngineRestartedMessage
+	rows, err := s.q.ListStrategiesByStateMessage(ctx, db.ListStrategiesByStateMessageParams{State: "stopped", StateMessage: ptrText(&msg)})
+	if err != nil {
+		return nil, mapErr("list engine-restart stopped strategies", err)
+	}
+	out := make([]Strategy, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, strategyFromDB(r))
+	}
+	return out, nil
+}
+
+// ReplaceStrategyMessage sets state_message to newMessage only while the strategy is still in
+// state with state_message oldMessage (so a concurrent owner action is never overwritten).
+// Reports whether the row changed.
+func (s *Store) ReplaceStrategyMessage(ctx context.Context, id uuid.UUID, state, oldMessage, newMessage string) (bool, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	n, err := s.q.ReplaceStrategyMessage(ctx, db.ReplaceStrategyMessageParams{
+		ID: id, State: state, OldMessage: ptrText(&oldMessage), NewMessage: ptrText(&newMessage),
+	})
+	if err != nil {
+		return false, mapErr("replace strategy message", err)
+	}
+	return n > 0, nil
+}

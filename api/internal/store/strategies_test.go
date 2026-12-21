@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	"github.com/nielwyn/makerbook/api/internal/enginepb"
 )
 
 func TestStrategyCRUD(t *testing.T) {
@@ -107,5 +109,40 @@ func TestListActiveMarkets(t *testing.T) {
 	got, err = s.ListActiveMarkets(ctx)
 	if err != nil || len(got) != 1 || got[0] != (Market{Symbol: "BTCUSDT", Interval: "1h"}) {
 		t.Fatalf("running: %v %v", got, err)
+	}
+}
+
+// Reconcile marks only starting/running strategies as auto-resume candidates; a strategy being
+// stopped gets a different message. ReplaceStrategyMessage changes only a still-matching row.
+func TestEngineRestartStoppedCandidates(t *testing.T) {
+	s, pool := testDB(t)
+	ctx := context.Background()
+	user := seedUser(t, pool, "resume@example.com")
+	run := seedStrategy(t, s, user, "run")
+	stopping := seedStrategy(t, s, user, "stopping")
+	idle := seedStrategy(t, s, user, "idle")
+	for id, st := range map[uuid.UUID]string{run.ID: "running", stopping.ID: "stopping"} {
+		if _, err := s.SetStrategyState(ctx, id, st, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Reconcile(ctx, &enginepb.GetStatusResponse{EngineRunId: "r2"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListEngineRestartStopped(ctx)
+	if err != nil || len(got) != 1 || got[0].ID != run.ID {
+		t.Fatalf("candidates %+v %v", got, err)
+	}
+	if st, _ := s.GetStrategy(ctx, user, stopping.ID); st.State != "stopped" || st.StateMessage == nil || *st.StateMessage != engineRestartedWhileStopping {
+		t.Fatalf("stopping %+v", st)
+	}
+	if ok, err := s.ReplaceStrategyMessage(ctx, idle.ID, "stopped", EngineRestartedMessage, "x"); err != nil || ok {
+		t.Fatalf("idle replaced: %v %v", ok, err)
+	}
+	if ok, err := s.ReplaceStrategyMessage(ctx, run.ID, "stopped", EngineRestartedMessage, "x"); err != nil || !ok {
+		t.Fatalf("run not replaced: %v %v", ok, err)
+	}
+	if got, _ := s.ListEngineRestartStopped(ctx); len(got) != 0 {
+		t.Fatalf("still candidates %+v", got)
 	}
 }

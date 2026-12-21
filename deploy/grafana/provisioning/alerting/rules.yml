@@ -322,8 +322,49 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: 'The engine restarted (crash, host reboot or redeploy) while strategies were running. The API marked them stopped ("engine restarted"); they do NOT resume by themselves.'
-          description: 'Testnet orders may still be open with no bot watching them. Open the UI (http://localhost:3100): press HALT (cancels all open orders), then RESUME, then start the strategies again. If it was not a planned redeploy, check why: docker logs makerbook-staging-engine-1 --since 30m. RUNBOOK.md: Engine restarted.'
+          summary: 'The engine restarted (crash, host reboot or redeploy) while strategies were running. The API re-starts the ones you had not stopped (state message "auto-resumed after engine restart"), unless the system is halted; a separate alert fires if that fails.'
+          description: 'Testnet orders may still be open with no bot watching them. Open the UI (http://localhost:3100) > Strategies and check they are running again; start any that are not. If it was not a planned redeploy, check why: docker logs makerbook-staging-engine-1 --since 30m. RUNBOOK.md: Engine restarted.'
+      - uid: makerbook-auto-resume-failed
+        title: "Strategy auto-resume failed"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3600
+              to: 0
+            datasourceUid: makerbook-prometheus
+            model:
+              refId: A
+              expr: 'sum(increase(makerbook_api_strategy_auto_resume_total{result="failed"}[15m]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              expression: A
+              reducer: last
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: 'After an engine restart the API could not start again a strategy that was running (state message starts with "engine restarted; auto-resume failed").'
+          description: 'That strategy is stopped and will not retry by itself. Open the UI (http://localhost:3100) > Strategies, read its message (e.g. no credentials, engine unreachable, key not verified), fix the cause and press Start. API log: docker logs makerbook-staging-api-1 --since 30m | grep auto-resume.'
       - uid: makerbook-market-data-stale
         title: "Market data stale"
         condition: C
