@@ -1,5 +1,4 @@
 <script lang="ts">
-	import Skeleton from './Skeleton.svelte';
 	import {
 		ColorType,
 		createChart,
@@ -123,6 +122,10 @@
 			role="img"
 			aria-label="Return since start, percent, per strategy and buy-and-hold"
 		></div>
-		{#if !chart}<div class="absolute inset-0"><Skeleton {height} label="Loading chart" /></div>{/if}
+		{#if !chart}<div
+				class="absolute inset-0 flex items-center justify-center text-sm text-slate-500"
+			>
+				Loading…
+			</div>{/if}
 	</div>
 </div>

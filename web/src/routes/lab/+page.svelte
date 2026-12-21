@@ -2,8 +2,6 @@
 	import { resolve } from '$app/paths';
 	import { api } from '$lib/api';
 	import HealthStrip from '$lib/components/HealthStrip.svelte';
-	import Skeleton from '$lib/components/Skeleton.svelte';
-	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import LabChart from '$lib/components/LabChart.svelte';
 	import { fmtDecimal, fmtPct, fmtTime, signDecimal } from '$lib/format';
 	import {
@@ -118,7 +116,9 @@
 	{#if !summary && !error}
 		<div class="overflow-x-auto">
 			<table class="w-full text-sm">
-				<tbody><SkeletonRows cols={8} rows={5} /></tbody>
+				<tbody>
+					<tr><td colspan="8" class="py-3 text-center text-slate-500">Loading…</td></tr>
+				</tbody>
 			</table>
 		</div>
 	{:else if !summary}
@@ -256,7 +256,7 @@
 {#if !summary && !error}
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<h2 class="mb-2 font-semibold">Return since start</h2>
-		<Skeleton height={320} label="Loading chart" />
+		<p class="text-sm text-slate-500">Loading…</p>
 	</section>
 {:else if items.length > 0}
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">

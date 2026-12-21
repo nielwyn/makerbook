@@ -2,10 +2,9 @@
 	import { resolve } from '$app/paths';
 	import { api, ApiError } from '$lib/api';
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
-	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import StrategyForm from '$lib/components/StrategyForm.svelte';
 	import { fmtDecimal } from '$lib/format';
-	import { showSkeleton } from '$lib/loading';
+	import { showLoading } from '$lib/loading';
 	import { engine } from '$lib/state/engine.svelte';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import type { Strategy, StrategyIn } from '$lib/types';
@@ -269,8 +268,8 @@
 					</td>
 				</tr>
 			{:else}
-				{#if showSkeleton(loaded, error)}
-					<SkeletonRows cols={7} />
+				{#if showLoading(loaded, error)}
+					<tr><td colspan="7" class="py-3 text-center text-slate-500">Loading…</td></tr>
 				{:else if loaded}
 					<tr>
 						<td colspan="7" class="py-3 text-center text-slate-500">

@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import SkeletonRows from './SkeletonRows.svelte';
 	import { fmtDecimal, fmtQty, fmtTime } from '$lib/format';
 	import type { Order } from '$lib/types';
 
@@ -62,7 +61,11 @@
 					<td class="py-1">{o.mode}</td>
 				</tr>
 			{:else}
-				{#if loading}<SkeletonRows cols={showStrategy ? 10 : 9} />{:else}
+				{#if loading}<tr>
+						<td colspan={showStrategy ? 10 : 9} class="py-3 text-center text-slate-500">
+							Loading…
+						</td>
+					</tr>{:else}
 					<tr>
 						<td colspan={showStrategy ? 10 : 9} class="py-3 text-center text-slate-500">
 							No orders yet

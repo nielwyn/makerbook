@@ -1,5 +1,4 @@
 <script lang="ts">
-	import SkeletonRows from './SkeletonRows.svelte';
 	import { fmtDecimal, fmtQty, fmtTime } from '$lib/format';
 	import type { Fill } from '$lib/types';
 
@@ -44,7 +43,9 @@
 					<td class="py-1">{f.mode}</td>
 				</tr>
 			{:else}
-				{#if loading}<SkeletonRows cols={8} />{:else}
+				{#if loading}<tr>
+						<td colspan="8" class="py-3 text-center text-slate-500">Loading…</td>
+					</tr>{:else}
 					<tr><td colspan="8" class="py-3 text-center text-slate-500">No fills yet</td></tr>
 				{/if}
 			{/each}

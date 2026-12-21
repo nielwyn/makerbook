@@ -5,10 +5,9 @@
 	import FillsTable from '$lib/components/FillsTable.svelte';
 	import OrdersTable from '$lib/components/OrdersTable.svelte';
 	import Pagination from '$lib/components/Pagination.svelte';
-	import Skeleton from '$lib/components/Skeleton.svelte';
 	import PositionsTable from '$lib/components/PositionsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
-	import { showSkeleton } from '$lib/loading';
+	import { showLoading } from '$lib/loading';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import type { Fill, Order, Position, Strategy } from '$lib/types';
 
@@ -192,7 +191,7 @@
 	<section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<h2 class="mb-2 font-semibold">Holding</h2>
 		<PositionsTable
-			loading={showSkeleton(loaded, error)}
+			loading={showLoading(loaded, error)}
 			positions={position ? [position] : []}
 			strategyNames={{ [strategy.id]: strategy.name }}
 		/>
@@ -200,21 +199,15 @@
 
 	<section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<h2 class="mb-2 font-semibold">Orders</h2>
-		<OrdersTable {orders} showStrategy={false} loading={showSkeleton(loaded, error)} />
+		<OrdersTable {orders} showStrategy={false} loading={showLoading(loaded, error)} />
 		<Pagination hasMore={ordersNext !== null} loading={ordersLoading} onmore={moreOrders} />
 	</section>
 
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<h2 class="mb-2 font-semibold">Trades filled</h2>
-		<FillsTable {fills} loading={showSkeleton(loaded, error)} />
+		<FillsTable {fills} loading={showLoading(loaded, error)} />
 		<Pagination hasMore={fillsNext !== null} loading={fillsLoading} onmore={moreFills} />
 	</section>
 {:else if !error}
-	<div class="mb-4 grid gap-4 md:grid-cols-3">
-		{#each [0, 1, 2] as i (i)}
-			<div class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-				<Skeleton lines={5} label="Loading strategy" />
-			</div>
-		{/each}
-	</div>
+	<p class="text-sm text-slate-500">Loading…</p>
 {/if}

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import Skeleton from './Skeleton.svelte';
 	import {
 		AreaSeries,
 		ColorType,
@@ -66,5 +65,9 @@
 		role="img"
 		aria-label="Equity chart"
 	></div>
-	{#if !series}<div class="absolute inset-0"><Skeleton {height} label="Loading chart" /></div>{/if}
+	{#if !series}<div
+			class="absolute inset-0 flex items-center justify-center text-sm text-slate-500"
+		>
+			Loading…
+		</div>{/if}
 </div>
