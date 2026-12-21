@@ -186,8 +186,10 @@ func (c *consumer) reconcile(ctx context.Context) bool {
 		c.log.Error("reconcile: store", "err", err)
 		return false
 	}
+	prev := c.run
 	c.run, c.seq = st.GetEngineRunId(), st.GetLastSeq()
 	c.t.Set(StatusFromProto(st))
 	c.hub.Broadcast("engine_status", c.t.Get())
+	c.t.engineRestarted(prev, c.run)
 	return true
 }

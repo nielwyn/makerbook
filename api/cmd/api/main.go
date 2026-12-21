@@ -162,6 +162,12 @@ func run() error {
 			}
 		}()
 	}
+	deps := httpapi.Deps{
+		Store: s, Engine: engine, Hub: hub, Status: tracker, Markets: markets, Jobs: runner, Cfg: cfg, Log: log,
+		Metrics: m, Box: box, Pusher: pusher,
+	}
+	// After an engine restart, re-start the strategies that were running and the owner did not stop.
+	tracker.OnEngineRestart(httpapi.NewResumer(deps).Hook(ctx))
 	for _, fn := range []func(){
 		func() { _ = pusher.Push(ctx, uuid.Nil) },
 		func() { grpcclient.RunEventConsumer(ctx, engine, s, hub, tracker) },
@@ -176,10 +182,7 @@ func run() error {
 	srv := &http.Server{
 		Addr:              cfg.APIListen,
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler: httpapi.NewRouter(httpapi.Deps{
-			Store: s, Engine: engine, Hub: hub, Status: tracker, Markets: markets, Jobs: runner, Cfg: cfg, Log: log,
-			Metrics: m, Box: box, Pusher: pusher,
-		}),
+		Handler:           httpapi.NewRouter(deps),
 	}
 	errc := make(chan error, 1)
 	go func() {

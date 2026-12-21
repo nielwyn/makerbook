@@ -39,3 +39,15 @@ WHERE state IN ('starting', 'running', 'stopping') AND NOT (id = ANY (sqlc.arg(k
 SELECT DISTINCT symbol, interval FROM strategies
 WHERE state IN ('starting', 'running', 'stopping')
 ORDER BY symbol, interval;
+
+-- name: StopStoppingStrategiesExcept :execrows
+UPDATE strategies SET state = 'stopped', state_message = sqlc.arg(state_message), updated_at = now()
+WHERE state = 'stopping' AND NOT (id = ANY (sqlc.arg(keep)::uuid[]));
+
+-- name: ListStrategiesByStateMessage :many
+SELECT * FROM strategies WHERE state = sqlc.arg(state) AND state_message = sqlc.arg(state_message)
+ORDER BY created_at, id;
+
+-- name: ReplaceStrategyMessage :execrows
+UPDATE strategies SET state_message = sqlc.arg(new_message), updated_at = now()
+WHERE id = sqlc.arg(id) AND state = sqlc.arg(state) AND state_message = sqlc.arg(old_message);

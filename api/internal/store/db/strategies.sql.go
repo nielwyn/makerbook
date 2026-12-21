@@ -207,6 +207,76 @@ func (q *Queries) ListStrategies(ctx context.Context, userID uuid.UUID) ([]Strat
 	return items, nil
 }
 
+const listStrategiesByStateMessage = `-- name: ListStrategiesByStateMessage :many
+SELECT id, user_id, name, kind, symbol, interval, mode, params, risk_limits, initial_quote_balance, state, state_message, created_at, updated_at FROM strategies WHERE state = $1 AND state_message = $2
+ORDER BY created_at, id
+`
+
+type ListStrategiesByStateMessageParams struct {
+	State        string
+	StateMessage pgtype.Text
+}
+
+func (q *Queries) ListStrategiesByStateMessage(ctx context.Context, arg ListStrategiesByStateMessageParams) ([]Strategy, error) {
+	rows, err := q.db.Query(ctx, listStrategiesByStateMessage, arg.State, arg.StateMessage)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Strategy
+	for rows.Next() {
+		var i Strategy
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Name,
+			&i.Kind,
+			&i.Symbol,
+			&i.Interval,
+			&i.Mode,
+			&i.Params,
+			&i.RiskLimits,
+			&i.InitialQuoteBalance,
+			&i.State,
+			&i.StateMessage,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const replaceStrategyMessage = `-- name: ReplaceStrategyMessage :execrows
+UPDATE strategies SET state_message = $1, updated_at = now()
+WHERE id = $2 AND state = $3 AND state_message = $4
+`
+
+type ReplaceStrategyMessageParams struct {
+	NewMessage pgtype.Text
+	ID         uuid.UUID
+	State      string
+	OldMessage pgtype.Text
+}
+
+func (q *Queries) ReplaceStrategyMessage(ctx context.Context, arg ReplaceStrategyMessageParams) (int64, error) {
+	result, err := q.db.Exec(ctx, replaceStrategyMessage,
+		arg.NewMessage,
+		arg.ID,
+		arg.State,
+		arg.OldMessage,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setStrategyState = `-- name: SetStrategyState :one
 UPDATE strategies SET state = $2, state_message = $3, updated_at = now()
 WHERE id = $1
@@ -253,6 +323,24 @@ type StopActiveStrategiesExceptParams struct {
 
 func (q *Queries) StopActiveStrategiesExcept(ctx context.Context, arg StopActiveStrategiesExceptParams) (int64, error) {
 	result, err := q.db.Exec(ctx, stopActiveStrategiesExcept, arg.StateMessage, arg.Keep)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stopStoppingStrategiesExcept = `-- name: StopStoppingStrategiesExcept :execrows
+UPDATE strategies SET state = 'stopped', state_message = $1, updated_at = now()
+WHERE state = 'stopping' AND NOT (id = ANY ($2::uuid[]))
+`
+
+type StopStoppingStrategiesExceptParams struct {
+	StateMessage pgtype.Text
+	Keep         []uuid.UUID
+}
+
+func (q *Queries) StopStoppingStrategiesExcept(ctx context.Context, arg StopStoppingStrategiesExceptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stopStoppingStrategiesExcept, arg.StateMessage, arg.Keep)
 	if err != nil {
 		return 0, err
 	}

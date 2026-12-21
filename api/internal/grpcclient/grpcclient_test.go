@@ -678,3 +678,25 @@ func scrapeUntil(t *testing.T, reg *prometheus.Registry, want ...string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestOnEngineRestartFiresOnlyForANewRun(t *testing.T) {
+	tr := NewStatusTracker()
+	got := make(chan [2]string, 4)
+	tr.OnEngineRestart(func(prev, run string) { got <- [2]string{prev, run} })
+	tr.engineRestarted("a", "a")
+	tr.engineRestarted("a", "")
+	tr.engineRestarted("a", "b")
+	select {
+	case c := <-got:
+		if c != [2]string{"a", "b"} {
+			t.Fatalf("hook %v", c)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("hook not fired")
+	}
+	select {
+	case c := <-got:
+		t.Fatalf("extra hook %v", c)
+	case <-time.After(50 * time.Millisecond):
+	}
+}

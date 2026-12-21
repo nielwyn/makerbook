@@ -172,6 +172,39 @@ func (a *api) startRequest(ctx context.Context, st store.Strategy) (*enginepb.St
 	return req, nil
 }
 
+// startRefusal is a start gate refusing a start: 400 when badRequest, else 409.
+type startRefusal struct {
+	badRequest bool
+	msg        string
+}
+
+func (e *startRefusal) Error() string { return e.msg }
+
+// checkStart runs the API start gates shared by POST /strategies/{id}/start and auto-resume:
+// state stopped|error, engine not halted, and on mainnet the live kind/symbol/cap and
+// one-live-strategy rules. A refusal is a *startRefusal; other errors are store failures.
+func (a *api) checkStart(ctx context.Context, st store.Strategy) error {
+	if st.State != "stopped" && st.State != "error" {
+		return &startRefusal{msg: "strategy is " + st.State}
+	}
+	if a.Status.Get().Halted {
+		return &startRefusal{msg: "engine is halted"}
+	}
+	if a.Cfg.IsMainnet() && st.Mode == "live" {
+		if err := validateMainnet(st.Kind, st.Symbol, st.Mode, st.InitialQuoteBalance); err != nil {
+			return &startRefusal{badRequest: true, msg: err.Error()}
+		}
+		busy, err := a.liveStrategyActive(ctx, st.UserID, st.ID)
+		if err != nil {
+			return err
+		}
+		if busy {
+			return &startRefusal{msg: "mainnet (real money): another live strategy is already running (only one allowed)"}
+		}
+	}
+	return nil
+}
+
 func (a *api) startStrategy(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -182,28 +215,17 @@ func (a *api) startStrategy(w http.ResponseWriter, r *http.Request) {
 		storeError(w, a.Log, r, "strategy", "get strategy", err)
 		return
 	}
-	if st.State != "stopped" && st.State != "error" {
-		conflict(w, "strategy is "+st.State)
-		return
-	}
-	if a.Status.Get().Halted {
-		conflict(w, "engine is halted")
-		return
-	}
-	if a.Cfg.IsMainnet() && st.Mode == "live" {
-		if err := validateMainnet(st.Kind, st.Symbol, st.Mode, st.InitialQuoteBalance); err != nil {
-			badRequest(w, err.Error())
-			return
-		}
-		busy, err := a.liveStrategyActive(r.Context(), userID(r), st.ID)
-		if err != nil {
+	if err := a.checkStart(r.Context(), st); err != nil {
+		var ref *startRefusal
+		switch {
+		case !errors.As(err, &ref):
 			internal(w, a.Log, r, "list strategies", err)
-			return
+		case ref.badRequest:
+			badRequest(w, ref.msg)
+		default:
+			conflict(w, ref.msg)
 		}
-		if busy {
-			conflict(w, "mainnet (real money): another live strategy is already running (only one allowed)")
-			return
-		}
+		return
 	}
 	req, err := a.startRequest(r.Context(), st)
 	if err != nil {

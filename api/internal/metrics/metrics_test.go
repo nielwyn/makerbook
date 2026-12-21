@@ -93,6 +93,7 @@ func TestCountersAndSources(t *testing.T) {
 	m.EventPersisted("")
 	m.Backtest("done")
 	m.Backtest("running")
+	m.AutoResume("failed")
 	out = scrape(t, reg)
 	for _, want := range []string{
 		"makerbook_api_engine_connected 1",
@@ -102,6 +103,7 @@ func TestCountersAndSources(t *testing.T) {
 		`makerbook_api_events_persisted_total{kind="fill"} 2`,
 		`makerbook_api_backtests_total{status="done"} 1`,
 		`makerbook_api_backtests_total{status="running"} 1`,
+		`makerbook_api_strategy_auto_resume_total{result="failed"} 1`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
@@ -120,6 +122,7 @@ func TestNilMetricsIsNoop(t *testing.T) {
 	m.EventStreamReconnect()
 	m.EventPersisted("fill")
 	m.Backtest("done")
+	m.AutoResume("failed")
 	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	rec := httptest.NewRecorder()
 	m.HTTPMiddleware("GET /x", h).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/x", nil))
