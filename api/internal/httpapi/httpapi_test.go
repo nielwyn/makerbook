@@ -98,7 +98,7 @@ func newEnvVenue(t *testing.T, s *store.Store, f *testengine.Fake, e grpcclient.
 	t.Cleanup(func() { cancel(); <-done })
 	cfg := config.Config{
 		JWTSecret: []byte("0123456789abcdef0123456789abcdef"), CORSOrigin: "http://localhost:5173", DefaultMode: "paper",
-		Venue: venue, MainnetCapQuote: decimal.NewFromInt(20),
+		Venue: venue, MainnetCapQuote: decimal.NewFromInt(25),
 	}
 	reg := prometheus.NewRegistry()
 	h := NewRouter(Deps{

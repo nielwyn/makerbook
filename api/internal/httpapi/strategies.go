@@ -45,7 +45,7 @@ func (a *api) decodeStrategy(w http.ResponseWriter, r *http.Request) (store.Stra
 		return store.StrategyIn{}, false
 	}
 	if a.Cfg.IsMainnet() {
-		if err := validateMainnet(in.Kind, in.Symbol, in.Mode, in.InitialQuoteBalance); err != nil {
+		if err := validateMainnet(in.Kind, in.Symbol, in.Mode, in.InitialQuoteBalance, a.mainnetCap()); err != nil {
 			badRequest(w, err.Error())
 			return store.StrategyIn{}, false
 		}
@@ -191,7 +191,7 @@ func (a *api) checkStart(ctx context.Context, st store.Strategy) error {
 		return &startRefusal{msg: "engine is halted"}
 	}
 	if a.Cfg.IsMainnet() && st.Mode == "live" {
-		if err := validateMainnet(st.Kind, st.Symbol, st.Mode, st.InitialQuoteBalance); err != nil {
+		if err := validateMainnet(st.Kind, st.Symbol, st.Mode, st.InitialQuoteBalance, a.mainnetCap()); err != nil {
 			return &startRefusal{badRequest: true, msg: err.Error()}
 		}
 		busy, err := a.liveStrategyActive(ctx, st.UserID, st.ID)

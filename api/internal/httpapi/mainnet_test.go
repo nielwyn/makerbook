@@ -32,7 +32,7 @@ func TestValidateMainnet(t *testing.T) {
 		{"trend_vol", "BTCUSDT", "live", "1000", "at most 25 USDT"},
 	}
 	for _, tt := range tests {
-		err := validateMainnet(tt.kind, tt.symbol, tt.mode, d(tt.quote))
+		err := validateMainnet(tt.kind, tt.symbol, tt.mode, d(tt.quote), d("25"))
 		if tt.wantErr == "" {
 			if err != nil {
 				t.Errorf("%+v: %v", tt, err)
@@ -69,7 +69,7 @@ func TestMainnetHealthAndStrategyRules(t *testing.T) {
 	if h.Venue != "mainnet" {
 		t.Fatalf("venue %q", h.Venue)
 	}
-	if h.MainnetCapQuote != "20" {
+	if h.MainnetCapQuote != "25" {
 		t.Fatalf("cap %q", h.MainnetCapQuote)
 	}
 	// Live DCA, live ETHUSDT and > 25 USDT are refused with friendly 400s.
@@ -146,4 +146,20 @@ func TestMainnetCredentialRefusedIsNotKept(t *testing.T) {
 		t.Fatalf("got %d", len(list.Items))
 	}
 	noKeyMaterial(t, "logs", e.logs.String())
+}
+
+func TestValidateMainnetLoweredCap(t *testing.T) {
+	c := decimal.NewFromInt(20)
+	if err := validateMainnet("trend_vol", "BTCUSDT", "live", decimal.RequireFromString("20"), c); err != nil {
+		t.Fatal(err)
+	}
+	err := validateMainnet("trend_vol", "BTCUSDT", "live", decimal.RequireFromString("20.01"), c)
+	if err == nil || !strings.Contains(err.Error(), "at most 20 USDT") {
+		t.Fatalf("got %v", err)
+	}
+	a := &api{}
+	a.Cfg.MainnetCapQuote = c
+	if !a.mainnetCap().Equal(c) || !(&api{}).mainnetCap().Equal(decimal.NewFromInt(25)) {
+		t.Fatal("mainnetCap")
+	}
 }
