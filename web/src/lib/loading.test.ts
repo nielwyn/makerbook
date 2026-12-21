@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadPhase, showSkeleton } from './loading';
+import { loadPhase, showLoading } from './loading';
 
 describe('loadPhase', () => {
 	it('is loading until the first response', () => {
@@ -14,10 +14,10 @@ describe('loadPhase', () => {
 	});
 });
 
-describe('showSkeleton', () => {
+describe('showLoading', () => {
 	it('only before the first data and without an error', () => {
-		expect(showSkeleton(false, null)).toBe(true);
-		expect(showSkeleton(false, 'x')).toBe(false);
-		expect(showSkeleton(true, null)).toBe(false);
+		expect(showLoading(false, null)).toBe(true);
+		expect(showLoading(false, 'x')).toBe(false);
+		expect(showLoading(true, null)).toBe(false);
 	});
 });

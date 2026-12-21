@@ -5,7 +5,6 @@
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
 	import EquityChart from '$lib/components/EquityChart.svelte';
 	import FillsTable from '$lib/components/FillsTable.svelte';
-	import Skeleton from '$lib/components/Skeleton.svelte';
 	import MetricsTable from '$lib/components/MetricsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
@@ -165,7 +164,7 @@
 		{#if equity.length > 0}
 			<EquityChart points={equity} />
 		{:else if !detailLoaded && !active && !error && run.status === 'done'}
-			<Skeleton height={300} label="Loading equity" />
+			<p class="text-sm text-slate-500">Loading…</p>
 		{:else}
 			<p class="text-sm text-slate-400">
 				{active ? 'Available when the run finishes' : 'No equity data'}
@@ -178,7 +177,7 @@
 		<FillsTable {fills} loading={!detailLoaded && !active && !error} />
 	</section>
 {:else if !error}
-	<Skeleton lines={8} label="Loading backtest" />
+	<p class="text-sm text-slate-500">Loading…</p>
 {/if}
 
 <ConfirmModal

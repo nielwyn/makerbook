@@ -2,10 +2,9 @@
 	import { resolve } from '$app/paths';
 	import { api, ApiError } from '$lib/api';
 	import BacktestForm from '$lib/components/BacktestForm.svelte';
-	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import Pagination from '$lib/components/Pagination.svelte';
 	import { fmtPct, fmtTime } from '$lib/format';
-	import { showSkeleton } from '$lib/loading';
+	import { showLoading } from '$lib/loading';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import type { BacktestIn, BacktestRun, BacktestStatus } from '$lib/types';
 
@@ -181,8 +180,8 @@
 					</td>
 				</tr>
 			{:else}
-				{#if showSkeleton(loaded, error)}
-					<SkeletonRows cols={8} />
+				{#if showLoading(loaded, error)}
+					<tr><td colspan="8" class="py-3 text-center text-slate-500">Loading…</td></tr>
 				{:else if loaded}
 					<tr>
 						<td colspan="8" class="py-3 text-center text-slate-500">

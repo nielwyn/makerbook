@@ -2,11 +2,10 @@
 	import { api } from '$lib/api';
 	import { isCandleGap, mergeCandles } from '$lib/candles';
 	import CandleChart from '$lib/components/CandleChart.svelte';
-	import Skeleton from '$lib/components/Skeleton.svelte';
 	import FillsTable from '$lib/components/FillsTable.svelte';
 	import PositionsTable from '$lib/components/PositionsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
-	import { showSkeleton } from '$lib/loading';
+	import { showLoading } from '$lib/loading';
 	import { engine } from '$lib/state/engine.svelte';
 	import { onReconnected, onWs, subscribeMarket } from '$lib/state/events.svelte';
 	import {
@@ -172,7 +171,7 @@
 				</dd>
 			</dl>
 		{:else}
-			<Skeleton lines={4} label="Loading engine status" />
+			<p class="text-sm text-slate-500">Loading…</p>
 		{/if}
 	</section>
 
@@ -226,10 +225,10 @@
 
 <section class="mt-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 	<h2 class="mb-2 font-semibold">What you hold</h2>
-	<PositionsTable {positions} {strategyNames} loading={showSkeleton(accountLoaded, error)} />
+	<PositionsTable {positions} {strategyNames} loading={showLoading(accountLoaded, error)} />
 </section>
 
 <section class="mt-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 	<h2 class="mb-2 font-semibold">Recent fills</h2>
-	<FillsTable {fills} loading={showSkeleton(accountLoaded, error)} />
+	<FillsTable {fills} loading={showLoading(accountLoaded, error)} />
 </section>

@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { api, ApiError } from '$lib/api';
-	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
 	import { fmtTime } from '$lib/format';
 	import type { Credential } from '$lib/types';
@@ -168,7 +167,7 @@
 					</tr>
 				{:else}
 					{#if !loaded && !error}
-						<SkeletonRows cols={5} rows={2} />
+						<tr><td colspan="5" class="py-3 text-center text-slate-500">Loading…</td></tr>
 					{:else if loaded}
 						<tr>
 							<td colspan="5" class="py-3 text-center text-slate-500">No credentials yet</td>
