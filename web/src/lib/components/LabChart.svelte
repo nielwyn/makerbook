@@ -1,7 +1,15 @@
 <script lang="ts">
-	import { whenVisible } from '$lib/loading';
 	import Skeleton from './Skeleton.svelte';
-	import { type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
+	import {
+		ColorType,
+		createChart,
+		CrosshairMode,
+		LineSeries,
+		LineStyle,
+		type IChartApi,
+		type ISeriesApi,
+		type UTCTimestamp
+	} from 'lightweight-charts';
 	import type { ChartLine } from '$lib/lab';
 
 	interface Props {
@@ -15,16 +23,8 @@
 	/** Values under the crosshair, by line id (display only). */
 	let hover = $state<Record<string, number | undefined>>({});
 	let hoverTime = $state<number | null>(null);
-	type LC = typeof import('lightweight-charts');
-	let lc: LC | null = $state(null);
 	$effect(() => {
 		if (!el) return;
-		return whenVisible(el, () => void import('lightweight-charts').then((m) => (lc = m)));
-	});
-
-	$effect(() => {
-		if (!el || !lc) return;
-		const { createChart, ColorType, CrosshairMode } = lc;
 		const c = createChart(el, {
 			height,
 			autoSize: true,
@@ -43,8 +43,7 @@
 
 	$effect(() => {
 		const c = chart;
-		if (!c || !lc) return;
-		const { LineSeries, LineStyle } = lc;
+		if (!c) return;
 		const made: { id: string; s: ISeriesApi<'Line'> }[] = [];
 		for (const l of lines) {
 			const s = c.addSeries(LineSeries, {
