@@ -5,7 +5,6 @@
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
 	import EquityChart from '$lib/components/EquityChart.svelte';
 	import FillsTable from '$lib/components/FillsTable.svelte';
-	import Pagination from '$lib/components/Pagination.svelte';
 	import Skeleton from '$lib/components/Skeleton.svelte';
 	import MetricsTable from '$lib/components/MetricsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
@@ -20,9 +19,6 @@
 	let error = $state<string | null>(null);
 	/** Equity/fills fetched (they only exist once the run has finished). */
 	let detailLoaded = $state(false);
-	/** Fills are rendered in slices so a long run stays light. */
-	const FILLS_SLICE = 100;
-	let fillsShown = $state(FILLS_SLICE);
 	let cancelOpen = $state(false);
 	let cancelBusy = $state(false);
 	let cancelError = $state<string | null>(null);
@@ -179,8 +175,7 @@
 
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<h2 class="mb-2 font-semibold">Trades ({fills.length})</h2>
-		<FillsTable fills={fills.slice(0, fillsShown)} loading={!detailLoaded && !active && !error} />
-		<Pagination hasMore={fills.length > fillsShown} onmore={() => (fillsShown += FILLS_SLICE)} />
+		<FillsTable {fills} loading={!detailLoaded && !active && !error} />
 	</section>
 {:else if !error}
 	<Skeleton lines={8} label="Loading backtest" />

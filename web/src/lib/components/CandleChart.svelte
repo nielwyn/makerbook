@@ -1,7 +1,10 @@
 <script lang="ts">
-	import { whenVisible } from '$lib/loading';
 	import Skeleton from './Skeleton.svelte';
 	import {
+		CandlestickSeries,
+		ColorType,
+		createChart,
+		LineStyle,
 		type IChartApi,
 		type IPriceLine,
 		type ISeriesApi,
@@ -21,16 +24,8 @@
 	let series: ISeriesApi<'Candlestick'> | null = $state(null);
 	let bidLine: IPriceLine | null = null;
 	let askLine: IPriceLine | null = null;
-	type LC = typeof import('lightweight-charts');
-	let lc: LC | null = $state(null);
 	$effect(() => {
 		if (!el) return;
-		return whenVisible(el, () => void import('lightweight-charts').then((m) => (lc = m)));
-	});
-
-	$effect(() => {
-		if (!el || !lc) return;
-		const { createChart, ColorType, CandlestickSeries } = lc;
 		const c = createChart(el, {
 			height,
 			autoSize: true,
@@ -86,7 +81,7 @@
 			bidLine = s.createPriceLine({
 				price: bid,
 				color: '#22d3ee',
-				lineStyle: lc!.LineStyle.Dotted,
+				lineStyle: LineStyle.Dotted,
 				lineWidth: 1,
 				title: 'bid'
 			});
@@ -95,7 +90,7 @@
 			askLine = s.createPriceLine({
 				price: ask,
 				color: '#f472b6',
-				lineStyle: lc!.LineStyle.Dotted,
+				lineStyle: LineStyle.Dotted,
 				lineWidth: 1,
 				title: 'ask'
 			});

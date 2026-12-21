@@ -15,22 +15,3 @@ export function loadPhase(loaded: boolean, error: string | null): LoadPhase {
 export function showSkeleton(loaded: boolean, error: string | null): boolean {
 	return loadPhase(loaded, error) === 'loading';
 }
-
-/** Calls `cb` once when `el` first becomes visible (or right away without IntersectionObserver). */
-export function whenVisible(el: Element, cb: () => void): () => void {
-	if (typeof IntersectionObserver === 'undefined') {
-		cb();
-		return () => {};
-	}
-	const io = new IntersectionObserver(
-		(entries) => {
-			if (entries.some((e) => e.isIntersecting)) {
-				io.disconnect();
-				cb();
-			}
-		},
-		{ rootMargin: '200px' }
-	);
-	io.observe(el);
-	return () => io.disconnect();
-}

@@ -1,7 +1,12 @@
 <script lang="ts">
-	import { whenVisible } from '$lib/loading';
 	import Skeleton from './Skeleton.svelte';
-	import { type ISeriesApi, type UTCTimestamp } from 'lightweight-charts';
+	import {
+		AreaSeries,
+		ColorType,
+		createChart,
+		type ISeriesApi,
+		type UTCTimestamp
+	} from 'lightweight-charts';
 	import type { EquityPoint } from '$lib/types';
 
 	interface Props {
@@ -13,16 +18,8 @@
 	let el: HTMLDivElement | undefined = $state();
 	let series: ISeriesApi<'Area'> | null = $state(null);
 	let fitContent: (() => void) | null = null;
-	type LC = typeof import('lightweight-charts');
-	let lc: LC | null = $state(null);
 	$effect(() => {
 		if (!el) return;
-		return whenVisible(el, () => void import('lightweight-charts').then((m) => (lc = m)));
-	});
-
-	$effect(() => {
-		if (!el || !lc) return;
-		const { createChart, ColorType, AreaSeries } = lc;
 		const c = createChart(el, {
 			height,
 			autoSize: true,

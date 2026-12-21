@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadPhase, showSkeleton, whenVisible } from './loading';
+import { loadPhase, showSkeleton } from './loading';
 
 describe('loadPhase', () => {
 	it('is loading until the first response', () => {
@@ -19,14 +19,5 @@ describe('showSkeleton', () => {
 		expect(showSkeleton(false, null)).toBe(true);
 		expect(showSkeleton(false, 'x')).toBe(false);
 		expect(showSkeleton(true, null)).toBe(false);
-	});
-});
-
-describe('whenVisible', () => {
-	it('runs immediately without IntersectionObserver', () => {
-		let n = 0;
-		const stop = whenVisible({} as Element, () => n++);
-		expect(n).toBe(1);
-		stop();
 	});
 });
