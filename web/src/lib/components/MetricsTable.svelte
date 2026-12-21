@@ -8,16 +8,16 @@
 	let { metrics }: Props = $props();
 
 	const rows = $derived<[string, string][]>([
-		['Initial equity', fmtDecimal(metrics.initial_equity, 2)],
-		['Final equity', fmtDecimal(metrics.final_equity, 2)],
-		['Total return', fmtPct(metrics.total_return_pct)],
-		['Buy & hold return', fmtPct(metrics.buy_hold_return_pct)],
-		['Max drawdown', fmtPct(metrics.max_drawdown_pct)],
-		['Sharpe ratio', fmtDecimal(metrics.sharpe_ratio, 2)],
+		['Starting balance', fmtDecimal(metrics.initial_equity, 2)],
+		['Final balance', fmtDecimal(metrics.final_equity, 2)],
+		['Strategy return', fmtPct(metrics.total_return_pct)],
+		['Just holding the coin', fmtPct(metrics.buy_hold_return_pct)],
+		['Worst drop from a peak', fmtPct(metrics.max_drawdown_pct)],
+		['Return vs. risk (Sharpe)', fmtDecimal(metrics.sharpe_ratio, 2)],
 		['Trades', String(metrics.num_trades)],
-		['Win rate', fmtPct(metrics.win_rate_pct)],
-		['Fees paid', fmtDecimal(metrics.fees_paid, 4)],
-		['Exposure', fmtPct(metrics.exposure_pct)]
+		['Winning trades', fmtPct(metrics.win_rate_pct)],
+		['Fees paid', fmtDecimal(metrics.fees_paid, 2)],
+		['Time holding the coin', fmtPct(metrics.exposure_pct)]
 	]);
 </script>
 

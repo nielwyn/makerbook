@@ -2,14 +2,16 @@
 	import { resolve } from '$app/paths';
 	import { api, ApiError } from '$lib/api';
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
+	import SkeletonRows from '$lib/components/SkeletonRows.svelte';
 	import StrategyForm from '$lib/components/StrategyForm.svelte';
 	import { fmtDecimal } from '$lib/format';
+	import { showSkeleton } from '$lib/loading';
 	import { engine } from '$lib/state/engine.svelte';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import type { Strategy, StrategyIn } from '$lib/types';
 
 	let strategies = $state<Strategy[]>([]);
-	let loading = $state(true);
+	let loaded = $state(false);
 	let error = $state<string | null>(null);
 	let creating = $state(false);
 	let editing = $state<Strategy | null>(null);
@@ -32,10 +34,9 @@
 		try {
 			strategies = await api.strategies.list();
 			error = null;
+			loaded = true;
 		} catch (e) {
 			error = msg(e);
-		} finally {
-			loading = false;
 		}
 	}
 
@@ -178,12 +179,13 @@
 		<thead class="text-left text-xs text-slate-400 uppercase">
 			<tr>
 				<th class="py-1 pr-3">Name</th>
-				<th class="py-1 pr-3">Kind</th>
-				<th class="py-1 pr-3">Symbol</th>
-				<th class="py-1 pr-3">Interval</th>
-				<th class="py-1 pr-3">Mode</th>
-				<th class="py-1 pr-3 text-right">Initial quote</th>
-				<th class="py-1 pr-3">State</th>
+				<th class="py-1 pr-3">Type</th>
+				<th class="py-1 pr-3">Market</th>
+				<th class="py-1 pr-3" title="Paper = practice with pretend money; live = real money">
+					Mode
+				</th>
+				<th class="py-1 pr-3 text-right">Starting balance (USDT)</th>
+				<th class="py-1 pr-3">Status</th>
 				<th class="py-1">Actions</th>
 			</tr>
 		</thead>
@@ -199,8 +201,7 @@
 						</a>
 					</td>
 					<td class="py-1.5 pr-3">{s.kind}</td>
-					<td class="py-1.5 pr-3">{s.symbol}</td>
-					<td class="py-1.5 pr-3">{s.interval}</td>
+					<td class="py-1.5 pr-3 whitespace-nowrap">{s.symbol} · {s.interval}</td>
 					<td class="py-1.5 pr-3 {s.mode === 'live' ? 'text-amber-400' : ''}">{s.mode}</td>
 					<td class="py-1.5 pr-3 text-right font-mono">{fmtDecimal(s.initial_quote_balance, 2)}</td>
 					<td class="py-1.5 pr-3" title={s.state_message ?? undefined}>
@@ -268,11 +269,15 @@
 					</td>
 				</tr>
 			{:else}
-				<tr>
-					<td colspan="8" class="py-3 text-center text-slate-500">
-						{loading ? 'Loading…' : 'No strategies yet'}
-					</td>
-				</tr>
+				{#if showSkeleton(loaded, error)}
+					<SkeletonRows cols={7} />
+				{:else if loaded}
+					<tr>
+						<td colspan="7" class="py-3 text-center text-slate-500">
+							No strategies yet. Click "New strategy" to add one.
+						</td>
+					</tr>
+				{/if}
 			{/each}
 		</tbody>
 	</table>

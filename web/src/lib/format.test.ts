@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { cmpDecimal, fmtDecimal, fmtPct, fmtTime, parseDecimal, signDecimal } from './format';
+import {
+	cmpDecimal,
+	fmtDecimal,
+	fmtPct,
+	fmtQty,
+	fmtTime,
+	parseDecimal,
+	signDecimal
+} from './format';
 
 describe('fmtDecimal', () => {
 	it.each([
@@ -97,5 +105,15 @@ describe('parseDecimal / signDecimal', () => {
 		expect(signDecimal('-0.1')).toBe(-1);
 		expect(signDecimal('0.000')).toBe(0);
 		expect(signDecimal('5')).toBe(1);
+	});
+});
+
+describe('fmtQty', () => {
+	it('trims trailing zeros up to 8 decimals', () => {
+		expect(fmtQty('0.01500000')).toBe('0.015');
+		expect(fmtQty('2.00000000')).toBe('2');
+		expect(fmtQty('0.123456789')).toBe('0.12345679');
+		expect(fmtQty('1234.5')).toBe('1,234.5');
+		expect(fmtQty('abc')).toBe('abc');
 	});
 });

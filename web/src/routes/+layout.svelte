@@ -83,7 +83,7 @@
 				makerbook
 			</a>
 			{#if authed}
-				<nav class="flex gap-1 text-sm" aria-label="Main">
+				<nav class="flex max-w-full flex-wrap gap-1 text-sm" aria-label="Main">
 					{#each NAV as item (item.href)}
 						<a
 							href={resolve(item.href)}

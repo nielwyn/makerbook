@@ -5,6 +5,8 @@
 	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
 	import EquityChart from '$lib/components/EquityChart.svelte';
 	import FillsTable from '$lib/components/FillsTable.svelte';
+	import Pagination from '$lib/components/Pagination.svelte';
+	import Skeleton from '$lib/components/Skeleton.svelte';
 	import MetricsTable from '$lib/components/MetricsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
@@ -16,6 +18,11 @@
 	let equity = $state<EquityPoint[]>([]);
 	let fills = $state<Fill[]>([]);
 	let error = $state<string | null>(null);
+	/** Equity/fills fetched (they only exist once the run has finished). */
+	let detailLoaded = $state(false);
+	/** Fills are rendered in slices so a long run stays light. */
+	const FILLS_SLICE = 100;
+	let fillsShown = $state(FILLS_SLICE);
 	let cancelOpen = $state(false);
 	let cancelBusy = $state(false);
 	let cancelError = $state<string | null>(null);
@@ -44,6 +51,7 @@
 				const [e, f] = await Promise.all([api.backtests.equity(rid), api.backtests.fills(rid)]);
 				equity = e;
 				fills = f;
+				detailLoaded = true;
 			}
 			error = null;
 		} catch (e) {
@@ -110,7 +118,7 @@
 
 	<section class="mb-4 grid gap-4 md:grid-cols-2">
 		<div class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-			<h2 class="mb-2 font-semibold">Run</h2>
+			<h2 class="mb-2 font-semibold">Test setup</h2>
 			<dl class="grid grid-cols-2 gap-y-1 text-sm">
 				<dt class="text-slate-400">Status</dt>
 				<dd>{run.status}</dd>
@@ -118,13 +126,15 @@
 					<dt class="text-slate-400">Error</dt>
 					<dd class="text-red-400">{run.error}</dd>
 				{/if}
-				<dt class="text-slate-400">Range (UTC)</dt>
+				<dt class="text-slate-400">Period (UTC)</dt>
 				<dd class="text-xs">{fmtTime(run.start_ms)} → {fmtTime(run.end_ms)}</dd>
-				<dt class="text-slate-400">Initial quote</dt>
-				<dd class="font-mono">{fmtDecimal(run.initial_quote, 2)}</dd>
-				<dt class="text-slate-400">Fees maker / taker</dt>
+				<dt class="text-slate-400">Starting balance</dt>
+				<dd class="font-mono">{fmtDecimal(run.initial_quote, 2)} USDT</dd>
+				<dt class="text-slate-400" title="Maker = order waits in the book, taker = matches at once">
+					Fees maker / taker
+				</dt>
 				<dd class="font-mono">{run.fee_maker_bps} / {run.fee_taker_bps} bps</dd>
-				<dt class="text-slate-400">Slippage</dt>
+				<dt class="text-slate-400" title="Assumed price drift between order and fill">Slippage</dt>
 				<dd class="font-mono">{run.slippage_bps} bps</dd>
 				<dt class="text-slate-400">Progress</dt>
 				<dd>
@@ -140,14 +150,12 @@
 					</div>
 					<span class="text-xs text-slate-400">{run.processed_candles}/{run.total_candles}</span>
 				</dd>
-				<dt class="text-slate-400">Created</dt>
-				<dd class="text-xs">{fmtTime(run.created_ms)}</dd>
 				<dt class="text-slate-400">Finished</dt>
 				<dd class="text-xs">{run.finished_ms !== null ? fmtTime(run.finished_ms) : '—'}</dd>
 			</dl>
 		</div>
 		<div class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-			<h2 class="mb-2 font-semibold">Metrics</h2>
+			<h2 class="mb-2 font-semibold">Results</h2>
 			{#if run.metrics}
 				<MetricsTable metrics={run.metrics} />
 			{:else}
@@ -157,9 +165,11 @@
 	</section>
 
 	<section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
-		<h2 class="mb-2 font-semibold">Equity</h2>
+		<h2 class="mb-2 font-semibold">Account value over time</h2>
 		{#if equity.length > 0}
 			<EquityChart points={equity} />
+		{:else if !detailLoaded && !active && !error && run.status === 'done'}
+			<Skeleton height={300} label="Loading equity" />
 		{:else}
 			<p class="text-sm text-slate-400">
 				{active ? 'Available when the run finishes' : 'No equity data'}
@@ -168,11 +178,12 @@
 	</section>
 
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-		<h2 class="mb-2 font-semibold">Fills ({fills.length})</h2>
-		<FillsTable {fills} />
+		<h2 class="mb-2 font-semibold">Trades ({fills.length})</h2>
+		<FillsTable fills={fills.slice(0, fillsShown)} loading={!detailLoaded && !active && !error} />
+		<Pagination hasMore={fills.length > fillsShown} onmore={() => (fillsShown += FILLS_SLICE)} />
 	</section>
 {:else if !error}
-	<p class="text-slate-400">Loading…</p>
+	<Skeleton lines={8} label="Loading backtest" />
 {/if}
 
 <ConfirmModal

@@ -5,12 +5,37 @@
 	import FillsTable from '$lib/components/FillsTable.svelte';
 	import OrdersTable from '$lib/components/OrdersTable.svelte';
 	import Pagination from '$lib/components/Pagination.svelte';
+	import Skeleton from '$lib/components/Skeleton.svelte';
 	import PositionsTable from '$lib/components/PositionsTable.svelte';
 	import { fmtDecimal, fmtTime } from '$lib/format';
+	import { showSkeleton } from '$lib/loading';
 	import { onReconnected, onWs } from '$lib/state/events.svelte';
 	import type { Fill, Order, Position, Strategy } from '$lib/types';
 
 	const PAGE = 50;
+	// Plain-language names for the stored field names (display only).
+	const PARAM_LABELS: Record<string, string> = {
+		quote_amount: 'Amount per buy (USDT)',
+		every_n_candles: 'Buy every (candles)',
+		max_buys: 'Max number of buys',
+		limit_offset_bps: 'Price offset (basis points)',
+		fast_period: 'Fast average length',
+		slow_period: 'Slow average length',
+		rsi_period: 'RSI length',
+		rsi_buy_max: 'Buy only if RSI below',
+		rsi_sell_min: 'Sell only if RSI above',
+		sma_period: 'Trend length (days)',
+		target_vol: 'Target yearly swing',
+		vol_lookback: 'Swing look-back (days)',
+		band: 'Dead zone around trend'
+	};
+	const RISK_LABELS: Record<string, string> = {
+		max_order_quote: 'Max per order (USDT)',
+		max_position_quote: 'Max total held (USDT)',
+		max_daily_loss_quote: 'Max loss per day (USDT)',
+		max_drawdown_pct: 'Max drop before pausing (%)',
+		max_open_orders: 'Max open orders'
+	};
 	const id = $derived(page.params.id ?? '');
 
 	let strategy = $state<Strategy | null>(null);
@@ -22,6 +47,7 @@
 	let fillsNext = $state<string | null>(null);
 	let fillsLoading = $state(false);
 	let error = $state<string | null>(null);
+	let loaded = $state(false);
 
 	function msg(e: unknown): string {
 		return e instanceof ApiError || e instanceof Error ? e.message : 'request failed';
@@ -43,6 +69,7 @@
 			fills = f.items;
 			fillsNext = f.next_cursor;
 			error = null;
+			loaded = true;
 		} catch (e) {
 			error = msg(e);
 		}
@@ -128,34 +155,34 @@
 					<dt class="text-slate-400">Message</dt>
 					<dd>{strategy.state_message}</dd>
 				{/if}
-				<dt class="text-slate-400">Kind</dt>
+				<dt class="text-slate-400">Type</dt>
 				<dd>{strategy.kind}</dd>
 				<dt class="text-slate-400">Market</dt>
 				<dd>{strategy.symbol} {strategy.interval}</dd>
-				<dt class="text-slate-400">Mode</dt>
+				<dt class="text-slate-400" title="Paper = practice with pretend money; live = real money">
+					Mode
+				</dt>
 				<dd class={strategy.mode === 'live' ? 'text-amber-400' : ''}>{strategy.mode}</dd>
-				<dt class="text-slate-400">Initial quote</dt>
-				<dd class="font-mono">{fmtDecimal(strategy.initial_quote_balance, 2)}</dd>
+				<dt class="text-slate-400">Starting balance</dt>
+				<dd class="font-mono">{fmtDecimal(strategy.initial_quote_balance, 2)} USDT</dd>
 				<dt class="text-slate-400">Created</dt>
 				<dd class="text-xs">{fmtTime(strategy.created_ms)}</dd>
-				<dt class="text-slate-400">Updated</dt>
-				<dd class="text-xs">{fmtTime(strategy.updated_ms)}</dd>
 			</dl>
 		</div>
 		<div class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-			<h2 class="mb-2 font-semibold">Parameters</h2>
+			<h2 class="mb-2 font-semibold">Settings</h2>
 			<dl class="grid grid-cols-2 gap-y-1 text-sm">
 				{#each Object.entries(strategy.params) as [k, v] (k)}
-					<dt class="text-slate-400">{k}</dt>
+					<dt class="text-slate-400">{PARAM_LABELS[k] ?? k}</dt>
 					<dd class="font-mono">{v === null ? '—' : String(v)}</dd>
 				{/each}
 			</dl>
 		</div>
 		<div class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-			<h2 class="mb-2 font-semibold">Risk limits</h2>
+			<h2 class="mb-2 font-semibold">Safety limits</h2>
 			<dl class="grid grid-cols-2 gap-y-1 text-sm">
 				{#each Object.entries(strategy.risk_limits) as [k, v] (k)}
-					<dt class="text-slate-400">{k}</dt>
+					<dt class="text-slate-400">{RISK_LABELS[k] ?? k}</dt>
 					<dd class="font-mono">{String(v)}</dd>
 				{/each}
 			</dl>
@@ -163,8 +190,9 @@
 	</section>
 
 	<section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
-		<h2 class="mb-2 font-semibold">Position</h2>
+		<h2 class="mb-2 font-semibold">Holding</h2>
 		<PositionsTable
+			loading={showSkeleton(loaded, error)}
 			positions={position ? [position] : []}
 			strategyNames={{ [strategy.id]: strategy.name }}
 		/>
@@ -172,15 +200,21 @@
 
 	<section class="mb-4 rounded-lg border border-slate-800 bg-slate-900 p-4">
 		<h2 class="mb-2 font-semibold">Orders</h2>
-		<OrdersTable {orders} showStrategy={false} />
+		<OrdersTable {orders} showStrategy={false} loading={showSkeleton(loaded, error)} />
 		<Pagination hasMore={ordersNext !== null} loading={ordersLoading} onmore={moreOrders} />
 	</section>
 
 	<section class="rounded-lg border border-slate-800 bg-slate-900 p-4">
-		<h2 class="mb-2 font-semibold">Fills</h2>
-		<FillsTable {fills} />
+		<h2 class="mb-2 font-semibold">Trades filled</h2>
+		<FillsTable {fills} loading={showSkeleton(loaded, error)} />
 		<Pagination hasMore={fillsNext !== null} loading={fillsLoading} onmore={moreFills} />
 	</section>
 {:else if !error}
-	<p class="text-slate-400">Loading…</p>
+	<div class="mb-4 grid gap-4 md:grid-cols-3">
+		{#each [0, 1, 2] as i (i)}
+			<div class="rounded-lg border border-slate-800 bg-slate-900 p-4">
+				<Skeleton lines={5} label="Loading strategy" />
+			</div>
+		{/each}
+	</div>
 {/if}

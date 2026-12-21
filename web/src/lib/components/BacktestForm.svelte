@@ -170,19 +170,19 @@
 <form class="space-y-4" onsubmit={submit} novalidate>
 	<div class="grid grid-cols-2 gap-3 md:grid-cols-5">
 		<div>
-			<label class={labelCls} for={fid('kind')}>Kind</label>
+			<label class={labelCls} for={fid('kind')}>Strategy type</label>
 			<select id={fid('kind')} class={inputCls} bind:value={kind}>
 				{#each STRATEGY_KINDS as k (k)}<option value={k}>{k}</option>{/each}
 			</select>
 		</div>
 		<div>
-			<label class={labelCls} for={fid('symbol')}>Symbol</label>
+			<label class={labelCls} for={fid('symbol')}>Market</label>
 			<select id={fid('symbol')} class={inputCls} bind:value={symbol}>
 				{#each SYMBOLS as s (s)}<option value={s}>{s}</option>{/each}
 			</select>
 		</div>
 		<div>
-			<label class={labelCls} for={fid('interval')}>Interval</label>
+			<label class={labelCls} for={fid('interval')}>Candle size</label>
 			<select id={fid('interval')} class={inputCls} bind:value={interval}>
 				{#each INTERVALS as i (i)}<option value={i}>{i}</option>{/each}
 			</select>
@@ -200,11 +200,11 @@
 	</div>
 
 	<fieldset class="rounded border border-slate-800 p-3">
-		<legend class="px-1 text-xs text-slate-400">Parameters ({kind})</legend>
+		<legend class="px-1 text-xs text-slate-400">Settings ({kind})</legend>
 		{#if kind === 'dca'}
 			<div class="grid grid-cols-2 gap-3 md:grid-cols-4">
 				<div>
-					<label class={labelCls} for={fid('dca-qa')}>quote_amount</label>
+					<label class={labelCls} for={fid('dca-qa')}>Amount per buy (USDT)</label>
 					<input
 						id={fid('dca-qa')}
 						class={inputCls}
@@ -214,7 +214,7 @@
 					{@render err('params.quote_amount')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('dca-n')}>every_n_candles</label>
+					<label class={labelCls} for={fid('dca-n')}>Buy every (candles)</label>
 					<input
 						id={fid('dca-n')}
 						class={inputCls}
@@ -226,7 +226,7 @@
 					{@render err('params.every_n_candles')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('dca-max')}>max_buys (empty = no cap)</label>
+					<label class={labelCls} for={fid('dca-max')}>Max number of buys (blank = no limit)</label>
 					<input
 						id={fid('dca-max')}
 						class={inputCls}
@@ -236,7 +236,7 @@
 					{@render err('params.max_buys')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('dca-off')}>limit_offset_bps</label>
+					<label class={labelCls} for={fid('dca-off')}>Price offset (basis points, 100 = 1%)</label>
 					<input
 						id={fid('dca-off')}
 						class={inputCls}
@@ -249,7 +249,7 @@
 		{:else if kind === 'ema_cross_rsi'}
 			<div class="grid grid-cols-2 gap-3 md:grid-cols-6">
 				<div>
-					<label class={labelCls} for={fid('ema-f')}>fast_period</label>
+					<label class={labelCls} for={fid('ema-f')}>Fast average length (candles)</label>
 					<input
 						id={fid('ema-f')}
 						class={inputCls}
@@ -261,7 +261,7 @@
 					{@render err('params.fast_period')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('ema-s')}>slow_period</label>
+					<label class={labelCls} for={fid('ema-s')}>Slow average length (candles)</label>
 					<input
 						id={fid('ema-s')}
 						class={inputCls}
@@ -273,7 +273,7 @@
 					{@render err('params.slow_period')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('ema-r')}>rsi_period</label>
+					<label class={labelCls} for={fid('ema-r')}>RSI length (candles)</label>
 					<input
 						id={fid('ema-r')}
 						class={inputCls}
@@ -285,7 +285,7 @@
 					{@render err('params.rsi_period')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('ema-b')}>rsi_buy_max</label>
+					<label class={labelCls} for={fid('ema-b')}>Buy only if RSI below</label>
 					<input
 						id={fid('ema-b')}
 						class={inputCls}
@@ -295,7 +295,7 @@
 					{@render err('params.rsi_buy_max')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('ema-sm')}>rsi_sell_min</label>
+					<label class={labelCls} for={fid('ema-sm')}>Sell only if RSI above</label>
 					<input
 						id={fid('ema-sm')}
 						class={inputCls}
@@ -305,7 +305,7 @@
 					{@render err('params.rsi_sell_min')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('ema-qa')}>quote_amount</label>
+					<label class={labelCls} for={fid('ema-qa')}>Amount per buy (USDT)</label>
 					<input
 						id={fid('ema-qa')}
 						class={inputCls}
@@ -317,12 +317,12 @@
 			</div>
 		{:else if kind === 'trend_vol'}
 			<p class="mb-2 text-xs text-slate-400">
-				Long when close &gt; SMA, sized to target volatility; rebalances with market orders.
-				Researched on interval 1d.
+				Holds the coin while the price is above its average, and less of it when the market is wild.
+				Designed for 1d candles.
 			</p>
 			<div class="grid grid-cols-2 gap-3 md:grid-cols-4">
 				<div>
-					<label class={labelCls} for={fid('tv-n')}>sma_period</label>
+					<label class={labelCls} for={fid('tv-n')}>Trend length (days)</label>
 					<input
 						id={fid('tv-n')}
 						class={inputCls}
@@ -335,7 +335,7 @@
 					{@render err('params.sma_period')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('tv-tv')}>target_vol (0.4 = 40%/yr)</label>
+					<label class={labelCls} for={fid('tv-tv')}>Target yearly swing (0.4 = 40%)</label>
 					<input
 						id={fid('tv-tv')}
 						class={inputCls}
@@ -345,7 +345,7 @@
 					{@render err('params.target_vol')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('tv-vlb')}>vol_lookback</label>
+					<label class={labelCls} for={fid('tv-vlb')}>Swing look-back (days)</label>
 					<input
 						id={fid('tv-vlb')}
 						class={inputCls}
@@ -358,23 +358,23 @@
 					{@render err('params.vol_lookback')}
 				</div>
 				<div>
-					<label class={labelCls} for={fid('tv-b')}>band</label>
+					<label class={labelCls} for={fid('tv-b')}>Dead zone around trend (0.1 = 10%)</label>
 					<input id={fid('tv-b')} class={inputCls} inputmode="decimal" bind:value={tv.band} />
 					{@render err('params.band')}
 				</div>
 			</div>
 		{:else}
-			<label class={labelCls} for={fid('ml')}>params (JSON object)</label>
+			<label class={labelCls} for={fid('ml')}>Settings (JSON)</label>
 			<textarea id={fid('ml')} class="{inputCls} font-mono" rows="4" bind:value={mlText}></textarea>
 			{@render err('params.json')}
 		{/if}
 	</fieldset>
 
 	<fieldset class="rounded border border-slate-800 p-3">
-		<legend class="px-1 text-xs text-slate-400">Risk limits</legend>
+		<legend class="px-1 text-xs text-slate-400">Safety limits</legend>
 		<div class="grid grid-cols-2 gap-3 md:grid-cols-5">
 			<div>
-				<label class={labelCls} for={fid('r-oq')}>max_order_quote</label>
+				<label class={labelCls} for={fid('r-oq')}>Max per order (USDT)</label>
 				<input
 					id={fid('r-oq')}
 					class={inputCls}
@@ -384,7 +384,7 @@
 				{@render err('risk_limits.max_order_quote')}
 			</div>
 			<div>
-				<label class={labelCls} for={fid('r-pq')}>max_position_quote</label>
+				<label class={labelCls} for={fid('r-pq')}>Max total held (USDT)</label>
 				<input
 					id={fid('r-pq')}
 					class={inputCls}
@@ -394,7 +394,7 @@
 				{@render err('risk_limits.max_position_quote')}
 			</div>
 			<div>
-				<label class={labelCls} for={fid('r-dl')}>max_daily_loss_quote</label>
+				<label class={labelCls} for={fid('r-dl')}>Max loss per day (USDT)</label>
 				<input
 					id={fid('r-dl')}
 					class={inputCls}
@@ -404,7 +404,7 @@
 				{@render err('risk_limits.max_daily_loss_quote')}
 			</div>
 			<div>
-				<label class={labelCls} for={fid('r-dd')}>max_drawdown_pct</label>
+				<label class={labelCls} for={fid('r-dd')}>Max drop before pausing (%)</label>
 				<input
 					id={fid('r-dd')}
 					class={inputCls}
@@ -414,7 +414,7 @@
 				{@render err('risk_limits.max_drawdown_pct')}
 			</div>
 			<div>
-				<label class={labelCls} for={fid('r-oo')}>max_open_orders</label>
+				<label class={labelCls} for={fid('r-oo')}>Max open orders</label>
 				<input
 					id={fid('r-oo')}
 					class={inputCls}
@@ -430,22 +430,22 @@
 
 	<div class="grid grid-cols-2 gap-3 md:grid-cols-4">
 		<div>
-			<label class={labelCls} for={fid('iq')}>initial_quote</label>
+			<label class={labelCls} for={fid('iq')}>Starting balance (USDT)</label>
 			<input id={fid('iq')} class={inputCls} inputmode="decimal" bind:value={initialQuote} />
 			{@render err('initial_quote')}
 		</div>
 		<div>
-			<label class={labelCls} for={fid('fm')}>fee_maker_bps (empty = engine config)</label>
+			<label class={labelCls} for={fid('fm')}>Maker fee (basis points, blank = default)</label>
 			<input id={fid('fm')} class={inputCls} inputmode="decimal" bind:value={feeMaker} />
 			{@render err('fee_maker_bps')}
 		</div>
 		<div>
-			<label class={labelCls} for={fid('ft')}>fee_taker_bps (empty = engine config)</label>
+			<label class={labelCls} for={fid('ft')}>Taker fee (basis points, blank = default)</label>
 			<input id={fid('ft')} class={inputCls} inputmode="decimal" bind:value={feeTaker} />
 			{@render err('fee_taker_bps')}
 		</div>
 		<div>
-			<label class={labelCls} for={fid('sl')}>slippage_bps (empty = 5 bps default)</label>
+			<label class={labelCls} for={fid('sl')}>Slippage (basis points, blank = 5)</label>
 			<input id={fid('sl')} class={inputCls} inputmode="decimal" bind:value={slippage} />
 			{@render err('slippage_bps')}
 		</div>
