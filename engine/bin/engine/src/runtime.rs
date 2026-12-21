@@ -833,6 +833,7 @@ impl Engine {
         }
 
         let mut last_close = None;
+        let mut catch_up = None;
         let warmup = strategy.warmup_candles();
         if warmup > 0 {
             let now = self.clock.now_ms();
@@ -845,7 +846,20 @@ impl Engine {
                 .klines(&symbol, interval, now.saturating_sub(span), now, limit)
                 .await
                 .map_err(|e| fail(exchange_status("warmup klines", &e)))?;
-            for c in hist.iter().filter(|c| c.closed) {
+            let mut closed: Vec<&Candle> = hist.iter().filter(|c| c.closed).collect();
+            // trend_vol catch-up: the latest close is decided like a live close once the task
+            // runs (a daily close missed while the engine was off still trades, once).
+            if strategy.kind() == StrategyKind::TrendVol {
+                if let Some(latest) = closed.last() {
+                    let age = now.saturating_sub(latest.close_time_ms);
+                    if age <= catch_up_max_age_ms(interval) {
+                        catch_up = closed.pop().cloned();
+                    } else {
+                        tracing::info!(strategy_id = %id, age_ms = age, "trend_vol catch-up skipped: latest close is older than 2 intervals; waiting for the next close");
+                    }
+                }
+            }
+            for c in closed {
                 let ctx = StrategyContext {
                     position: &position,
                     quote_balance,
@@ -927,6 +941,7 @@ impl Engine {
                 )
             }),
             mark,
+            catch_up,
         };
         // Count a restored position and open buys before the first candle.
         task.sync_shared();
@@ -1617,6 +1632,11 @@ async fn keep_live_rules_fresh(
     }
 }
 
+/// A trend_vol catch-up close must have closed at most this long ago (2 intervals).
+fn catch_up_max_age_ms(interval: Interval) -> i64 {
+    interval.duration_ms().saturating_mul(2)
+}
+
 /// Age of `tob` when it is older than `max_age_ms` (None = fresh, or no book: the risk check
 /// handles a missing book).
 fn stale_tob_age(now_ms: TsMs, tob: Option<&TopOfBook>, max_age_ms: i64) -> Option<i64> {
@@ -1685,6 +1705,9 @@ struct StrategyTask {
     mainnet_cap: Option<(Decimal, Arc<AtRiskBook>)>,
     /// Last close (mark price for the at-risk value).
     mark: Decimal,
+    /// trend_vol start: the latest warm-up close, decided through the normal candle path once
+    /// a top of book exists (orders need one), unless a live close comes first.
+    catch_up: Option<Candle>,
 }
 
 impl StrategyTask {
@@ -1694,12 +1717,27 @@ impl StrategyTask {
         mut candles: broadcast::Receiver<Candle>,
         mut exec_rx: broadcast::Receiver<ExecEvent>,
     ) {
+        let mut tob = self.tob.clone();
         loop {
+            if self.catch_up.is_some() && tob.borrow_and_update().is_some() {
+                if let Some(c) = self.catch_up.take() {
+                    tracing::info!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "trend_vol catch-up: deciding the latest close at start");
+                    if !self.on_candle(&c, &mut exec_rx).await {
+                        return;
+                    }
+                }
+            }
             tokio::select! {
                 biased;
                 cmd = control.recv() => {
                     self.stop(cmd, &mut exec_rx).await;
                     return;
+                }
+                changed = tob.changed(), if self.catch_up.is_some() => {
+                    if changed.is_err() {
+                        // No book will come; the next live close decides.
+                        self.skip_catch_up();
+                    }
                 }
                 ev = exec_rx.recv() => match ev {
                     Ok(ev) => self.on_exec(ev),
@@ -1713,6 +1751,8 @@ impl StrategyTask {
                 },
                 c = candles.recv() => match c {
                     Ok(c) => {
+                        // A live close supersedes the catch-up (still fed, without orders).
+                        self.skip_catch_up();
                         if !self.on_candle(&c, &mut exec_rx).await {
                             return;
                         }
@@ -1727,6 +1767,25 @@ impl StrategyTask {
                 },
             }
         }
+    }
+
+    /// Feeds a pending catch-up close to the strategy without acting on it, so its history
+    /// stays complete for the next close.
+    fn skip_catch_up(&mut self) {
+        let Some(c) = self.catch_up.take() else {
+            return;
+        };
+        tracing::info!(strategy_id = %self.id, close_time_ms = c.close_time_ms, "trend_vol catch-up skipped: no top of book before the next close");
+        self.mark = c.close;
+        self.risk.on_close(c.close);
+        let view = strategy_view(&self.position, &self.rules, c.close);
+        let ctx = StrategyContext {
+            position: &view,
+            quote_balance: self.quote_balance - self.reserved(),
+            top_of_book: None,
+            open_orders: self.open.len(),
+        };
+        let _ = self.strategy.on_candle(&c, &ctx);
     }
 
     fn reserved(&self) -> Decimal {

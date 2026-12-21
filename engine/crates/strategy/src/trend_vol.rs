@@ -21,6 +21,12 @@
 //! research's next-open execution) when the held target changed this candle, or when the
 //! actual exposure is at least `band` away from it (a rejected/expired order or price drift).
 //! Long-only spot; nothing is emitted while an order of this strategy is open.
+//!
+//! Catch-up at start: the engine evaluates the latest closed candle of the warm-up like a
+//! live close (runtime.rs), so a daily close missed while the engine was off still trades
+//! once. That evaluation is idempotent: a held-target change does not trade when the actual
+//! exposure is already nearer the new target than the old one (it was acted on before the
+//! restart), and the drift rule only trades a gap of at least `band`.
 
 use std::collections::VecDeque;
 
@@ -251,7 +257,11 @@ impl Strategy for TrendVol {
         }
         let current = value / equity;
         let diff = held - current;
-        let changed = held != before;
+        // A held-target change only trades while the exposure is not already nearer the new
+        // target than the old one: after an engine restart the latest close is evaluated
+        // again (catch-up at start), and an exposure that already followed it must not be
+        // traded twice. Live, the exposure sits at the old target, so this is the plain rule.
+        let changed = held != before && diff.abs() >= (before - current).abs();
         if diff.is_zero() || !(changed || diff.abs() >= self.params.band) {
             return Vec::new();
         }
@@ -435,6 +445,36 @@ mod tests {
         // Exposure far below the held target (e.g. a rejected buy): buy again.
         p *= dec!(1.01);
         let sigs = s.on_candle(&day(41, p), &ctx(&pos, dec!(1000), 0));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].side, Side::Buy);
+    }
+
+    #[test]
+    fn latest_close_evaluated_at_start_is_idempotent() {
+        // 25 flat days (target 0), then a close above the SMA: held 0 → 1 on the last day.
+        let mut days: Vec<Candle> = (0..25).map(|i| day(i, dec!(100))).collect();
+        days.push(day(25, dec!(101)));
+        let (last, warm) = days.split_last().unwrap();
+        let start = |pos: &Position, quote: Decimal| {
+            let mut s = strat();
+            for c in warm {
+                let _ = s.on_candle(c, &ctx(pos, quote, 0));
+            }
+            s.on_candle(last, &ctx(pos, quote, 0))
+        };
+        // Missed close, still flat: one buy.
+        let sigs = start(&flat(), dec!(1000));
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].side, Side::Buy);
+        assert_eq!(sigs[0].size, SignalSize::QuoteAmount(dec!(995)));
+        // Already acted on that close before the restart (~99.5% invested): nothing.
+        let mut full = flat();
+        full.qty = dec!(9.8);
+        assert!(start(&full, dec!(5)).is_empty());
+        // Half-done (e.g. a partial fill): the gap is >= band, so it buys the rest.
+        let mut part = flat();
+        part.qty = dec!(3);
+        let sigs = start(&part, dec!(700));
         assert_eq!(sigs.len(), 1);
         assert_eq!(sigs[0].side, Side::Buy);
     }
