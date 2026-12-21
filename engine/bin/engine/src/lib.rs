@@ -33,7 +33,7 @@ pub use events::EventBus;
 pub use makerbook_domain::{FeeSchedule, MarketData};
 pub use makerbook_exec::{Clock, SystemClock};
 pub use metrics::{serve_metrics, EngineMetrics};
-pub use runtime::Engine;
+pub use runtime::{Engine, SHUTDOWN_STOP_MESSAGE};
 pub use server::EngineGrpc;
 
 /// Binds `listen` and serves the engine until `shutdown` resolves.

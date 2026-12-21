@@ -166,19 +166,32 @@ pub(crate) fn local_now_ms() -> TsMs {
 /// Offset between Binance server time and the local clock.
 #[derive(Debug, Default)]
 pub(crate) struct TimeSync {
-    /// (server − local ms, when measured). None = never synced / must resync.
-    state: Mutex<Option<(i64, Instant)>>,
+    /// (server − local ms, when measured: monotonic and wall ms). None = never synced / must
+    /// resync.
+    state: Mutex<Option<(i64, Instant, TsMs)>>,
 }
 
 impl TimeSync {
     pub(crate) fn current(&self) -> Option<i64> {
+        self.current_at(Instant::now(), local_now_ms())
+    }
+
+    /// The offset while it is younger than [`TIME_SYNC_EVERY`] on both clocks: the monotonic
+    /// clock stops while the host is suspended, the wall clock does not (and may be stepped),
+    /// so a long suspend or a clock step forces a resync.
+    fn current_at(&self, now: Instant, wall_ms: TsMs) -> Option<i64> {
+        let every_ms = i64::try_from(TIME_SYNC_EVERY.as_millis()).unwrap_or(i64::MAX);
         lock(&self.state)
-            .filter(|(_, at)| at.elapsed() < TIME_SYNC_EVERY)
-            .map(|(o, _)| o)
+            .filter(|(_, at, wall)| {
+                let wall_age = wall_ms.saturating_sub(*wall);
+                now.saturating_duration_since(*at) < TIME_SYNC_EVERY
+                    && (0..every_ms).contains(&wall_age)
+            })
+            .map(|(o, _, _)| o)
     }
 
     fn set(&self, offset: i64) {
-        *lock(&self.state) = Some((offset, Instant::now()));
+        *lock(&self.state) = Some((offset, Instant::now(), local_now_ms()));
     }
 
     fn invalidate(&self) {
@@ -238,14 +251,23 @@ impl Usage {
     }
 }
 
+/// End of a pause on both clocks. The pause is over once either says so: the monotonic clock
+/// stops while the host is suspended (the wall clock keeps going), and the wall clock may be
+/// stepped back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Until {
+    at: Instant,
+    wall_ms: TsMs,
+}
+
 #[derive(Debug, Default)]
 struct GateState {
     /// 418: nothing goes out until then.
-    banned_until: Option<Instant>,
+    banned_until: Option<Until>,
     /// 429 or weight near the limit: only cancels go out until then.
-    backoff_until: Option<Instant>,
+    backoff_until: Option<Until>,
     /// Order count near a limit: no new orders until then.
-    orders_until: Option<Instant>,
+    orders_until: Option<Until>,
 }
 
 /// Account-wide request governor shared by every signed request of one client: honours
@@ -257,10 +279,21 @@ pub(crate) struct RateGate {
     s: Mutex<GateState>,
 }
 
-fn remaining(until: Option<Instant>, now: Instant) -> Option<Duration> {
-    until
-        .filter(|u| *u > now)
-        .map(|u| u.saturating_duration_since(now))
+fn remaining(until: Option<Until>, now: Instant, wall_ms: TsMs) -> Option<Duration> {
+    let u = until?;
+    let wall_left = u.wall_ms.saturating_sub(wall_ms);
+    if u.at <= now || wall_left <= 0 {
+        return None;
+    }
+    let wall_left = Duration::from_millis(u64::try_from(wall_left).unwrap_or(0));
+    Some(u.at.saturating_duration_since(now).min(wall_left))
+}
+
+fn pause(now: Instant, wall_ms: TsMs, d: Duration) -> Until {
+    Until {
+        at: now + d,
+        wall_ms: wall_ms.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+    }
 }
 
 /// Time until the next multiple of `window_ms` on the wall clock (Binance windows are aligned).
@@ -269,23 +302,31 @@ fn until_window_end(wall_ms: TsMs, window_ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(left).unwrap_or(0))
 }
 
-fn later(a: Option<Instant>, b: Instant) -> Option<Instant> {
-    Some(a.map_or(b, |a| a.max(b)))
+fn later(a: Option<Until>, b: Until) -> Option<Until> {
+    Some(a.map_or(b, |a| Until {
+        at: a.at.max(b.at),
+        wall_ms: a.wall_ms.max(b.wall_ms),
+    }))
 }
 
 impl RateGate {
-    /// Ok when a request of `kind` may go out now.
-    pub(crate) fn check(&self, kind: ReqKind, now: Instant) -> Result<(), ExchangeError> {
+    /// Ok when a request of `kind` may go out now (`now` monotonic, `wall_ms` wall clock).
+    pub(crate) fn check(
+        &self,
+        kind: ReqKind,
+        now: Instant,
+        wall_ms: TsMs,
+    ) -> Result<(), ExchangeError> {
         let s = lock(&self.s);
-        let blocked = remaining(s.banned_until, now)
+        let blocked = remaining(s.banned_until, now, wall_ms)
             .or_else(|| {
                 (kind != ReqKind::Cancel)
-                    .then(|| remaining(s.backoff_until, now))
+                    .then(|| remaining(s.backoff_until, now, wall_ms))
                     .flatten()
             })
             .or_else(|| {
                 (kind == ReqKind::Order)
-                    .then(|| remaining(s.orders_until, now))
+                    .then(|| remaining(s.orders_until, now, wall_ms))
                     .flatten()
             });
         match blocked {
@@ -306,7 +347,7 @@ impl RateGate {
                     pause_ms = d.as_millis() as u64,
                     "binance IP ban (418); pausing all requests"
                 );
-                s.banned_until = later(s.banned_until, now + d);
+                s.banned_until = later(s.banned_until, pause(now, wall_ms, d));
             }
             429 => {
                 let d = u.retry_after.unwrap_or(DEFAULT_429_PAUSE);
@@ -314,7 +355,7 @@ impl RateGate {
                     pause_ms = d.as_millis() as u64,
                     "binance rate limit (429); backing off"
                 );
-                s.backoff_until = later(s.backoff_until, now + d);
+                s.backoff_until = later(s.backoff_until, pause(now, wall_ms, d));
             }
             _ => {}
         }
@@ -327,12 +368,13 @@ impl RateGate {
                 pause_ms = d.as_millis() as u64,
                 "request weight near limit; pausing"
             );
-            s.backoff_until = later(s.backoff_until, now + d);
+            s.backoff_until = later(s.backoff_until, pause(now, wall_ms, d));
         }
         if u.orders_10s
             .is_some_and(|n| n >= ORDER_LIMIT_10S * PAUSE_AT_PCT / 100)
         {
-            s.orders_until = later(s.orders_until, now + until_window_end(wall_ms, 10_000));
+            let d = until_window_end(wall_ms, 10_000);
+            s.orders_until = later(s.orders_until, pause(now, wall_ms, d));
         }
         if u.orders_1d
             .is_some_and(|n| n >= ORDER_LIMIT_1D * PAUSE_AT_PCT / 100)
@@ -341,7 +383,8 @@ impl RateGate {
                 orders = u.orders_1d,
                 "daily order count near limit; pausing new orders"
             );
-            s.orders_until = later(s.orders_until, now + until_window_end(wall_ms, DAY_MS));
+            let d = until_window_end(wall_ms, DAY_MS);
+            s.orders_until = later(s.orders_until, pause(now, wall_ms, d));
         }
     }
 }
@@ -510,14 +553,14 @@ impl BinanceTestnet {
             (Method::Post, "/api/v3/order") => ReqKind::Order,
             _ => ReqKind::Other,
         };
-        self.gate.check(kind, Instant::now())?;
+        self.gate.check(kind, Instant::now(), local_now_ms())?;
         match self.signed_once(method, path, params).await {
             Err(ExchangeError::Rejected { code: -1021, .. }) => {
                 tracing::warn!(
                     path,
                     "timestamp outside recvWindow (-1021); resyncing and retrying once"
                 );
-                self.gate.check(kind, Instant::now())?;
+                self.gate.check(kind, Instant::now(), local_now_ms())?;
                 self.signed_once(method, path, params).await
             }
             other => other,
@@ -1316,7 +1359,11 @@ pub(crate) mod tests {
         let g = RateGate::default();
         let t = Instant::now();
         let wall = 1_704_067_230_000; // 30 s into a minute, 0 s into a 10 s window
-        let blocked = |g: &RateGate, k, at| g.check(k, at).is_err();
+                                      // Both clocks move together here (no suspend).
+        let blocked = |g: &RateGate, k, at: Instant| {
+            let wall_at = wall + i64::try_from((at - t).as_millis()).unwrap();
+            g.check(k, at, wall_at).is_err()
+        };
         assert!(!blocked(&g, ReqKind::Other, t));
         // 429 with Retry-After 5 s: others wait 5 s, cancels pass.
         g.record(
@@ -1393,6 +1440,65 @@ pub(crate) mod tests {
             wall,
         );
         assert!(blocked(&g, ReqKind::Order, t + Duration::from_secs(3_600)));
+    }
+
+    /// `systemctl suspend`: the monotonic clock stops, the wall clock jumps. A pause that is
+    /// over on the wall clock is over (and a wall-clock step back does not extend it).
+    #[test]
+    fn rate_gate_pause_ends_by_either_clock() {
+        let g = RateGate::default();
+        let t = Instant::now();
+        let wall = 1_704_067_230_000;
+        g.record(
+            &Usage {
+                status: 429,
+                retry_after: Some(Duration::from_secs(60)),
+                ..Usage::default()
+            },
+            t,
+            wall,
+        );
+        assert!(g.check(ReqKind::Other, t, wall + 59_000).is_err());
+        // Woke 8 h later: monotonic barely moved.
+        assert!(g
+            .check(
+                ReqKind::Other,
+                t + Duration::from_secs(1),
+                wall + 8 * 3_600_000
+            )
+            .is_ok());
+        // Wall clock stepped back: the monotonic deadline still ends it.
+        assert!(g
+            .check(
+                ReqKind::Other,
+                t + Duration::from_secs(60),
+                wall - 3_600_000
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn time_offset_goes_stale_after_suspend_or_clock_step() {
+        let ts = TimeSync::default();
+        let t = Instant::now();
+        let wall = local_now_ms();
+        *lock(&ts.state) = Some((250, t, wall));
+        assert_eq!(
+            ts.current_at(t + Duration::from_secs(1), wall + 1_000),
+            Some(250)
+        );
+        // Suspended for 8 h: monotonic says 1 s, the wall clock says 8 h → resync.
+        assert_eq!(
+            ts.current_at(t + Duration::from_secs(1), wall + 8 * 3_600_000),
+            None
+        );
+        // Wall clock stepped back → resync.
+        assert_eq!(
+            ts.current_at(t + Duration::from_secs(1), wall - 5_000),
+            None
+        );
+        // Plain age on the monotonic clock.
+        assert_eq!(ts.current_at(t + TIME_SYNC_EVERY, wall + 1_000), None);
     }
 
     /// Was `verify_ops_cancel_minus_1021_is_not_retried` (checklist #9): -1021 means the
