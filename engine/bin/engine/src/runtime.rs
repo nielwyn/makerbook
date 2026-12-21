@@ -25,7 +25,7 @@ use makerbook_market::{
 use makerbook_risk::{
     strategy_view, KillSwitch, RejectCode, RiskCarry, RiskGuards, RiskInput, RiskManager, RiskSeed,
 };
-use makerbook_strategy::{build_strategy, Strategy, StrategyContext};
+use makerbook_strategy::{below_min_notional, build_strategy, Strategy, StrategyContext};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tonic::Status;
@@ -2070,7 +2070,22 @@ impl StrategyTask {
             top_of_book: tob.as_ref(),
             open_orders: self.open.len(),
         };
-        let signals = self.strategy.on_candle(c, &ctx);
+        let mut signals = self.strategy.on_candle(c, &ctx);
+        if self.strategy.kind() == StrategyKind::TrendVol {
+            // trend_vol rebalances below the venue's min notional would be rejected by the
+            // precheck every candle; skip them (exits to flat are exempt).
+            let min = match &self.live_exec {
+                Some(live) => live.rules().min_notional,
+                None => self.rules.min_notional,
+            };
+            signals.retain(|s| {
+                let small = below_min_notional(s, c.close, min);
+                if small {
+                    tracing::info!(strategy_id = %self.id, side = ?s.side, size = ?s.size, min_notional = %min, "trend_vol rebalance skipped: below min notional");
+                }
+                !small
+            });
+        }
         for s in signals {
             self.on_signal(s, c, tob.as_ref(), received).await;
         }

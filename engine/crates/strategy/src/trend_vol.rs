@@ -213,6 +213,28 @@ impl TrendVol {
     }
 }
 
+/// Safety margin on the venue's min notional (rounding, fee, slippage).
+pub const MIN_NOTIONAL_MARGIN: Decimal = Decimal::from_parts(11, 0, 0, false, 1); // 1.1
+
+/// True when a `trend_vol` rebalance is too small to be accepted by the venue: its notional
+/// (base qty x `mark`, or the quote amount) is below `min_notional` x 1.1. Full exits
+/// (`ClosePosition`) are never too small: they sell the whole tradable position and any
+/// remainder is dust. `min_notional <= 0` disables the check.
+///
+/// The strategy cannot see the symbol rules (`StrategyContext` is a C3 contract), so the
+/// runtime applies this to the signals of `trend_vol` before they reach risk.
+pub fn below_min_notional(signal: &Signal, mark: Decimal, min_notional: Decimal) -> bool {
+    if min_notional <= Decimal::ZERO {
+        return false;
+    }
+    let notional = match signal.size {
+        SignalSize::ClosePosition => return false,
+        SignalSize::QuoteAmount(a) => a,
+        SignalSize::BaseQty(q) => q.checked_mul(mark).unwrap_or(Decimal::MAX),
+    };
+    notional < min_notional * MIN_NOTIONAL_MARGIN
+}
+
 fn floor8(d: Decimal) -> Decimal {
     d.round_dp_with_strategy(8, RoundingStrategy::ToZero)
 }
@@ -422,6 +444,96 @@ mod tests {
         let sigs = sell.expect("a close");
         assert_eq!(sigs[0].side, Side::Sell);
         assert_eq!(sigs[0].size, SignalSize::ClosePosition);
+    }
+
+    /// Strategy with a high-vol/low-target path is awkward; build signals directly instead.
+    fn sig(side: Side, size: SignalSize) -> Signal {
+        let s = strat();
+        s.signal(&day(0, dec!(100)), side, size, "t".into())
+    }
+
+    #[test]
+    fn small_account_small_step_is_skipped_big_step_trades() {
+        let min = dec!(5);
+        // 20 USDT equity: a 0.10 step is 2 USDT (< 5.5) -> skipped, 0.4 step is 8 -> trades.
+        assert!(below_min_notional(
+            &sig(Side::Buy, SignalSize::QuoteAmount(dec!(2))),
+            dec!(100),
+            min
+        ));
+        assert!(!below_min_notional(
+            &sig(Side::Buy, SignalSize::QuoteAmount(dec!(8))),
+            dec!(100),
+            min
+        ));
+        // Partial sell of 0.02 base at 100 = 2 USDT skipped; 0.08 = 8 USDT trades.
+        assert!(below_min_notional(
+            &sig(Side::Sell, SignalSize::BaseQty(dec!(0.02))),
+            dec!(100),
+            min
+        ));
+        assert!(!below_min_notional(
+            &sig(Side::Sell, SignalSize::BaseQty(dec!(0.08))),
+            dec!(100),
+            min
+        ));
+        // Margin: exactly the minimum is not enough, 1.1x is.
+        assert!(below_min_notional(
+            &sig(Side::Buy, SignalSize::QuoteAmount(dec!(5))),
+            dec!(100),
+            min
+        ));
+        assert!(!below_min_notional(
+            &sig(Side::Buy, SignalSize::QuoteAmount(dec!(5.5))),
+            dec!(100),
+            min
+        ));
+    }
+
+    #[test]
+    fn full_exit_of_small_position_is_never_skipped() {
+        let close = sig(Side::Sell, SignalSize::ClosePosition);
+        assert!(!below_min_notional(&close, dec!(100), dec!(5)));
+        // And the strategy itself emits ClosePosition for a tiny position at target 0.
+        let mut s = strat();
+        let pos = flat();
+        let mut p = dec!(100);
+        for i in 0..40 {
+            p *= dec!(1.01);
+            s.on_candle(&day(i, p), &ctx(&pos, dec!(1000), 1));
+        }
+        let mut tiny = flat();
+        tiny.qty = dec!(0.03); // ~4.5 USDT, below min notional
+        let mut sell = None;
+        for i in 40..70 {
+            p *= dec!(0.95);
+            let sigs = s.on_candle(&day(i, p), &ctx(&tiny, dec!(15), 0));
+            if sigs.iter().any(|g| g.size == SignalSize::ClosePosition) {
+                sell = Some(sigs);
+                break;
+            }
+        }
+        let sigs = sell.expect("a close");
+        assert_eq!(sigs[0].size, SignalSize::ClosePosition);
+        assert!(!below_min_notional(&sigs[0], p, dec!(5)));
+    }
+
+    #[test]
+    fn small_entry_below_min_notional_is_skipped() {
+        // 0 -> full target with 4 USDT of quote: the buy is below the minimum.
+        let mut s = strat();
+        let pos = flat();
+        let mut p = dec!(100);
+        let mut buy = None;
+        for i in 0..40 {
+            p *= dec!(1.01);
+            let sigs = s.on_candle(&day(i, p), &ctx(&pos, dec!(4), 0));
+            if buy.is_none() && !sigs.is_empty() {
+                buy = Some(sigs);
+            }
+        }
+        let sigs = buy.expect("a buy signal");
+        assert!(below_min_notional(&sigs[0], p, dec!(5)));
     }
 
     #[test]
