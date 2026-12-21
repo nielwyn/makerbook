@@ -19,7 +19,7 @@ pub use ema_cross_rsi::EmaCrossRsi;
 pub use error::StrategyError;
 #[cfg(feature = "ml")]
 pub use ml::{MlParams, MlStrategy};
-pub use trend_vol::{TrendVol, TrendVolSignal};
+pub use trend_vol::{below_min_notional, TrendVol, TrendVolSignal};
 
 use makerbook_domain::{
     Candle, Decimal, Fill, Interval, Position, Signal, StrategyId, StrategyKind, Symbol, TopOfBook,
