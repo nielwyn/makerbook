@@ -13,6 +13,79 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+const activeSymbolStarts = `-- name: ActiveSymbolStarts :many
+SELECT symbol, min(created_at)::timestamptz AS first_created FROM strategies
+WHERE state IN ('starting', 'running', 'stopping')
+GROUP BY symbol ORDER BY symbol
+`
+
+type ActiveSymbolStartsRow struct {
+	Symbol       string
+	FirstCreated pgtype.Timestamptz
+}
+
+// Per symbol of the starting/running/stopping strategies, the earliest created_at.
+func (q *Queries) ActiveSymbolStarts(ctx context.Context) ([]ActiveSymbolStartsRow, error) {
+	rows, err := q.db.Query(ctx, activeSymbolStarts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ActiveSymbolStartsRow
+	for rows.Next() {
+		var i ActiveSymbolStartsRow
+		if err := rows.Scan(&i.Symbol, &i.FirstCreated); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const close1mAround = `-- name: Close1mAround :one
+SELECT open_time, close_time, close FROM candles
+WHERE symbol = $1 AND interval = '1m'
+  AND open_time <= $2 AND close_time >= $2::timestamptz - interval '5 minutes'
+ORDER BY open_time DESC
+LIMIT 1
+`
+
+type Close1mAroundParams struct {
+	Symbol string
+	Ts     pgtype.Timestamptz
+}
+
+type Close1mAroundRow struct {
+	OpenTime  pgtype.Timestamptz
+	CloseTime pgtype.Timestamptz
+	Close     decimal.Decimal
+}
+
+// The 1m candle covering ts (open_time <= ts <= close_time), else the newest 1m candle that
+// closed within the 5 minutes before ts. Preferred over any-interval closes for B&H starts.
+func (q *Queries) Close1mAround(ctx context.Context, arg Close1mAroundParams) (Close1mAroundRow, error) {
+	row := q.db.QueryRow(ctx, close1mAround, arg.Symbol, arg.Ts)
+	var i Close1mAroundRow
+	err := row.Scan(&i.OpenTime, &i.CloseTime, &i.Close)
+	return i, err
+}
+
+const latest1mOpen = `-- name: Latest1mOpen :one
+SELECT open_time FROM candles WHERE symbol = $1 AND interval = '1m'
+ORDER BY open_time DESC LIMIT 1
+`
+
+// Open time of the newest stored 1m candle of a symbol.
+func (q *Queries) Latest1mOpen(ctx context.Context, symbol string) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, latest1mOpen, symbol)
+	var open_time pgtype.Timestamptz
+	err := row.Scan(&open_time)
+	return open_time, err
+}
+
 const latestCloseAtOrBefore = `-- name: LatestCloseAtOrBefore :one
 SELECT close_time, close FROM candles
 WHERE symbol = $1 AND close_time <= $2

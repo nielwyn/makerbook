@@ -90,12 +90,16 @@ struct MarketRx {
     candles: broadcast::Receiver<Candle>,
 }
 
+/// gRPC metadata key of a StreamMarket request asking for a deeper 1m backfill (unix ms).
+const BACKFILL_FROM_HEADER: &str = "x-backfill-from-ms";
+
 /// One StreamMarket: the backfill (closed candles, oldest first; a failed fetch sends none),
 /// then live updates. Ends with UNAVAILABLE on shutdown.
 async fn run_market_stream(
     engine: Arc<Engine>,
     symbol: makerbook_domain::Symbol,
     interval: makerbook_domain::Interval,
+    from_ms: Option<i64>,
     rx: MarketRx,
     tx: mpsc::Sender<Result<pb::MarketUpdate, Status>>,
     _guard: StreamGuard,
@@ -103,7 +107,12 @@ async fn run_market_stream(
     use pb::market_update::Update;
     let mut closed: Closed = Box::pin(engine.closed());
     let backfill = tokio::select! {
-        b = engine.backfill(&symbol, interval) => b,
+        b = async {
+            match from_ms {
+                Some(f) => engine.backfill_since(&symbol, interval, f).await,
+                None => engine.backfill(&symbol, interval).await,
+            }
+        } => b,
         () = &mut closed => {
             let _ = tx.send(Err(shutting_down())).await;
             return;
@@ -199,6 +208,13 @@ impl pb::engine_service_server::EngineService for EngineGrpc {
         &self,
         request: Request<pb::StreamMarketRequest>,
     ) -> Result<Response<Self::StreamMarketStream>, Status> {
+        // Optional metadata `x-backfill-from-ms`: backfill 1m candles from that time (see
+        // `Engine::backfill_since`). Not part of the proto; a bad value is ignored.
+        let from_ms = request
+            .metadata()
+            .get(BACKFILL_FROM_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok());
         let req = request.into_inner();
         let symbol = convert::symbol_from_pb("symbol", &req.symbol)?;
         let interval = convert::interval_from_pb(req.interval)?;
@@ -213,6 +229,7 @@ impl pb::engine_service_server::EngineService for EngineGrpc {
             Arc::clone(&self.engine),
             symbol,
             interval,
+            from_ms,
             MarketRx {
                 tob,
                 trades,

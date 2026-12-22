@@ -3,8 +3,12 @@ package grpcclient
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/shopspring/decimal"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/nielwyn/makerbook/api/internal/enginepb"
 	"github.com/nielwyn/makerbook/api/internal/store"
@@ -14,7 +18,23 @@ import (
 // marketRefreshEvery is how often running strategies are re-read from the DB.
 const marketRefreshEvery = 10 * time.Second
 
+// backfillFromHeader is the gRPC metadata key asking the engine to backfill 1m candles from a
+// time (unix ms); not part of the proto.
+const backfillFromHeader = "x-backfill-from-ms"
+
+// liveMidMaxAge is how old a top-of-book mid may be to count as the live price of the lab.
+const liveMidMaxAge = time.Minute
+
+// storedInterval is the interval stored for every symbol that has an active strategy, so the lab
+// has minute prices whether or not a chart is open.
+const storedInterval = "1m"
+
 type market struct{ symbol, interval string }
+
+type liveMid struct {
+	price decimal.Decimal
+	at    time.Time
+}
 
 // MarketManager keeps one engine StreamMarket per (symbol, interval) that has references from WS
 // subscribers or running strategies, publishing frames to the hub and storing closed candles.
@@ -37,6 +57,8 @@ type MarketManager struct {
 	// lastPub is the open_time_ms of the newest candle published per market; kept across
 	// stream restarts (bounded by the valid markets).
 	lastPub map[market]int64
+	// mids is the newest top-of-book mid per symbol and when it arrived.
+	mids map[string]liveMid
 	// now is the wall clock (replaced in tests); used only to tell history from live candles.
 	now func() time.Time
 }
@@ -46,7 +68,7 @@ func NewMarketManager(e Engine, s *store.Store, hub *ws.Hub) *MarketManager {
 	return &MarketManager{
 		e: e, s: s, hub: hub, log: slog.Default(), refresh: marketRefreshEvery,
 		wsRefs: map[market]int{}, dbRefs: map[market]bool{}, streams: map[market]context.CancelFunc{},
-		wake: make(chan struct{}, 1), lastPub: map[market]int64{}, now: time.Now,
+		wake: make(chan struct{}, 1), lastPub: map[market]int64{}, mids: map[string]liveMid{}, now: time.Now,
 	}
 }
 
@@ -99,9 +121,12 @@ func (m *MarketManager) loadDBRefs(ctx context.Context) {
 		}
 		return
 	}
-	refs := make(map[market]bool, len(rows))
+	refs := make(map[market]bool, len(rows)*2)
 	for _, r := range rows {
 		refs[market{r.Symbol, r.Interval}] = true
+		// One shared 1m stream per symbol (the chart's 1m subscription uses the same key, so
+		// candles are stored once; UpsertCandle is idempotent anyway).
+		refs[market{r.Symbol, storedInterval}] = true
 	}
 	m.mu.Lock()
 	m.dbRefs = refs
@@ -155,6 +180,9 @@ func (m *MarketManager) stream(ctx context.Context, k market, iv enginepb.Interv
 }
 
 func (m *MarketManager) streamOnce(ctx context.Context, k market, iv enginepb.Interval, b *backoff) error {
+	if k.interval == storedInterval {
+		ctx = m.withBackfill(ctx, k.symbol)
+	}
 	st, err := m.e.StreamMarket(ctx, k.symbol, iv)
 	if err != nil {
 		return err
@@ -169,10 +197,47 @@ func (m *MarketManager) streamOnce(ctx context.Context, k market, iv enginepb.In
 	}
 }
 
+// withBackfill asks the engine (metadata) to backfill 1m candles since the earliest active
+// strategy of the symbol, if it has one. Errors only mean the default backfill is used.
+func (m *MarketManager) withBackfill(ctx context.Context, symbol string) context.Context {
+	from, err := m.s.Backfill1mFrom(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.log.Warn("market manager: 1m backfill start", "symbol", symbol, "err", err)
+		}
+		return ctx
+	}
+	ms, ok := from[symbol]
+	if !ok {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, backfillFromHeader, strconv.FormatInt(ms, 10))
+}
+
+// LiveMarks returns the symbols' newest top-of-book mids that are at most a minute old, stamped
+// their arrival time (the lab's live "now" price).
+func (m *MarketManager) LiveMarks() map[string]store.Mark {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]store.Mark, len(m.mids))
+	for sym, v := range m.mids {
+		if age := m.now().Sub(v.at); age >= 0 && age <= liveMidMaxAge {
+			out[sym] = store.Mark{TsMs: v.at.UnixMilli(), Price: v.price}
+		}
+	}
+	return out
+}
+
 func (m *MarketManager) handle(ctx context.Context, k market, u *enginepb.MarketUpdate) {
 	switch v := u.GetUpdate().(type) {
 	case *enginepb.MarketUpdate_TopOfBook:
 		if d, err := store.TopOfBookFromProto(v.TopOfBook); err == nil {
+			if d.Bid.Price.IsPositive() && d.Ask.Price.IsPositive() {
+				mid := d.Bid.Price.Add(d.Ask.Price).Div(decimal.NewFromInt(2))
+				m.mu.Lock()
+				m.mids[k.symbol] = liveMid{price: mid, at: m.now()}
+				m.mu.Unlock()
+			}
 			m.hub.PublishMarket(k.symbol, k.interval, "top_of_book", d)
 		} else {
 			m.log.Warn("bad top_of_book frame", "symbol", k.symbol, "err", err)

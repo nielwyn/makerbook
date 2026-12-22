@@ -20,6 +20,15 @@ import (
 
 var hundred = decimal.NewFromInt(100)
 
+// BHBuyFee is the Binance spot taker fee (0.1 %) on the one buy of "just holding": the lab's
+// buy-and-hold return is (now / start) × (1 − BHBuyFee) − 1. The sell is not charged (it is an
+// unrealised comparison).
+var BHBuyFee = decimal.RequireFromString("0.001")
+
+// bhStartWindowMs: with no 1m candle covering the strategy's start, a 1m close this close
+// before it still counts as the start price.
+const bhStartWindowMs = 5 * 60 * 1000
+
 // labPctPlaces is the rounding of every percentage in the lab summary.
 const labPctPlaces = 4
 
@@ -49,13 +58,18 @@ type LabResult struct {
 	QuoteQty    decimal.Decimal `json:"quote_qty"`
 	BaseQty     decimal.Decimal `json:"base_qty"`
 	ExposurePct decimal.Decimal `json:"exposure_pct"`
-	// MarkPrice/MarkMs: the latest price used (newest stored close or fill), nil if none.
+	// MarkPrice/MarkMs: the latest price used (the "now" price, else the newest fill or close).
 	MarkPrice *decimal.Decimal `json:"mark_price"`
 	MarkMs    *int64           `json:"mark_ms"`
-	// BHStartPrice: the symbol's close at (or the first one after) the start; nil if none.
+	// BHStartPrice: the symbol's price at the start (the close of the 1m candle covering it);
+	// nil if none. BHStartMs is that price's time; BHApprox is true when it is not from a 1m
+	// candle near the start (an older/other-interval close, or the first mark after it).
 	BHStartPrice *decimal.Decimal `json:"bh_start_price"`
-	BHReturnPct  *decimal.Decimal `json:"bh_return_pct"`
-	Points       []LabPoint       `json:"points"`
+	BHStartMs    *int64           `json:"bh_start_ms"`
+	BHApprox     bool             `json:"bh_approx"`
+	// BHReturnPct is the return of buying at BHStartPrice and holding to MarkPrice, after BHBuyFee.
+	BHReturnPct *decimal.Decimal `json:"bh_return_pct"`
+	Points      []LabPoint       `json:"points"`
 }
 
 // LabStrategy is one row of the lab summary.
@@ -82,12 +96,30 @@ func pctChange(a, b decimal.Decimal) decimal.Decimal {
 	return a.Div(b).Sub(decimal.NewFromInt(1)).Mul(hundred).Round(labPctPlaces)
 }
 
+// LabPrices are the symbol prices ComputeLab compares at. Start is the buy-and-hold start price
+// (nil: the first mark is used and the result is approximate); StartApprox marks a Start that is
+// not a 1m close near the strategy's start. Now is the latest price (nil: the last mark / fill).
+type LabPrices struct {
+	Start       *Mark
+	StartApprox bool
+	Now         *Mark
+}
+
+// bhPctChange is the buy-and-hold return in percent: (p / start) × (1 − BHBuyFee) − 1.
+func bhPctChange(p, start decimal.Decimal) decimal.Decimal {
+	if !start.IsPositive() {
+		return decimal.Zero
+	}
+	return p.Div(start).Mul(decimal.NewFromInt(1).Sub(BHBuyFee)).Sub(decimal.NewFromInt(1)).Mul(hundred).Round(labPctPlaces)
+}
+
 // ComputeLab replays fills (oldest first) and daily marks (oldest first, all after startMs) in
 // the same QuoteBalance + position accounting as ComputeRiskSeed: equity = quote + base × the
-// latest price (fill price or mark). bhBase is the symbol's close at or before startMs (nil: the
-// first mark is used). Max drawdown is the largest fall from the running peak (≥ the initial
-// quote), over every fill and mark. Points: the start (initial quote, 0 %) and one per mark.
-func ComputeLab(initialQuote decimal.Decimal, symbol string, startMs int64, fills []LabFill, marks []Mark, bhBase *Mark) LabResult {
+// latest price (fill price or mark), and finally the Now price when given, so Return and Just
+// holding are measured at the same price and time. Max drawdown is the largest fall from the
+// running peak (≥ the initial quote), over every fill and mark. Points: the start (initial quote,
+// 0 %), one per mark, and a final Now point.
+func ComputeLab(initialQuote decimal.Decimal, symbol string, startMs int64, fills []LabFill, marks []Mark, prices LabPrices) LabResult {
 	quoteAsset, _ := QuoteAsset(symbol)
 	baseAsset := strings.TrimSuffix(symbol, quoteAsset)
 	quote, qty := initialQuote, decimal.Zero
@@ -100,18 +132,20 @@ func ComputeLab(initialQuote decimal.Decimal, symbol string, startMs int64, fill
 		return quote.Add(qty.Mul(*price))
 	}
 	var bhStart *decimal.Decimal
-	if bhBase != nil && bhBase.Price.IsPositive() {
-		p := bhBase.Price
-		bhStart = &p
+	var bhStartMs *int64
+	bhApprox := false
+	if b := prices.Start; b != nil && b.Price.IsPositive() {
+		p, ts := b.Price, b.TsMs
+		bhStart, bhStartMs, bhApprox = &p, &ts, prices.StartApprox
 	} else if len(marks) > 0 && marks[0].Price.IsPositive() {
-		p := marks[0].Price
-		bhStart = &p
+		p, ts := marks[0].Price, marks[0].TsMs
+		bhStart, bhStartMs, bhApprox = &p, &ts, true
 	}
 	bhPct := func(p decimal.Decimal) *decimal.Decimal {
 		if bhStart == nil {
 			return nil
 		}
-		v := pctChange(p, *bhStart)
+		v := bhPctChange(p, *bhStart)
 		return &v
 	}
 	peak, maxDD := initialQuote, decimal.Zero
@@ -129,7 +163,8 @@ func ComputeLab(initialQuote decimal.Decimal, symbol string, startMs int64, fill
 	var zero decimal.Decimal
 	points := []LabPoint{{TsMs: startMs, Equity: initialQuote, ReturnPct: zero, BHReturnPct: nil}}
 	if bhStart != nil {
-		points[0].BHReturnPct = &zero
+		// Bought at the start price: only the buy fee is lost.
+		points[0].BHReturnPct = bhPct(*bhStart)
 	}
 	orders := map[string]bool{}
 	i, j := 0, 0
@@ -164,11 +199,20 @@ func ComputeLab(initialQuote decimal.Decimal, symbol string, startMs int64, fill
 		e := equity()
 		points = append(points, LabPoint{TsMs: m.TsMs, Equity: e, ReturnPct: pctChange(e, initialQuote), BHReturnPct: bhPct(m.Price)})
 	}
+	if n := prices.Now; n != nil && n.Price.IsPositive() {
+		p, ts := n.Price, n.TsMs
+		price, priceMs = &p, &ts
+		observe()
+		if len(points) == 1 || ts > points[len(points)-1].TsMs {
+			e := equity()
+			points = append(points, LabPoint{TsMs: ts, Equity: e, ReturnPct: pctChange(e, initialQuote), BHReturnPct: bhPct(p)})
+		}
+	}
 	e := equity()
 	res := LabResult{
 		Equity: e, ReturnPct: pctChange(e, initialQuote), MaxDrawdownPct: maxDD.Round(labPctPlaces),
 		Trades: len(orders), Fills: len(fills), QuoteQty: quote, BaseQty: qty, ExposurePct: decimal.Zero,
-		MarkPrice: price, MarkMs: priceMs, BHStartPrice: bhStart, Points: points,
+		MarkPrice: price, MarkMs: priceMs, BHStartPrice: bhStart, BHStartMs: bhStartMs, BHApprox: bhApprox, Points: points,
 	}
 	if price != nil {
 		if e.IsPositive() {
@@ -181,7 +225,11 @@ func ComputeLab(initialQuote decimal.Decimal, symbol string, startMs int64, fill
 
 // LabSummary computes ComputeLab for each of the user's strategies (oldest first), starting at
 // the strategy's creation, with daily marks from the stored candles of its symbol up to nowMs.
-func (s *Store) LabSummary(ctx context.Context, userID uuid.UUID, nowMs int64) ([]LabStrategy, error) {
+// The start price is the close of the 1m candle covering the creation time (else the nearest
+// 1m close within 5 minutes before it, else the newest close of any interval, marked
+// approximate). The "now" price is the newest stored close or the matching entry of live
+// (a fresher live mid price per symbol, may be nil), used for both Return and Just holding.
+func (s *Store) LabSummary(ctx context.Context, userID uuid.UUID, nowMs int64, live map[string]Mark) ([]LabStrategy, error) {
 	sts, err := s.ListStrategies(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -212,7 +260,7 @@ func (s *Store) LabSummary(ctx context.Context, userID uuid.UUID, nowMs int64) (
 		if err != nil {
 			return nil, err
 		}
-		base, err := s.closeAtOrBefore(ctx, st.Symbol, st.CreatedMs)
+		prices, err := s.labPrices(ctx, st.Symbol, st.CreatedMs, nowMs, live)
 		if err != nil {
 			return nil, err
 		}
@@ -222,8 +270,76 @@ func (s *Store) LabSummary(ctx context.Context, userID uuid.UUID, nowMs int64) (
 			StrategyID: st.ID, Name: st.Name, Kind: st.Kind, Symbol: st.Symbol, Interval: st.Interval, Mode: st.Mode,
 			State: st.State, StateMessage: st.StateMessage, Params: st.Params, InitialQuote: st.InitialQuoteBalance,
 			StartMs:   st.CreatedMs,
-			LabResult: ComputeLab(st.InitialQuoteBalance, st.Symbol, st.CreatedMs, fills, all[k:], base),
+			LabResult: ComputeLab(st.InitialQuoteBalance, st.Symbol, st.CreatedMs, fills, all[k:], prices),
 		})
+	}
+	return out, nil
+}
+
+// labPrices finds the start and now prices of a symbol (see LabSummary).
+func (s *Store) labPrices(ctx context.Context, symbol string, createdMs, nowMs int64, live map[string]Mark) (LabPrices, error) {
+	var p LabPrices
+	start, err := s.close1mAround(ctx, symbol, createdMs)
+	if err != nil {
+		return p, err
+	}
+	if start == nil {
+		if start, err = s.closeAtOrBefore(ctx, symbol, createdMs); err != nil {
+			return p, err
+		}
+		p.StartApprox = true
+	}
+	p.Start = start
+	now, err := s.closeAtOrBefore(ctx, symbol, nowMs)
+	if err != nil {
+		return p, err
+	}
+	if l, ok := live[symbol]; ok && l.Price.IsPositive() && (now == nil || l.TsMs > now.TsMs) {
+		now = &l
+	}
+	if now != nil && now.TsMs >= createdMs {
+		p.Now = now
+	}
+	return p, nil
+}
+
+func (s *Store) close1mAround(ctx context.Context, symbol string, tsMs int64) (*Mark, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	r, err := s.q.Close1mAround(ctx, db.Close1mAroundParams{Symbol: symbol, Ts: msToTS(tsMs)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, mapErr("lab 1m start close", err)
+	}
+	return &Mark{TsMs: tsToMs(r.CloseTime), Price: r.Close}, nil
+}
+
+// Backfill1mFrom returns, per symbol that has a starting/running/stopping strategy, the time
+// (unix ms) from which the engine should backfill 1m candles: 5 minutes before the earliest
+// such strategy's creation, or, when a 1m candle near that start is already stored, the newest
+// stored 1m open (so a restart only fetches the gap). The engine caps the reach at 30 days.
+func (s *Store) Backfill1mFrom(ctx context.Context) (map[string]int64, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	rows, err := s.q.ActiveSymbolStarts(ctx)
+	if err != nil {
+		return nil, mapErr("active symbol starts", err)
+	}
+	out := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		from := tsToMs(r.FirstCreated) - bhStartWindowMs
+		if _, err := s.q.Close1mAround(ctx, db.Close1mAroundParams{Symbol: r.Symbol, Ts: r.FirstCreated}); err == nil {
+			open, err := s.q.Latest1mOpen(ctx, r.Symbol)
+			if err != nil {
+				return nil, mapErr("latest 1m open", err)
+			}
+			from = tsToMs(open)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, mapErr("1m start candle", err)
+		}
+		out[r.Symbol] = from
 	}
 	return out, nil
 }

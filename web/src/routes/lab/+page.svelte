@@ -5,6 +5,7 @@
 	import LabChart from '$lib/components/LabChart.svelte';
 	import { fmtDecimal, fmtPct, fmtTime, signDecimal } from '$lib/format';
 	import {
+		bhApproxMark,
 		chartLines,
 		daysSince,
 		findTwins,
@@ -184,7 +185,7 @@
 								</div>
 							</td>
 							<td class="py-1 pr-3 text-right font-mono {tone(s.bh_return_pct)}">
-								{pct(s.bh_return_pct)}
+								{bhApproxMark(s)}{pct(s.bh_return_pct)}
 								<div class="text-xs text-slate-500">{VS_TEXT[vsBuyHold(s)]}</div>
 							</td>
 							<td class="py-1 pr-3 text-right font-mono">
@@ -209,8 +210,9 @@
 			<summary class="cursor-pointer">What do these columns mean?</summary>
 			<p class="mt-1">
 				Return: account value now vs the starting balance (grey: value / start, USDT). Just holding:
-				the coin's price change over the same days. Worst drop: the biggest fall from a previous
-				high. In coin: share of the account held in the coin now.
+				bought at the strategy's start, after the 0.1% buy fee (≈ = start price is approximate).
+				Worst drop: the biggest fall from a previous high. In coin: share of the account held in the
+				coin now.
 			</p>
 		</details>
 	{/if}

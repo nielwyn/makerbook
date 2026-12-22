@@ -55,6 +55,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// Most klines one backfill request asks for (Binance limit).
 const MAX_KLINES_PER_REQUEST: u16 = 1000;
+/// Furthest back a requested 1m backfill reaches (days).
+const MAX_BACKFILL_SINCE_DAYS: i64 = 30;
+/// Most paginated klines requests of one backfill (30 days of 1m bars is 44 pages of 1000).
+const MAX_BACKFILL_PAGES: usize = 50;
 /// Live exchange rules and filters are re-read this often (checklist #1) ...
 const RULES_REFRESH_EVERY: Duration = Duration::from_secs(3600);
 /// ... checked at this cadence (earlier after a -1013 filter reject).
@@ -1277,6 +1281,57 @@ impl Engine {
                 Vec::new()
             }
         }
+    }
+
+    /// Closed 1m candles of `symbol` from `from_ms` (clamped to the last 30 days) to now, oldest
+    /// first, paginated by 1000 klines from the public market data (GET only). The API asks for
+    /// this so it can store every minute since a strategy started. Other intervals, or a start
+    /// that is not in the past, fall back to [`Engine::backfill`]. A fetch error keeps the pages
+    /// already read.
+    pub(crate) async fn backfill_since(
+        &self,
+        symbol: &Symbol,
+        interval: Interval,
+        from_ms: TsMs,
+    ) -> Vec<Candle> {
+        let now = self.clock.now_ms();
+        if interval != Interval::M1 || from_ms >= now {
+            return self.backfill(symbol, interval).await;
+        }
+        let floor = now.saturating_sub(MAX_BACKFILL_SINCE_DAYS * 24 * 60 * 60 * 1000);
+        let mut cursor = from_ms.max(floor);
+        let step = interval.duration_ms();
+        let mut out: Vec<Candle> = Vec::new();
+        for _ in 0..MAX_BACKFILL_PAGES {
+            match self
+                .md
+                .klines(symbol, interval, cursor, now, MAX_KLINES_PER_REQUEST)
+                .await
+            {
+                Ok(v) => {
+                    let raw = v.len();
+                    let mut page: Vec<Candle> = v
+                        .into_iter()
+                        .filter(|c| c.closed && c.open_time_ms >= cursor)
+                        .collect();
+                    page.sort_by_key(|c| c.open_time_ms);
+                    page.dedup_by_key(|c| c.open_time_ms);
+                    let Some(last) = page.last().map(|c| c.open_time_ms) else {
+                        break;
+                    };
+                    out.extend(page);
+                    cursor = last + step;
+                    if raw < usize::from(MAX_KLINES_PER_REQUEST) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%symbol, error = %e, "1m backfill failed; keeping what was fetched");
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Clears the kill switch and emits `resumed`. Strategies stay stopped.
@@ -2799,6 +2854,47 @@ mod tests {
         );
         assert!(got.iter().all(|c| c.closed));
         assert_eq!(lock(&md.kline_calls).as_slice(), &[(now - 5 * MIN, now, 5)]);
+    }
+
+    #[tokio::test]
+    async fn backfill_since_paginates_clamps_and_falls_back() {
+        let md = Arc::new(FakeMd::default());
+        // 2500 closed 1m bars before "now".
+        let now = T0 + 2500 * MIN + 30_000;
+        let h: Vec<Candle> = (0..2500)
+            .map(|i| closed_candle(T0 + i * MIN, true))
+            .collect();
+        *lock(&md.history) = Some(h);
+        let engine = engine_with(md.clone(), 3, now);
+        let btc = Symbol::parse("BTCUSDT").unwrap();
+        let got = engine.backfill_since(&btc, Interval::M1, T0).await;
+        assert_eq!(got.len(), 2500);
+        assert!(got
+            .windows(2)
+            .all(|w| w[1].open_time_ms == w[0].open_time_ms + MIN));
+        let calls = lock(&md.kline_calls).clone();
+        assert_eq!(
+            calls,
+            vec![
+                (T0, now, 1000),
+                (T0 + 1000 * MIN, now, 1000),
+                (T0 + 2000 * MIN, now, 1000)
+            ]
+        );
+        // Start before the 30-day cap is clamped.
+        lock(&md.kline_calls).clear();
+        let far = now - 40 * 24 * 60 * MIN;
+        engine.backfill_since(&btc, Interval::M1, far).await;
+        assert_eq!(lock(&md.kline_calls)[0].0, now - 30 * 24 * 60 * MIN);
+        // A future start: the plain backfill (last 3 bars).
+        let got = engine.backfill_since(&btc, Interval::M1, now + 1).await;
+        assert_eq!(got.len(), 3);
+        // A failing fetch yields nothing.
+        *lock(&md.history) = None;
+        assert!(engine
+            .backfill_since(&btc, Interval::M1, T0)
+            .await
+            .is_empty());
     }
 
     #[tokio::test]
