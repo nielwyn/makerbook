@@ -52,7 +52,7 @@
 			const s = c.addSeries(LineSeries, {
 				color: l.color,
 				lineWidth: 2,
-				lineStyle: l.dashed ? LineStyle.Dashed : LineStyle.Solid,
+				lineStyle: l.dotted ? LineStyle.Dotted : l.dashed ? LineStyle.Dashed : LineStyle.Solid,
 				priceLineVisible: false,
 				lastValueVisible: !l.dashed,
 				title: ''
@@ -112,7 +112,7 @@
 						y2="3"
 						stroke={l.color}
 						stroke-width="2"
-						stroke-dasharray={l.dashed ? '4 3' : undefined}
+						stroke-dasharray={l.dotted ? '1.5 2.5' : l.dashed ? '4 3' : undefined}
 					/>
 				</svg>
 				<span>{l.label}</span>

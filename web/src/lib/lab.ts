@@ -5,8 +5,13 @@ import type { KeyCheckStatus, LabHealth, LabStrategy } from './types';
 
 /** Categorical line colours, fixed order, validated for the dark chart surface (#0f172a). */
 export const SERIES_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b', '#0aac23'];
-/** Buy-and-hold reference line: neutral, dashed. */
+/** Buy-and-hold reference line: neutral, dashed (fallback for symbols without their own). */
 export const BH_COLOR = '#94a3b8';
+/** Per-symbol buy-and-hold colour and dash, so two coins' "just holding" lines differ. */
+export const BH_STYLES: Record<string, { color: string; dotted: boolean }> = {
+	BTCUSDT: { color: '#e2e8f0', dotted: false },
+	ETHUSDT: { color: '#a78bfa', dotted: true }
+};
 /** Strategies past the colour count (shown only one at a time). */
 export const EXTRA_COLOR = '#cbd5e1';
 
@@ -203,6 +208,8 @@ export interface ChartLine {
 	label: string;
 	color: string;
 	dashed: boolean;
+	/** Dotted instead of dashed (only with dashed). */
+	dotted?: boolean;
 	data: { time: number; value: number }[];
 }
 
@@ -253,9 +260,12 @@ export function chartLines(all: LabStrategy[], selectedId: string | null): Chart
 	for (const [symbol, s] of bhBy) {
 		lines.push({
 			id: 'bh-' + symbol,
-			label: `Buy & hold ${symbol}` + (selectedId === null ? ` (since ${s.name} start)` : ''),
-			color: BH_COLOR,
+			label:
+				`Just holding ${symbol.replace(/USDT$/, '')}` +
+				(selectedId === null ? ` (from ${s.name} start)` : ''),
+			color: BH_STYLES[symbol]?.color ?? BH_COLOR,
 			dashed: true,
+			dotted: BH_STYLES[symbol]?.dotted ?? false,
 			data: toDaily(s.points.map((p) => ({ ts_ms: p.ts_ms, v: p.bh_return_pct })))
 		});
 	}

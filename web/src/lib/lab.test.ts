@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	bhApproxMark,
 	BH_COLOR,
+	BH_STYLES,
 	SERIES_COLORS,
 	ageText,
 	canonicalParams,
@@ -210,7 +211,8 @@ describe('chartLines', () => {
 		expect(lines.map((l) => l.id)).toEqual(['a', 'b', 'bh-BTCUSDT']);
 		expect(lines[0]!.color).toBe(SERIES_COLORS[0]);
 		expect(lines[1]!.color).toBe(SERIES_COLORS[1]);
-		expect(lines[2]!.color).toBe(BH_COLOR);
+		expect(lines[2]!.color).toBe(BH_STYLES.BTCUSDT!.color);
+		expect(lines[2]!.label).toBe('Just holding BTC (from A start)');
 		expect(lines[2]!.dashed).toBe(true);
 		expect(lines[2]!.data.map((d) => d.value)).toEqual([0, 3, 4]);
 		expect(lines[0]!.data.map((d) => d.time)).toEqual([0, 86_400, 2 * 86_400]);
@@ -276,5 +278,27 @@ describe('liveAges / liveItem', () => {
 		);
 		expect(liveItem(liveAges(seen, ['BTCUSDT', 'ETHUSDT'], 999_999)).level).toBe('bad');
 		expect(liveItem(liveAges(new Map(), ['BTCUSDT'], 5)).value).toBe('waiting…');
+	});
+});
+
+describe('chartLines buy-and-hold styles', () => {
+	const mk = (id: string, symbol: string, start: number) =>
+		({
+			strategy_id: id,
+			name: id,
+			symbol,
+			start_ms: start,
+			points: [{ ts_ms: start, return_pct: '0', bh_return_pct: '0' }]
+		}) as unknown as LabStrategy;
+	it('BTC and ETH holding lines differ in colour and dash; unknown symbol falls back', () => {
+		const lines = chartLines(
+			[mk('x', 'BTCUSDT', 0), mk('y', 'ETHUSDT', 0), mk('z', 'SOLUSDT', 0)],
+			null
+		);
+		const bh = Object.fromEntries(lines.filter((l) => l.dashed).map((l) => [l.id, l]));
+		expect(bh['bh-BTCUSDT']!.color).not.toBe(bh['bh-ETHUSDT']!.color);
+		expect(bh['bh-BTCUSDT']!.dotted).toBe(false);
+		expect(bh['bh-ETHUSDT']!.dotted).toBe(true);
+		expect(bh['bh-SOLUSDT']!.color).toBe(BH_COLOR);
 	});
 });
