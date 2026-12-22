@@ -8,7 +8,7 @@ import {
 	subDec,
 	visibleFills
 } from './dashboard';
-import type { Fill, Position, Strategy } from './types';
+import type { Fill, LabStrategy, Strategy } from './types';
 
 const strat = {
 	id: 's',
