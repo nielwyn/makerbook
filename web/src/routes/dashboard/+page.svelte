@@ -266,9 +266,8 @@
 				<span class="text-sm font-normal text-slate-400">USDT</span>{:else}
 				<span class="text-sm font-normal text-slate-500">Loading…</span>{/if}
 		</p>
-		<details class="ml-auto text-sm">
-			<summary class="cursor-pointer text-slate-400">Chart options</summary>
-			<div class="mt-2 flex gap-3">
+		<div class="ml-auto text-sm">
+			<div class="flex gap-3">
 				<div>
 					<label for="dash-symbol" class="block text-xs text-slate-400">Market</label>
 					<select
@@ -290,7 +289,7 @@
 					</select>
 				</div>
 			</div>
-		</details>
+		</div>
 	</div>
 	{#if chartError}<p class="mb-2 text-sm text-red-400" role="alert">{chartError}</p>{/if}
 	<CandleChart {candles} height={260} />

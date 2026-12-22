@@ -121,4 +121,14 @@
 			{@render children()}
 		{/if}
 	</main>
+	<footer class="mx-auto max-w-7xl px-4 pb-4 text-xs text-slate-500">
+		Charts by <a
+			class="underline hover:text-slate-300"
+			href="https://www.tradingview.com/"
+			target="_blank"
+			rel="noopener noreferrer"
+		>
+			TradingView
+		</a>
+	</footer>
 </div>

@@ -28,7 +28,12 @@
 		const c = createChart(el, {
 			height,
 			autoSize: true,
-			layout: { background: { type: ColorType.Solid, color: '#0f172a' }, textColor: '#cbd5e1' },
+			layout: {
+				background: { type: ColorType.Solid, color: '#0f172a' },
+				textColor: '#cbd5e1',
+				// Logo off; the licence attribution is the "Charts by TradingView" link in the layout footer.
+				attributionLogo: false
+			},
 			grid: { vertLines: { color: '#1e293b' }, horzLines: { color: '#1e293b' } },
 			timeScale: { timeVisible: true, secondsVisible: false }
 		});
