@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	bhApproxMark,
 	BH_COLOR,
 	SERIES_COLORS,
 	ageText,
@@ -44,6 +45,8 @@ function strat(over: Partial<LabStrategy>): LabStrategy {
 		mark_price: null,
 		mark_ms: null,
 		bh_start_price: null,
+		bh_start_ms: null,
+		bh_approx: false,
 		bh_return_pct: null,
 		points: [],
 		...over
@@ -113,6 +116,12 @@ describe('vsBuyHold / daysSince / ageText', () => {
 		expect(vsBuyHold({ return_pct: '1.10', bh_return_pct: '1.2' })).toBe('behind');
 		expect(vsBuyHold({ return_pct: '1.0', bh_return_pct: '1' })).toBe('even');
 		expect(vsBuyHold({ return_pct: '1', bh_return_pct: null })).toBe('unknown');
+	});
+
+	it('marks an approximate just-holding start with ≈', () => {
+		expect(bhApproxMark({ bh_approx: true, bh_return_pct: '-1.5' })).toBe('≈ ');
+		expect(bhApproxMark({ bh_approx: false, bh_return_pct: '-1.5' })).toBe('');
+		expect(bhApproxMark({ bh_approx: true, bh_return_pct: null })).toBe('');
 	});
 	it('counts whole days', () => {
 		expect(daysSince(0, DAY - 1)).toBe(0);

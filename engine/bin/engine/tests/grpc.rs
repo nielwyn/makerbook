@@ -1607,6 +1607,24 @@ async fn stream_market_sends_backfill_oldest_first_then_live() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_market_backfill_from_header_reaches_back_further() {
+    let mut h = harness_backfill(false, None, 2).await;
+    *h.md.klines.lock().unwrap() = (-5..0).map(|i| candle_1m(i, dec!(100))).collect();
+    let mut req = tonic::Request::new(pb::StreamMarketRequest {
+        symbol: "BTCUSDT".into(),
+        interval: pb::Interval::Interval1m.into(),
+    });
+    req.metadata_mut().insert(
+        "x-backfill-from-ms",
+        (T0 - 5 * MIN).to_string().parse().unwrap(),
+    );
+    let mut s = h.client.stream_market(req).await.unwrap().into_inner();
+    for i in -5..0 {
+        assert_eq!(next_candle(&mut s).await.open_time_ms, T0 + i * MIN);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_market_backfill_failure_is_live_only() {
     let mut h = harness_backfill(false, None, 3).await;
     *h.md.klines.lock().unwrap() = (-5..0).map(|i| candle_1m(i, dec!(100))).collect();

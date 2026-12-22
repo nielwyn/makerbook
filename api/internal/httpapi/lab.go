@@ -44,7 +44,11 @@ type labSummaryOut struct {
 func (a *api) labSummary(w http.ResponseWriter, r *http.Request) {
 	uid := userID(r)
 	now := time.Now().UnixMilli()
-	items, err := a.Store.LabSummary(r.Context(), uid, now)
+	var live map[string]store.Mark
+	if a.Markets != nil {
+		live = a.Markets.LiveMarks()
+	}
+	items, err := a.Store.LabSummary(r.Context(), uid, now, live)
 	if err != nil {
 		internal(w, a.Log, r, "lab summary", err)
 		return

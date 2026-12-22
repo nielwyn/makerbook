@@ -87,6 +87,11 @@ export function vsBuyHold(
 	return c > 0 ? 'ahead' : c < 0 ? 'behind' : 'even';
 }
 
+/** "≈ " in front of a Just holding figure whose start price is only approximate, else "". */
+export function bhApproxMark(s: Pick<LabStrategy, 'bh_approx' | 'bh_return_pct'>): string {
+	return s.bh_approx && s.bh_return_pct !== null ? '≈ ' : '';
+}
+
 /** Whole days since start (at least 0). */
 export function daysSince(startMs: number, nowMs: number): number {
 	return Math.max(0, Math.floor((nowMs - startMs) / 86_400_000));

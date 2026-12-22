@@ -40,7 +40,7 @@ func TestComputeLab(t *testing.T) {
 	marks := []Mark{{start + day - 1, d("120")}, {start + 2*day - 1, d("80")}, {start + 3*day - 1, d("150")}}
 
 	t.Run("no fills, no marks", func(t *testing.T) {
-		r := ComputeLab(d("1000"), "BTCUSDT", start, nil, nil, nil)
+		r := ComputeLab(d("1000"), "BTCUSDT", start, nil, nil, LabPrices{})
 		if !r.Equity.Equal(d("1000")) || !r.ReturnPct.IsZero() || !r.MaxDrawdownPct.IsZero() || r.Trades != 0 ||
 			r.MarkPrice != nil || r.BHReturnPct != nil || r.BHStartPrice != nil || len(r.Points) != 1 || r.Points[0].BHReturnPct != nil {
 			t.Fatalf("%+v", r)
@@ -48,9 +48,39 @@ func TestComputeLab(t *testing.T) {
 	})
 
 	t.Run("holding usdt, b&h moves", func(t *testing.T) {
-		r := ComputeLab(d("1000"), "BTCUSDT", start, nil, marks, &Mark{start - 5, d("100")})
-		if !r.Equity.Equal(d("1000")) || !r.ReturnPct.IsZero() || !r.ExposurePct.IsZero() || decStr(r.BHReturnPct) != "50" ||
-			len(r.Points) != 4 || decStr(r.Points[2].BHReturnPct) != "-20" || decStr(r.Points[0].BHReturnPct) != "0" {
+		r := ComputeLab(d("1000"), "BTCUSDT", start, nil, marks, LabPrices{Start: &Mark{start - 5, d("100")}})
+		// B&H after the 0.1 % buy fee: 150/100 × 0.999 − 1 = 49.85 %; at the start only the fee.
+		if !r.Equity.Equal(d("1000")) || !r.ReturnPct.IsZero() || !r.ExposurePct.IsZero() || decStr(r.BHReturnPct) != "49.85" ||
+			len(r.Points) != 4 || decStr(r.Points[2].BHReturnPct) != "-20.08" || decStr(r.Points[0].BHReturnPct) != "-0.1" {
+			t.Fatalf("%+v", r)
+		}
+		if r.BHApprox || r.BHStartMs == nil || *r.BHStartMs != start-5 {
+			t.Fatalf("start %v approx %v", r.BHStartMs, r.BHApprox)
+		}
+	})
+
+	t.Run("now price marks equity and b&h alike, with a final point", func(t *testing.T) {
+		now := &Mark{start + 3*day + 5000, d("200")}
+		r := ComputeLab(d("1000"), "BTCUSDT", start, []LabFill{buy}, marks, LabPrices{Start: &Mark{start, d("100")}, Now: now})
+		// quote 499.5, qty 5 at 200 → 1499.5 (+49.95 %); B&H 200/100 × 0.999 − 1 = 99.8 %.
+		if !r.Equity.Equal(d("1499.5")) || !r.ReturnPct.Equal(d("49.95")) || decStr(r.BHReturnPct) != "99.8" ||
+			r.MarkPrice == nil || !r.MarkPrice.Equal(d("200")) || *r.MarkMs != now.TsMs {
+			t.Fatalf("%+v", r)
+		}
+		last := r.Points[len(r.Points)-1]
+		if len(r.Points) != 5 || last.TsMs != now.TsMs || !last.Equity.Equal(d("1499.5")) || decStr(last.BHReturnPct) != "99.8" {
+			t.Fatalf("points %+v", r.Points)
+		}
+		// A now price at the last mark's time adds no point.
+		r = ComputeLab(d("1000"), "BTCUSDT", start, nil, marks, LabPrices{Start: &Mark{start, d("100")}, Now: &Mark{marks[2].TsMs, d("150")}})
+		if len(r.Points) != 4 {
+			t.Fatalf("points %d", len(r.Points))
+		}
+	})
+
+	t.Run("no start price: first mark, approximate", func(t *testing.T) {
+		r := ComputeLab(d("1000"), "BTCUSDT", start, nil, marks, LabPrices{})
+		if !r.BHApprox || r.BHStartMs == nil || *r.BHStartMs != marks[0].TsMs || decStr(r.BHStartPrice) != "120" {
 			t.Fatalf("%+v", r)
 		}
 	})
@@ -60,7 +90,7 @@ func TestComputeLab(t *testing.T) {
 		// Mark 120 → 399.5+719.88 = 1119.38 (peak). Mark 80 → 399.5+479.92 = 879.42:
 		// dd = (1119.38-879.42)/1119.38 = 21.4369…%. Sell 3@150 at the day-2 close time+1
 		// (after the 80 mark): quote 849.5, qty 2.999. Mark 150 → 849.5+449.85 = 1299.35.
-		r := ComputeLab(d("1000"), "BTCUSDT", start, []LabFill{buy, buy2, sell}, marks, nil)
+		r := ComputeLab(d("1000"), "BTCUSDT", start, []LabFill{buy, buy2, sell}, marks, LabPrices{})
 		if !r.Equity.Equal(d("1299.35")) || !r.ReturnPct.Equal(d("29.935")) {
 			t.Fatalf("equity %s return %s", r.Equity, r.ReturnPct)
 		}
@@ -70,8 +100,8 @@ func TestComputeLab(t *testing.T) {
 		if r.Trades != 2 || r.Fills != 3 || !r.BaseQty.Equal(d("2.999")) || !r.QuoteQty.Equal(d("849.5")) {
 			t.Fatalf("trades %d fills %d qty %s quote %s", r.Trades, r.Fills, r.BaseQty, r.QuoteQty)
 		}
-		// Exposure 449.85 / 1299.35 = 34.6212%. B&H start = first mark (no base) 120 → 150 = 25%.
-		if !r.ExposurePct.Equal(d("34.6212")) || decStr(r.BHStartPrice) != "120" || decStr(r.BHReturnPct) != "25" {
+		// Exposure 449.85 / 1299.35 = 34.6212%. B&H start = first mark (no base) 120 → 150, after fee = 24.875%.
+		if !r.ExposurePct.Equal(d("34.6212")) || decStr(r.BHStartPrice) != "120" || decStr(r.BHReturnPct) != "24.875" {
 			t.Fatalf("exposure %s bh %s/%s", r.ExposurePct, decStr(r.BHStartPrice), decStr(r.BHReturnPct))
 		}
 		if len(r.Points) != 4 || !r.Points[1].Equity.Equal(d("1119.38")) || !r.Points[2].ReturnPct.Equal(d("-12.058")) ||
@@ -81,7 +111,7 @@ func TestComputeLab(t *testing.T) {
 	})
 
 	t.Run("fill price marks before any candle", func(t *testing.T) {
-		r := ComputeLab(d("1000"), "BTCUSDT", start, []LabFill{buy}, nil, nil)
+		r := ComputeLab(d("1000"), "BTCUSDT", start, []LabFill{buy}, nil, LabPrices{})
 		// quote 499.5 + 5×100 = 999.5: −0.05 %, dd 0.05 %, exposure 50.025…%.
 		if !r.Equity.Equal(d("999.5")) || !r.ReturnPct.Equal(d("-0.05")) || !r.MaxDrawdownPct.Equal(d("0.05")) ||
 			!r.ExposurePct.Equal(d("50.025")) || r.BHReturnPct != nil {
@@ -160,7 +190,7 @@ func TestLabSummaryDB(t *testing.T) {
 	}}})
 
 	now := start + 2*day + 3_600_000
-	got, err := s.LabSummary(ctx, user, now)
+	got, err := s.LabSummary(ctx, user, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,14 +199,62 @@ func TestLabSummaryDB(t *testing.T) {
 	}
 	r := got[0]
 	// quote 500, qty 5. Day 20 last close 110 → 1050; day 21 last close 95 → 975 (dd from 1050:
-	// 7.1428…%). B&H 100 → 95 = −5 %.
+	// 7.1428…%). B&H 100 → 95 after the buy fee = −5.095 %, approximate (no 1m start candle).
 	if len(r.Points) != 3 || !r.Points[1].Equity.Equal(d("1050")) || !r.Equity.Equal(d("975")) ||
 		!r.ReturnPct.Equal(d("-2.5")) || !r.MaxDrawdownPct.Equal(d("7.1429")) {
 		t.Fatalf("result %+v", r.LabResult)
 	}
-	if decStr(r.BHStartPrice) != "100" || decStr(r.BHReturnPct) != "-5" || r.Trades != 1 || r.MarkMs == nil ||
+	if decStr(r.BHStartPrice) != "100" || decStr(r.BHReturnPct) != "-5.095" || !r.BHApprox || r.Trades != 1 || r.MarkMs == nil ||
 		*r.MarkMs != start+day+180_000-1 {
 		t.Fatalf("bh %s/%s trades %d mark %v", decStr(r.BHStartPrice), decStr(r.BHReturnPct), r.Trades, r.MarkMs)
+	}
+
+	// A 1m candle covering the start becomes the exact start price (close 102).
+	candle("1m", start-30_000, 60_000, "102")
+	got, err = s.LabSummary(ctx, user, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = got[0]
+	// 95/102 × 0.999 − 1 = −6.9559 %.
+	if decStr(r.BHStartPrice) != "102" || r.BHApprox || *r.BHStartMs != start+29_999 || decStr(r.BHReturnPct) != "-6.9559" {
+		t.Fatalf("1m start: %s %v %v %s", decStr(r.BHStartPrice), r.BHApprox, r.BHStartMs, decStr(r.BHReturnPct))
+	}
+	// A live price newer than the newest close is the now price for equity and B&H.
+	live := map[string]Mark{"BTCUSDT": {TsMs: now - 1000, Price: d("99")}}
+	got, err = s.LabSummary(ctx, user, now, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = got[0]
+	// equity 500 + 5×99 = 995 (−0.5 %); B&H 99/102 × 0.999 − 1 = −3.0397 %.
+	if !r.Equity.Equal(d("995")) || !r.ReturnPct.Equal(d("-0.5")) || decStr(r.BHReturnPct) != "-3.0382" ||
+		len(r.Points) != 4 || r.Points[3].TsMs != now-1000 {
+		t.Fatalf("live: %+v", r.LabResult)
+	}
+
+	// Backfill start: 5 min before the strategy's creation until a 1m candle near it is stored
+	// (then the newest stored 1m open).
+	from, err := s.Backfill1mFrom(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := from["BTCUSDT"]; ok {
+		t.Fatalf("stopped/draft strategies must not need a backfill: %v", from)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE strategies SET state = 'running' WHERE id = $1", st.ID); err != nil {
+		t.Fatal(err)
+	}
+	from, err = s.Backfill1mFrom(ctx)
+	if err != nil || from["BTCUSDT"] != start+day+120_000 {
+		t.Fatalf("with stored 1m: %v %v", from, err)
+	}
+	if _, err := pool.Exec(ctx, "DELETE FROM candles WHERE interval = '1m' AND open_time = $1", msToTS(start-30_000)); err != nil {
+		t.Fatal(err)
+	}
+	from, err = s.Backfill1mFrom(ctx)
+	if err != nil || from["BTCUSDT"] != start-5*60_000 {
+		t.Fatalf("no 1m at start: %v %v", from, err)
 	}
 
 	// Halt reason from the newest halted event.

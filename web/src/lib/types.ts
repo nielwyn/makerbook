@@ -398,6 +398,9 @@ export interface LabStrategy {
 	mark_price: Decimal | null;
 	mark_ms: number | null;
 	bh_start_price: Decimal | null;
+	/** Time of bh_start_price; bh_approx = not a 1m close near the strategy's start. */
+	bh_start_ms: number | null;
+	bh_approx: boolean;
 	bh_return_pct: Decimal | null;
 	points: LabPoint[];
 }
