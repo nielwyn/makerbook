@@ -157,19 +157,46 @@ type trendVolParams struct {
 	TargetVol   *Dec    `json:"target_vol"`
 	VolLookback *uint32 `json:"vol_lookback"`
 	Band        *Dec    `json:"band"`
+	// Optional (approved 2026-12-22; defaults keep the prior behaviour).
+	TrendMargin *Dec     `json:"trend_margin"`
+	SmaPeriods  []uint32 `json:"sma_periods"`
 }
 
 var (
-	minTargetVol = decimal.New(5, -2)
-	maxTargetVol = decimal.NewFromInt(2)
-	maxBand      = decimal.New(5, -1)
+	maxTrendMargin = decimal.New(2, -1)
+	minTargetVol   = decimal.New(5, -2)
+	maxTargetVol   = decimal.NewFromInt(2)
+	maxBand        = decimal.New(5, -1)
 )
 
 // validate ports TrendVolParams::validate: 20 <= sma_period <= 400; 0.05 <= target_vol <= 2;
-// 5 <= vol_lookback <= 365; 0 < band <= 0.5.
+// 5 <= vol_lookback <= 365; 0 < band <= 0.5; 0 <= trend_margin <= 0.2; sma_periods (optional,
+// replaces sma_period) has 1 to 5 distinct entries in [20, 400].
 func (p trendVolParams) validate() error {
-	if p.SmaPeriod == nil || *p.SmaPeriod < 20 || *p.SmaPeriod > 400 {
-		return errors.New("params.sma_period must be in [20, 400]")
+	if p.SmaPeriods == nil {
+		if p.SmaPeriod == nil || *p.SmaPeriod < 20 || *p.SmaPeriod > 400 {
+			return errors.New("params.sma_period must be in [20, 400]")
+		}
+	} else {
+		if p.SmaPeriod != nil {
+			return errors.New("params.sma_period and sma_periods are mutually exclusive")
+		}
+		if len(p.SmaPeriods) < 1 || len(p.SmaPeriods) > 5 {
+			return errors.New("params.sma_periods must have 1 to 5 entries")
+		}
+		seen := map[uint32]bool{}
+		for _, v := range p.SmaPeriods {
+			if v < 20 || v > 400 {
+				return errors.New("params.sma_periods entries must be in [20, 400]")
+			}
+			if seen[v] {
+				return errors.New("params.sma_periods entries must be distinct")
+			}
+			seen[v] = true
+		}
+	}
+	if p.TrendMargin != nil && (p.TrendMargin.IsNegative() || p.TrendMargin.GreaterThan(maxTrendMargin)) {
+		return errors.New("params.trend_margin must be in [0, 0.2]")
 	}
 	if p.TargetVol == nil || p.TargetVol.LessThan(minTargetVol) || p.TargetVol.GreaterThan(maxTargetVol) {
 		return errors.New("params.target_vol must be in [0.05, 2]")

@@ -10,6 +10,9 @@ import {
 	validateDcaParams,
 	validateEmaCrossRsiParams,
 	validateTrendVolParams,
+	pctToFraction,
+	fractionToPct,
+	parsePeriodList,
 	parseMlParams,
 	prefixErrors,
 	validateNonNegativeDecimal,
@@ -141,6 +144,51 @@ describe('validateTrendVolParams', () => {
 		['band', { band: '0.6' }]
 	])('rejects %s', (field, patch) => {
 		expect(validateTrendVolParams({ ...tv, ...patch })).toHaveProperty(field);
+	});
+});
+
+describe('trend_vol options (2026-12-22)', () => {
+	const tv = defaultTrendVolParams();
+	it('accepts and rejects trend_margin / sma_periods', () => {
+		expect(validateTrendVolParams({ ...tv, trend_margin: '0.02' })).toEqual({});
+		expect(validateTrendVolParams({ ...tv, trend_margin: '0.2' })).toEqual({});
+		expect(validateTrendVolParams({ ...tv, trend_margin: '0.21' })).toHaveProperty('trend_margin');
+		expect(validateTrendVolParams({ ...tv, trend_margin: '-0.1' })).toHaveProperty('trend_margin');
+		const { sma_period: _drop, ...rest } = tv;
+		void _drop;
+		expect(validateTrendVolParams({ ...rest, sma_periods: [50, 100, 200] })).toEqual({});
+		expect(validateTrendVolParams({ ...rest, sma_periods: [] })).toHaveProperty('sma_periods');
+		expect(validateTrendVolParams({ ...rest, sma_periods: [19, 50] })).toHaveProperty(
+			'sma_periods'
+		);
+		expect(validateTrendVolParams({ ...rest, sma_periods: [50, 50] })).toHaveProperty(
+			'sma_periods'
+		);
+		expect(
+			validateTrendVolParams({ ...rest, sma_periods: [20, 30, 40, 50, 60, 70] })
+		).toHaveProperty('sma_periods');
+		expect(validateTrendVolParams({ ...tv, sma_periods: [50, 100] })).toHaveProperty('sma_period');
+	});
+	it('converts percent and fraction both ways', () => {
+		expect(pctToFraction('2')).toBe('0.02');
+		expect(pctToFraction('2.5')).toBe('0.025');
+		expect(pctToFraction('0.5')).toBe('0.005');
+		expect(pctToFraction('20')).toBe('0.2');
+		expect(pctToFraction('0')).toBe('0');
+		expect(pctToFraction('100')).toBe('1');
+		expect(pctToFraction('abc')).toBeNull();
+		expect(pctToFraction('-1')).toBeNull();
+		expect(fractionToPct('0.02')).toBe('2');
+		expect(fractionToPct('0.025')).toBe('2.5');
+		expect(fractionToPct('0.2')).toBe('20');
+		expect(fractionToPct('0')).toBe('');
+		expect(fractionToPct(undefined)).toBe('');
+	});
+	it('parses the trend length list', () => {
+		expect(parsePeriodList('')).toEqual({ value: null, error: null });
+		expect(parsePeriodList('50, 100,200')).toEqual({ value: [50, 100, 200], error: null });
+		expect(parsePeriodList('50 100').value).toEqual([50, 100]);
+		expect(parsePeriodList('50, x').error).not.toBeNull();
 	});
 });
 

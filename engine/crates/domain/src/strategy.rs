@@ -273,7 +273,9 @@ impl EmaCrossRsiParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrendVolParams {
-    /// SMA length in candles (trend filter).
+    /// SMA length in candles (trend filter). Required unless `sma_periods` is set (then it
+    /// must be absent; 0 means "not set").
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub sma_period: u32,
     /// Target annualized volatility, decimal (0.4 = 40%).
     pub target_vol: Decimal,
@@ -281,14 +283,59 @@ pub struct TrendVolParams {
     pub vol_lookback: u32,
     /// Rebalance band on the target exposure (0.1 = 10 percentage points).
     pub band: Decimal,
+    /// Hysteresis on the trend gate (approved 2026-12-22, optional, default 0 keeps the prior
+    /// behaviour): the gate turns on only above SMA x (1 + m), off only below SMA x (1 - m).
+    #[serde(default, skip_serializing_if = "Decimal::is_zero")]
+    pub trend_margin: Decimal,
+    /// Ensemble of 1..=5 SMA lengths (approved 2026-12-22, optional): replaces `sma_period`;
+    /// the trend weight is the fraction of SMAs the close is above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sma_periods: Option<Vec<u32>>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl TrendVolParams {
-    /// 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365;
-    /// 0 < band <= 0.5.
+    /// The SMA lengths in use: `sma_periods` when set, else `[sma_period]`.
+    pub fn periods(&self) -> Vec<u32> {
+        match &self.sma_periods {
+            Some(v) => v.clone(),
+            None => vec![self.sma_period],
+        }
+    }
+
+    /// 20 <= sma_period <= 400 (or 1..=5 distinct sma_periods, each in [20, 400], and no
+    /// sma_period); 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5;
+    /// 0 <= trend_margin <= 0.2.
     pub fn validate(&self) -> Result<(), DomainError> {
-        if !(20..=400).contains(&self.sma_period) {
-            return invalid("sma_period must be in [20, 400]");
+        match &self.sma_periods {
+            None => {
+                if !(20..=400).contains(&self.sma_period) {
+                    return invalid("sma_period must be in [20, 400]");
+                }
+            }
+            Some(v) => {
+                if self.sma_period != 0 {
+                    return invalid("sma_period and sma_periods are mutually exclusive");
+                }
+                if v.is_empty() || v.len() > 5 {
+                    return invalid("sma_periods must have 1 to 5 entries");
+                }
+                if v.iter().any(|p| !(20..=400).contains(p)) {
+                    return invalid("sma_periods entries must be in [20, 400]");
+                }
+                let mut sorted = v.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if sorted.len() != v.len() {
+                    return invalid("sma_periods entries must be distinct");
+                }
+            }
+        }
+        if self.trend_margin < Decimal::ZERO || self.trend_margin > Decimal::new(2, 1) {
+            return invalid("trend_margin must be in [0, 0.2]");
         }
         if self.target_vol < Decimal::new(5, 2) || self.target_vol > Decimal::TWO {
             return invalid("target_vol must be in [0.05, 2]");
@@ -459,6 +506,87 @@ mod tests {
         .is_err());
         let j = serde_json::to_value(limits()).unwrap();
         assert_eq!(j["max_order_quote"], "100");
+    }
+
+    #[test]
+    fn trend_vol_optional_params() {
+        // Defaults: old JSON parses, margin 0, no ensemble, and serializes unchanged.
+        let p = tv();
+        assert_eq!(p.trend_margin, Decimal::ZERO);
+        assert_eq!(p.sma_periods, None);
+        assert_eq!(p.periods(), vec![50]);
+        let j = serde_json::to_value(&p).unwrap();
+        assert!(j.get("trend_margin").is_none() && j.get("sma_periods").is_none());
+        for ok in [
+            TrendVolParams {
+                trend_margin: dec!(0.02),
+                ..tv()
+            },
+            TrendVolParams {
+                trend_margin: dec!(0.2),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![50, 100, 200]),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![20, 50, 100, 200, 400]),
+                ..tv()
+            },
+        ] {
+            assert!(ok.validate().is_ok(), "{ok:?}");
+        }
+        for bad in [
+            TrendVolParams {
+                trend_margin: dec!(0.21),
+                ..tv()
+            },
+            TrendVolParams {
+                trend_margin: dec!(-0.01),
+                ..tv()
+            },
+            // sma_period set together with sma_periods.
+            TrendVolParams {
+                sma_periods: Some(vec![50, 100]),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![]),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![20, 30, 40, 50, 60, 70]),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![19, 50]),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![50, 401]),
+                ..tv()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![50, 50]),
+                ..tv()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let e: TrendVolParams = serde_json::from_str(
+            r#"{"sma_periods":[50,100,200],"target_vol":"0.4","vol_lookback":30,"band":"0.1"}"#,
+        )
+        .unwrap();
+        assert!(e.validate().is_ok());
+        assert_eq!(e.periods(), vec![50, 100, 200]);
     }
 
     fn dca() -> DcaParams {

@@ -22,6 +22,9 @@
 		defaultTrendVolParams,
 		defaultRiskLimits,
 		parseMlParams,
+		parsePeriodList,
+		pctToFraction,
+		fractionToPct,
 		prefixErrors,
 		validateDcaParams,
 		validateEmaCrossRsiParams,
@@ -57,7 +60,13 @@
 				s?.kind === 'ema_cross_rsi'
 					? { ...(s.params as EmaCrossRsiParams) }
 					: defaultEmaCrossRsiParams(),
-			tv: s?.kind === 'trend_vol' ? { ...(s.params as TrendVolParams) } : defaultTrendVolParams(),
+			tv:
+				s?.kind === 'trend_vol'
+					? {
+							...(s.params as TrendVolParams),
+							sma_period: (s.params as TrendVolParams).sma_period ?? 50
+						}
+					: defaultTrendVolParams(),
 			mlText: s?.kind === 'ml' ? JSON.stringify(s.params, null, 2) : '{}',
 			risk: s ? { ...s.risk_limits } : defaultRiskLimits(),
 			initialQuote: s?.initial_quote_balance ?? '1000'
@@ -76,6 +85,8 @@
 	let mlText = $state(start.mlText);
 	let risk = $state<RiskLimits>(start.risk);
 	let initialQuote = $state(start.initialQuote);
+	let marginPct = $state(fractionToPct(start.tv.trend_margin));
+	let periodsText = $state((start.tv.sma_periods ?? []).join(', '));
 	let maxBuysText = $state(start.dca.max_buys === null ? '' : String(start.dca.max_buys));
 
 	let errors = $state<FieldErrors>({});
@@ -107,7 +118,25 @@
 			params = p;
 		} else if (kind === 'trend_vol') {
 			const p: TrendVolParams = { ...tv };
-			errs = { ...errs, ...prefixErrors('params', validateTrendVolParams(p)) };
+			delete p.trend_margin;
+			delete p.sma_periods;
+			const extra: FieldErrors = {};
+			const pct = marginPct.trim();
+			if (pct !== '') {
+				const frac = pctToFraction(pct);
+				if (frac === null || parseFloat(pct) > 20) extra.trend_margin = 'must be 0 to 20 (%)';
+				else if (frac !== '0') p.trend_margin = frac;
+			}
+			const list = parsePeriodList(periodsText);
+			if (list.error) extra.sma_periods = list.error;
+			else if (list.value) {
+				p.sma_periods = list.value;
+				delete p.sma_period;
+			}
+			const e = validateTrendVolParams(p);
+			if (extra.trend_margin) delete e.trend_margin;
+			if (extra.sma_periods) delete e.sma_periods;
+			errs = { ...errs, ...prefixErrors('params', { ...e, ...extra }) };
 			params = p;
 		} else {
 			const r = parseMlParams(mlText);
@@ -320,6 +349,7 @@
 						max="400"
 						step="1"
 						bind:value={tv.sma_period}
+						disabled={periodsText.trim() !== ''}
 					/>
 					{@render err('params.sma_period')}
 				</div>
@@ -350,6 +380,35 @@
 					<label class={labelCls} for={fid('tv-b')}>Dead zone around trend (0.1 = 10%)</label>
 					<input id={fid('tv-b')} class={inputCls} inputmode="decimal" bind:value={tv.band} />
 					{@render err('params.band')}
+				</div>
+				<div>
+					<label class={labelCls} for={fid('tv-m')}>Trend margin (%)</label>
+					<input
+						id={fid('tv-m')}
+						class={inputCls}
+						inputmode="decimal"
+						placeholder="0"
+						bind:value={marginPct}
+					/>
+					<p class="mt-1 text-xs text-slate-500">
+						Wait until price is this far past the average before switching; fewer back-and-forth
+						trades.
+					</p>
+					{@render err('params.trend_margin')}
+				</div>
+				<div>
+					<label class={labelCls} for={fid('tv-ens')}>Use several trend lengths (days)</label>
+					<input
+						id={fid('tv-ens')}
+						class={inputCls}
+						placeholder="optional, e.g. 50, 100, 200"
+						bind:value={periodsText}
+					/>
+					<p class="mt-1 text-xs text-slate-500">
+						Holds more the more of these averages the price is above. Replaces the single trend
+						length.
+					</p>
+					{@render err('params.sma_periods')}
 				</div>
 			</div>
 		{:else}

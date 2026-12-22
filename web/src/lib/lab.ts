@@ -1,6 +1,7 @@
 // Paper strategy lab helpers (pure; unit-tested). Decimals stay strings: comparisons use
 // cmpDecimal; numbers appear only for chart pixels (01 §2 exception, marked below).
 import { cmpDecimal, parseDecimal } from './format';
+import { fractionToPct } from './validate';
 import type { KeyCheckStatus, LabHealth, LabStrategy } from './types';
 
 /** Categorical line colours, fixed order, validated for the dark chart surface (#0f172a). */
@@ -67,13 +68,22 @@ export function findTwins(items: LabStrategy[]): TwinPair[] {
 	return out;
 }
 
+/** Plain trend_vol summary; the 2026-12-22 options show only when set. */
+function trendVolSummary(p: Record<string, unknown>, v: (k: string) => string): string {
+	const list = Array.isArray(p.sma_periods) ? (p.sma_periods as number[]) : null;
+	const trend = list && list.length > 0 ? `Trends ${list.join('/')}d` : `Trend ${v('sma_period')}d`;
+	const pct = fractionToPct(p.trend_margin);
+	const margin = pct === '' ? '' : ` · switch margin ${pct}%`;
+	return `${trend} · swing ${v('target_vol')} · look-back ${v('vol_lookback')}d · dead zone ${v('band')}${margin}`;
+}
+
 /** Short, plain description of the key parameters. */
 export function keyParams(s: Pick<LabStrategy, 'kind' | 'params'>): string {
 	const p = (s.params ?? {}) as Record<string, unknown>;
 	const v = (k: string) => (p[k] === undefined || p[k] === null ? '—' : String(p[k]));
 	switch (s.kind) {
 		case 'trend_vol':
-			return `Trend ${v('sma_period')}d · swing ${v('target_vol')} · look-back ${v('vol_lookback')}d · dead zone ${v('band')}`;
+			return trendVolSummary(p, v);
 		case 'ema_cross_rsi':
 			return `EMA ${v('fast_period')}/${v('slow_period')} · RSI ${v('rsi_period')} · ${v('quote_amount')} per buy`;
 		case 'dca':

@@ -33,6 +33,8 @@ fn exposures_match_python_reference() {
             target_vol: dec(case["target_vol"].as_str().unwrap()),
             vol_lookback: case["vol_lookback"].as_u64().unwrap() as u32,
             band: dec(case["band"].as_str().unwrap()),
+            trend_margin: Decimal::ZERO,
+            sma_periods: None,
         };
         let raw = case["raw"].as_array().unwrap();
         let held = case["held"].as_array().unwrap();

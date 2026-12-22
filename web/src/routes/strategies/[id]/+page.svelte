@@ -2,6 +2,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { api, ApiError } from '$lib/api';
+	import { fractionToPct } from '$lib/validate';
 	import FillsTable from '$lib/components/FillsTable.svelte';
 	import OrdersTable from '$lib/components/OrdersTable.svelte';
 	import Pagination from '$lib/components/Pagination.svelte';
@@ -26,8 +27,19 @@
 		sma_period: 'Trend length (days)',
 		target_vol: 'Target yearly swing',
 		vol_lookback: 'Swing look-back (days)',
-		band: 'Dead zone around trend'
+		band: 'Dead zone around trend',
+		trend_margin: 'Trend margin',
+		sma_periods: 'Trend lengths (days)'
 	};
+	// Plain display of the optional trend_vol params; null hides the row (not set).
+	function paramShown(k: string, v: unknown): string | null {
+		if (k === 'trend_margin') {
+			const pct = fractionToPct(v);
+			return pct === '' ? null : `${pct}%`;
+		}
+		if (k === 'sma_periods') return Array.isArray(v) && v.length > 0 ? v.join(', ') : null;
+		return v === null ? '—' : String(v);
+	}
 	const RISK_LABELS: Record<string, string> = {
 		max_order_quote: 'Max per order (USDT)',
 		max_position_quote: 'Max total held (USDT)',
@@ -172,8 +184,11 @@
 			<h2 class="mb-2 font-semibold">Settings</h2>
 			<dl class="grid grid-cols-2 gap-y-1 text-sm">
 				{#each Object.entries(strategy.params) as [k, v] (k)}
-					<dt class="text-slate-400">{PARAM_LABELS[k] ?? k}</dt>
-					<dd class="font-mono">{v === null ? '—' : String(v)}</dd>
+					{@const shown = paramShown(k, v)}
+					{#if shown !== null}
+						<dt class="text-slate-400">{PARAM_LABELS[k] ?? k}</dt>
+						<dd class="font-mono">{shown}</dd>
+					{/if}
 				{/each}
 			</dl>
 		</div>
