@@ -158,13 +158,20 @@ export function liveAges(
 	});
 }
 
-/** Health item for the live feed: one "SYMBOL age" entry per market, worst age sets the level. */
+/** Below this age a market's prices count as live: shown as a plain ✓, no ticking number. */
+export const LIVE_FRESH_MS = 10_000;
+
+/** Health item for the live feed: "BTC ✓" per fresh market, an age only once it lags. */
 export function liveItem(ages: { symbol: string; ageMs: number | null }[]): HealthItem {
-	const label = 'Live market data';
+	const label = 'Live prices';
 	if (ages.length === 0 || ages.every((a) => a.ageMs === null))
 		return { label, value: 'waiting…', level: 'info' };
 	const value = ages
-		.map((a) => `${a.symbol} ${a.ageMs === null ? 'waiting…' : ageText(a.ageMs) + ' ago'}`)
+		.map((a) => {
+			const coin = a.symbol.replace(/USDT$/, '');
+			if (a.ageMs === null) return `${coin} waiting…`;
+			return a.ageMs <= LIVE_FRESH_MS ? `${coin} ✓` : `${coin} ${ageText(a.ageMs)} ago`;
+		})
 		.join(' · ');
 	const stale = ages.some((a) => a.ageMs !== null && a.ageMs > LIVE_STALE_MS);
 	return { label, value, level: stale ? 'bad' : 'ok' };
