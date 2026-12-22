@@ -1,12 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-	addDec,
 	botStatus,
 	fmtCountdown,
 	fmtLocal,
-	mulDec,
 	nextDecisionMs,
-	pctOf,
 	realMoneySummary,
 	subDec,
 	visibleFills
@@ -22,26 +19,11 @@ const strat = {
 	state: 'running',
 	initial_quote_balance: '20'
 } as Strategy;
-const pos = (qty: string, avg: string, pnl: string) =>
-	({
-		strategy_id: 's',
-		symbol: 'BTCUSDT',
-		qty,
-		avg_entry_price: avg,
-		realized_pnl: pnl
-	}) as Position;
-
-describe('decimal helpers', () => {
-	it('adds, subtracts, multiplies exactly', () => {
-		expect(addDec('0.1', '0.2')).toBe('0.3');
+describe('subDec', () => {
+	it('subtracts exactly', () => {
 		expect(subDec('1', '2.50')).toBe('-1.50');
-		expect(mulDec('0.0002', '45000.5')).toBe('9.00010');
-		expect(addDec('x', '1')).toBeNull();
-	});
-	it('pctOf', () => {
-		expect(pctOf('1', '20')).toBe('5.00');
-		expect(pctOf('-0.5', '20')).toBe('-2.50');
-		expect(pctOf('1', '0')).toBeNull();
+		expect(subDec('18.5', '20')).toBe('-1.5');
+		expect(subDec('x', '1')).toBeNull();
 	});
 });
 
@@ -64,30 +46,43 @@ describe('nextDecisionMs', () => {
 	});
 });
 
+const item = (o: Partial<LabStrategy>) =>
+	({
+		initial_quote: '20',
+		equity: '20',
+		return_pct: '0',
+		base_qty: '0',
+		quote_qty: '20',
+		...o
+	}) as LabStrategy;
+
 describe('realMoneySummary', () => {
 	it('all in USDT', () => {
-		const r = realMoneySummary(strat, pos('0', '0', '1.00'), null);
+		const r = realMoneySummary(strat, item({ equity: '21', return_pct: '5' }));
 		expect(r.holding).toBe('All in USDT');
-		expect(r.value).toBe('21.00');
-		expect(r.change).toBe('1.00');
-		expect(r.changePct).toBe('5.00');
-	});
-	it('no position yet', () => {
-		const r = realMoneySummary(strat, undefined, '100');
-		expect(r.value).toBe('20');
-		expect(r.change).toBe('0');
+		expect(r.value).toBe('21');
+		expect(r.change).toBe('1');
+		expect(r.changePct).toBe('5');
 	});
 	it('holding coin', () => {
-		// bought 0.0002 @ 50000 (cost 10), cash 10; mark 60000 -> coin 12, value 22
-		const r = realMoneySummary(strat, pos('0.0002', '50000', '0'), '60000');
-		expect(r.holding).toBe('0.0002 BTC + 10.00 USDT');
-		expect(r.value).toBe('22.0000');
-		expect(r.changePct).toBe('10.00');
+		const r = realMoneySummary(
+			strat,
+			item({
+				base_qty: '0.0003',
+				quote_qty: '5',
+				equity: '18.50',
+				return_pct: '-7.5',
+				mark_price: '45000'
+			})
+		);
+		expect(r.holding).toBe('0.0003 BTC + 5.00 USDT');
+		expect(r.value).toBe('18.50');
+		expect(r.change).toBe('-1.50');
 	});
-	it('unknown price while holding', () => {
-		const r = realMoneySummary(strat, pos('0.0002', '50000', '0'), null);
+	it('missing item', () => {
+		const r = realMoneySummary(strat, undefined);
 		expect(r.value).toBeNull();
-		expect(r.change).toBeNull();
+		expect(r.holding).toBe('—');
 	});
 });
 

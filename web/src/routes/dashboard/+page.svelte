@@ -22,7 +22,7 @@
 		type Candle,
 		type Fill,
 		type Interval,
-		type Position,
+		type LabStrategy,
 		type Strategy
 	} from '$lib/types';
 
@@ -37,10 +37,9 @@
 	let symbol = $state('BTCUSDT');
 	let interval = $state<Interval>('1d');
 	let candles = $state<Candle[]>([]);
-	let positions = $state<Position[]>([]);
 	let fills = $state<Fill[]>([]);
 	let strategies = $state<Strategy[]>([]);
-	let marks = $state<Record<string, string>>({});
+	let labItems = $state<LabStrategy[]>([]);
 	let showPractice = $state(false);
 	let nowMs = $state(Date.now());
 	let error = $state<string | null>(null);
@@ -55,12 +54,7 @@
 
 	async function loadAccount() {
 		try {
-			const [p, f, s] = await Promise.all([
-				api.positions(),
-				api.fills({ limit: FILLS_LIMIT }),
-				api.strategies.list()
-			]);
-			positions = p;
+			const [f, s] = await Promise.all([api.fills({ limit: FILLS_LIMIT }), api.strategies.list()]);
 			fills = f.items;
 			strategies = s;
 			error = null;
@@ -113,13 +107,11 @@
 	}
 
 	const live = $derived(liveStrategies(strategies));
-	const liveSymbols = $derived([...new Set(live.map((s) => s.symbol))].sort().join(','));
 	const summaries = $derived(
 		live.map((s) =>
 			realMoneySummary(
 				s,
-				positions.find((p) => p.strategy_id === s.id),
-				marks[s.symbol] ?? null
+				labItems.find((x) => x.strategy_id === s.id)
 			)
 		)
 	);
@@ -128,31 +120,20 @@
 	const lastClose = $derived(candles[candles.length - 1]?.close ?? null);
 	const base = $derived(symbol.replace(/USDT$/, ''));
 
-	/** Latest price of each real-money market (separate from the chart's market). */
-	async function loadMarks() {
-		const end_ms = Date.now();
-		for (const sym of liveSymbols.split(',').filter(Boolean)) {
-			try {
-				const items = await api.candles({
-					symbol: sym,
-					interval: '1m',
-					start_ms: end_ms - 10 * 60_000,
-					end_ms
-				});
-				const c = items[items.length - 1];
-				if (c) marks[sym] = c.close;
-			} catch {
-				// keep the previous mark; the card shows "—" until one arrives
-			}
+	/** Lab summary: the single source of truth for real-money value and holdings. */
+	async function loadLab() {
+		try {
+			labItems = (await api.lab.summary()).items;
+		} catch {
+			// keep the previous numbers; the card shows "—" until one arrives
 		}
 	}
 
 	$effect(() => {
-		if (!liveSymbols) return;
-		void loadMarks();
+		void loadLab();
 		const t = setInterval(() => {
 			nowMs = Date.now();
-			void loadMarks();
+			void loadLab();
 		}, MARK_REFRESH_MS);
 		return () => clearInterval(t);
 	});
@@ -160,12 +141,6 @@
 	function changeTone(d: string | null): string {
 		if (d === null) return '';
 		return signDecimal(d) < 0 ? 'text-red-400' : signDecimal(d) > 0 ? 'text-emerald-400' : '';
-	}
-
-	function upsertPosition(p: Position) {
-		const i = positions.findIndex((x) => x.strategy_id === p.strategy_id && x.symbol === p.symbol);
-		if (i >= 0) positions[i] = p;
-		else positions = [...positions, p];
 	}
 
 	function addFill(f: Fill) {
@@ -177,12 +152,11 @@
 	$effect(() => {
 		void loadAccount();
 		const offs = [
-			onWs('position', upsertPosition),
 			onWs('fill', addFill),
 			onWs('candle', upsertCandle),
 			onReconnected(() => {
 				void loadAccount();
-				void loadMarks();
+				void loadLab();
 				void loadCandles(symbol, interval);
 			})
 		];
