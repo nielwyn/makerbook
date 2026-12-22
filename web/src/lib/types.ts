@@ -178,10 +178,15 @@ export interface EmaCrossRsiParams {
 export type MlParams = Record<string, unknown>;
 /** C2 TrendVolParams (trend filter × vol target, 2026-12-20). */
 export interface TrendVolParams {
-	sma_period: number;
+	/** Required unless `sma_periods` is set (then it must be absent). */
+	sma_period?: number;
 	target_vol: Decimal;
 	vol_lookback: number;
 	band: Decimal;
+	/** Approved 2026-12-22, optional (default 0): fraction, e.g. "0.02" = 2%. */
+	trend_margin?: Decimal;
+	/** Approved 2026-12-22, optional: 1..5 trend lengths replacing `sma_period`. */
+	sma_periods?: number[];
 }
 export type StrategyParams = DcaParams | EmaCrossRsiParams | TrendVolParams | MlParams;
 

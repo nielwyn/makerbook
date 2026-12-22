@@ -102,11 +102,29 @@ export function validateEmaCrossRsiParams(p: EmaCrossRsiParams): FieldErrors {
 	return errs;
 }
 
-/** 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5. */
+/**
+ * 20 <= sma_period <= 400 (or 1..5 distinct sma_periods in 20..400 and no sma_period);
+ * 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5; 0 <= trend_margin <= 0.2.
+ */
 export function validateTrendVolParams(p: TrendVolParams): FieldErrors {
 	const errs: FieldErrors = {};
-	if (checkU32(errs, 'sma_period', p.sma_period) && (p.sma_period < 20 || p.sma_period > 400)) {
-		errs.sma_period = 'must be 20..400';
+	if (p.sma_periods === undefined) {
+		if (checkU32(errs, 'sma_period', p.sma_period) && (p.sma_period < 20 || p.sma_period > 400)) {
+			errs.sma_period = 'must be 20..400';
+		}
+	} else {
+		if (p.sma_period !== undefined) errs.sma_period = 'not allowed together with sma_periods';
+		const v = p.sma_periods;
+		if (v.length < 1 || v.length > 5) errs.sma_periods = 'use 1 to 5 lengths';
+		else if (v.some((n) => !isU32(n) || n < 20 || n > 400))
+			errs.sma_periods = 'each must be 20..400';
+		else if (new Set(v).size !== v.length) errs.sma_periods = 'lengths must be different';
+	}
+	if (p.trend_margin !== undefined) {
+		if (!isDecimal(p.trend_margin)) errs.trend_margin = 'must be a decimal number';
+		else if (cmpDecimal(p.trend_margin, '0') < 0 || decGt(p.trend_margin, '0.2')) {
+			errs.trend_margin = 'must be 0..0.2';
+		}
 	}
 	if (!isDecimal(p.target_vol)) errs.target_vol = 'must be a decimal number';
 	else if (cmpDecimal(p.target_vol, '0.05') < 0 || decGt(p.target_vol, '2')) {
@@ -120,6 +138,39 @@ export function validateTrendVolParams(p: TrendVolParams): FieldErrors {
 	}
 	if (checkPositive(errs, 'band', p.band) && decGt(p.band, '0.5')) errs.band = 'must be <= 0.5';
 	return errs;
+}
+
+/** UI percent ("2.5") to the stored decimal fraction ("0.025"); null when not a plain percent. */
+export function pctToFraction(pct: string): string | null {
+	const t = pct.trim();
+	if (!/^\d+(\.\d+)?$/.test(t)) return null;
+	const [i = '0', f = ''] = t.split('.');
+	const padded = i.padStart(3, '0');
+	const int = padded.slice(0, -2).replace(/^0+(?=\d)/, '');
+	const frac = (padded.slice(-2) + f).replace(/0+$/, '');
+	return frac === '' ? int : `${int}.${frac}`;
+}
+
+/** Stored decimal fraction ("0.025") to UI percent ("2.5"); "" for none/zero/invalid. */
+export function fractionToPct(fraction: unknown): string {
+	if (!isDecimal(fraction) || fraction.startsWith('-')) return '';
+	const [i = '0', f = ''] = fraction.split('.');
+	const f2 = f.padEnd(2, '0');
+	const int = (i + f2.slice(0, 2)).replace(/^0+(?=\d)/, '');
+	const frac = f2.slice(2).replace(/0+$/, '');
+	const out = frac === '' ? int : `${int}.${frac}`;
+	return out === '0' ? '' : out;
+}
+
+/** "50, 100, 200" to [50, 100, 200]; empty text is "not set" (value null, no error). */
+export function parsePeriodList(text: string): { value: number[] | null; error: string | null } {
+	const t = text.trim();
+	if (t === '') return { value: null, error: null };
+	const parts = t.split(/[\s,]+/).filter((x) => x !== '');
+	if (!parts.every((x) => /^\d+$/.test(x))) {
+		return { value: null, error: 'whole numbers separated by commas, e.g. 50, 100, 200' };
+	}
+	return { value: parts.map((x) => parseInt(x, 10)), error: null };
 }
 
 /** Positive decimal check for single fields (initial balances etc.). */

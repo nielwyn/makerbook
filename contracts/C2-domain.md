@@ -343,15 +343,31 @@ impl EmaCrossRsiParams {
 /// ClosePosition at 0) when the held target changed or |held − exposure| >= band; nothing while
 /// an order is open. Research params: interval 1d, sma_period 50, target_vol 0.4, vol_lookback 30,
 /// band 0.1. JSON example: {"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1"}
+/// Optional params (approved 2026-12-22, optional, defaults keep prior behaviour):
+/// `trend_margin` (Decimal string, default "0", 0 <= v <= 0.2): hysteresis on the trend gate; it
+/// turns on only when close > SMA x (1 + m), off only when close < SMA x (1 - m), else keeps its
+/// previous state, derived by replaying the gate over the retained closes (2 x the longest SMA
+/// period; starts off; no stored state). `sma_periods` (array of 1-5 distinct ints in [20, 400]):
+/// replaces `sma_period` (which must then be absent; mutually exclusive); trend weight = fraction
+/// of the SMAs the close is above (each gate with the same trend_margin), target = weight x vol
+/// scale. JSON examples: {"sma_period":50,"target_vol":"0.4","vol_lookback":30,"band":"0.1",
+/// "trend_margin":"0.02"} and {"sma_periods":[50,100,200],"target_vol":"0.4","vol_lookback":30,
+/// "band":"0.1"}
 #[serde(deny_unknown_fields)]
 pub struct TrendVolParams {
+    #[serde(default)] // 0 = not set (only with sma_periods)
     pub sma_period: u32,
     pub target_vol: Decimal,
     pub vol_lookback: u32,
     pub band: Decimal,
+    #[serde(default)] // approved 2026-12-22, optional, defaults keep prior behaviour
+    pub trend_margin: Decimal,
+    #[serde(default)] // approved 2026-12-22, optional, defaults keep prior behaviour
+    pub sma_periods: Option<Vec<u32>>,
 }
 impl TrendVolParams {
-    /// 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5.
+    /// 20 <= sma_period <= 400; 0.05 <= target_vol <= 2; 5 <= vol_lookback <= 365; 0 < band <= 0.5;
+    /// 0 <= trend_margin <= 0.2; sma_periods: 1-5 distinct entries in [20, 400], no sma_period.
     pub fn validate(&self) -> Result<(), DomainError>;
 }
 // `ml` params are defined by step 11 (they travel as params_json, so no contract change).

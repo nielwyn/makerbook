@@ -88,6 +88,19 @@ describe('keyParams', () => {
 			'Trend 50d · swing 0.4 · look-back 30d · dead zone 0.10'
 		);
 	});
+	it('shows margin and several lengths only when set', () => {
+		expect(keyParams({ kind: 'trend_vol', params: { ...TV, trend_margin: '0.02' } })).toBe(
+			'Trend 50d · swing 0.4 · look-back 30d · dead zone 0.10 · switch margin 2%'
+		);
+		expect(keyParams({ kind: 'trend_vol', params: { ...TV, trend_margin: '0' } })).toBe(
+			keyParams({ kind: 'trend_vol', params: TV })
+		);
+		const { sma_period: _d, ...rest } = TV as Record<string, unknown>;
+		void _d;
+		expect(keyParams({ kind: 'trend_vol', params: { ...rest, sma_periods: [50, 100, 200] } })).toBe(
+			'Trends 50/100/200d · swing 0.4 · look-back 30d · dead zone 0.10'
+		);
+	});
 	it('describes dca and ema', () => {
 		expect(
 			keyParams({

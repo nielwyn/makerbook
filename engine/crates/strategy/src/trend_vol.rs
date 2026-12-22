@@ -16,6 +16,19 @@
 //! - target = trend × volscale; held (banded) target changes only when
 //!   |target − held| >= band or the target hits 0 or 1 (and differs from held).
 //!
+//! Optional params (approved 2026-12-22; the defaults reproduce the rules above exactly):
+//! - `trend_margin` m (default 0): hysteresis on the trend gate of every SMA. The gate turns
+//!   on only when close > SMA × (1 + m), off only when close < SMA × (1 − m), and keeps its
+//!   previous state in between. The previous state is not stored anywhere: it is derived by
+//!   replaying the gate over the retained closes (the last `2 × max SMA period` candles; the
+//!   warm-up fetches exactly that many), starting OFF at the first candle where the SMA
+//!   exists (research warm-up rule). So a restarted engine and one that never stopped see the
+//!   same closes and get the same gate; with too little history the gate stays off until the
+//!   close clears the upper band. With m = 0 nothing is replayed (gate = close > SMA).
+//! - `sma_periods` (1 to 5 lengths, replaces `sma_period`): the trend weight is the fraction
+//!   of the SMAs the close is above (each with the same hysteresis): 0, 1/3, 2/3, 1 for
+//!   three lengths. Required history is the longest length.
+//!
 //! Execution: the held target is a fraction of strategy equity (free quote + base × close).
 //! The strategy rebalances with urgent market orders (filled at the next price, like the
 //! research's next-open execution) when the held target changed this candle, or when the
@@ -52,7 +65,9 @@ fn min_bars(n: usize) -> usize {
 /// The exposure computation alone (no orders): feed closes, read targets.
 #[derive(Debug, Clone)]
 pub struct TrendVolSignal {
-    sma_period: usize,
+    periods: Vec<usize>,
+    trend_margin: Decimal,
+    closes_cap: usize,
     vol_lookback: usize,
     target_vol: Decimal,
     band: Decimal,
@@ -76,8 +91,22 @@ impl TrendVolSignal {
         // 365.25 × day / interval, exact in Decimal for every C1 interval.
         let per_year =
             Decimal::new(36525, 2) * Decimal::from(DAY_MS) / Decimal::from(interval.duration_ms());
+        let periods = params
+            .periods()
+            .into_iter()
+            .map(to_usize)
+            .collect::<Result<Vec<_>, _>>()?;
+        let max_period = periods.iter().copied().max().unwrap_or(0);
+        // Hysteresis replays the gate over a second window of the same length.
+        let closes_cap = if params.trend_margin.is_zero() {
+            max_period
+        } else {
+            max_period * 2
+        };
         Ok(Self {
-            sma_period: to_usize(params.sma_period)?,
+            periods,
+            trend_margin: params.trend_margin,
+            closes_cap,
             vol_lookback: to_usize(params.vol_lookback)?,
             target_vol: params.target_vol,
             band: params.band,
@@ -92,7 +121,7 @@ impl TrendVolSignal {
 
     /// Candles after which both the SMA and the vol window are full.
     pub fn warmup(&self) -> usize {
-        self.sma_period.max(self.vol_lookback + 1)
+        self.closes_cap.max(self.vol_lookback + 1)
     }
 
     /// Feeds one close; returns (raw target, held target). A close <= 0 is ignored.
@@ -109,15 +138,12 @@ impl TrendVolSignal {
             }
         }
         self.closes.push_back(close);
-        if self.closes.len() > self.sma_period {
+        if self.closes.len() > self.closes_cap {
             self.closes.pop_front();
         }
         self.count += 1;
 
-        let trend = match self.sma() {
-            Some(m) if close > m => Decimal::ONE,
-            _ => Decimal::ZERO,
-        };
+        let trend = self.trend_weight();
         let scale = match self.realized_vol() {
             None => Decimal::ZERO,
             Some(v) if v <= Decimal::ZERO => Decimal::ONE,
@@ -142,12 +168,61 @@ impl TrendVolSignal {
         self.held
     }
 
-    fn sma(&self) -> Option<Decimal> {
-        let m = self.closes.len();
-        if m < min_bars(self.sma_period) {
+    /// Fraction of the SMAs whose gate is on at the last close (1 or 0 for a single SMA).
+    fn trend_weight(&self) -> Decimal {
+        let on = self.periods.iter().filter(|p| self.gate(**p)).count();
+        if self.periods.len() == 1 {
+            return if on == 1 { Decimal::ONE } else { Decimal::ZERO };
+        }
+        Decimal::from(on) / Decimal::from(self.periods.len())
+    }
+
+    /// Gate of one SMA length at the last close.
+    fn gate(&self, period: usize) -> bool {
+        let n = self.closes.len();
+        let Some(&close) = self.closes.back() else {
+            return false;
+        };
+        if self.trend_margin.is_zero() {
+            // SMA over the last min(period, n) closes, once max(5, period/5) exist.
+            return match self.sma_ending(period, n - 1) {
+                Some(m) => close > m,
+                None => false,
+            };
+        }
+        // Replay from OFF over the retained closes; the SMA must exist to decide.
+        let up = Decimal::ONE + self.trend_margin;
+        let down = Decimal::ONE - self.trend_margin;
+        let mut on = false;
+        let mut sum = Decimal::ZERO; // exact: closes carry at most 8 decimals
+        for i in 0..n {
+            let c = self.closes[i];
+            sum += c;
+            if i >= period {
+                sum -= self.closes[i - period];
+            }
+            let m = (i + 1).min(period);
+            if m < min_bars(period) {
+                continue;
+            }
+            let sma = sum / Decimal::from(m);
+            if c > sma * up {
+                on = true;
+            } else if c < sma * down {
+                on = false;
+            }
+        }
+        on
+    }
+
+    /// SMA of the `period` closes ending at index `i` (fewer at the start of the history,
+    /// at least max(5, period/5)); None while too few exist.
+    fn sma_ending(&self, period: usize, i: usize) -> Option<Decimal> {
+        let m = (i + 1).min(period);
+        if m < min_bars(period) {
             return None;
         }
-        let sum: Decimal = self.closes.iter().copied().sum();
+        let sum: Decimal = self.closes.range(i + 1 - m..=i).copied().sum();
         Some(sum / Decimal::from(m))
     }
 
@@ -293,7 +368,12 @@ impl Strategy for TrendVol {
             r2(held).normalize(),
             r2(raw).normalize(),
             r2(current).normalize(),
-            self.params.sma_period
+            self.params
+                .periods()
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("/")
         );
         if held.is_zero() {
             if qty.is_zero() {
@@ -331,6 +411,8 @@ mod tests {
             target_vol: dec!(0.4),
             vol_lookback: 10,
             band: dec!(0.1),
+            trend_margin: Decimal::ZERO,
+            sma_periods: None,
         }
     }
 
@@ -612,6 +694,253 @@ mod tests {
             assert_eq!(sigs.len(), 1);
             assert_eq!(sigs[0].side, Side::Sell);
             assert!(matches!(sigs[0].size, SignalSize::BaseQty(q) if q > dec!(0) && q < dec!(10)));
+        }
+    }
+
+    /// Verbatim copy of the pre-2026-12-22 single-SMA rule (the golden reference).
+    struct Legacy {
+        sma_period: usize,
+        vol_lookback: usize,
+        target_vol: Decimal,
+        band: Decimal,
+        per_year: Decimal,
+        closes: VecDeque<Decimal>,
+        returns: VecDeque<Decimal>,
+        held: Decimal,
+    }
+
+    impl Legacy {
+        fn update(&mut self, close: Decimal) -> (Decimal, Decimal) {
+            if let Some(prev) = self.closes.back() {
+                let r = (close / *prev).checked_ln().unwrap_or(Decimal::ZERO);
+                self.returns.push_back(r);
+                if self.returns.len() > self.vol_lookback {
+                    self.returns.pop_front();
+                }
+            }
+            self.closes.push_back(close);
+            if self.closes.len() > self.sma_period {
+                self.closes.pop_front();
+            }
+            let m = self.closes.len();
+            let trend = if m >= min_bars(self.sma_period)
+                && close > self.closes.iter().copied().sum::<Decimal>() / Decimal::from(m)
+            {
+                Decimal::ONE
+            } else {
+                Decimal::ZERO
+            };
+            let k = self.returns.len();
+            let scale = if k < min_bars(self.vol_lookback) {
+                Decimal::ZERO
+            } else {
+                let n = Decimal::from(k);
+                let mu = self.returns.iter().copied().sum::<Decimal>() / n;
+                let ss: Decimal = self.returns.iter().map(|r| (*r - mu) * (*r - mu)).sum();
+                let var = ss / Decimal::from(k.saturating_sub(1).max(1));
+                match (var * self.per_year).sqrt() {
+                    Some(v) if v <= Decimal::ZERO => Decimal::ONE,
+                    Some(v) => Decimal::ONE.min(self.target_vol / v),
+                    None => Decimal::ZERO,
+                }
+            };
+            let target = trend * scale;
+            let edge = target != self.held && (target.is_zero() || target == Decimal::ONE);
+            if (target - self.held).abs() >= self.band || edge {
+                self.held = target;
+            }
+            (target, self.held)
+        }
+    }
+
+    /// Deterministic wiggly series around a slow trend (LCG noise, 2 decimals).
+    fn series(n: usize, seed: u64) -> Vec<Decimal> {
+        let mut x = seed;
+        let mut out = Vec::new();
+        for i in 0..n {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let noise = i64::try_from((x >> 33) % 1000).unwrap() - 500; // -500..499
+            let wave = (i64::try_from(i).unwrap() % 90 - 45) * 400; // sawtooth
+            out.push(Decimal::new(100_000 + noise * 3 + wave, 2));
+        }
+        out
+    }
+
+    #[test]
+    fn defaults_reproduce_the_old_rule_exactly() {
+        for (sma, vlb) in [(20u32, 10u32), (50, 30), (35, 7)] {
+            let p = TrendVolParams {
+                sma_period: sma,
+                vol_lookback: vlb,
+                ..params()
+            };
+            let mut new = TrendVolSignal::new(&p, Interval::D1).unwrap();
+            let mut old = Legacy {
+                sma_period: sma as usize,
+                vol_lookback: vlb as usize,
+                target_vol: p.target_vol,
+                band: p.band,
+                per_year: new.per_year,
+                closes: VecDeque::new(),
+                returns: VecDeque::new(),
+                held: Decimal::ZERO,
+            };
+            assert_eq!(new.warmup(), (sma as usize).max(vlb as usize + 1));
+            let mut changes = 0;
+            for c in series(400, 7) {
+                let got = new.update(c);
+                assert_eq!(got, old.update(c), "sma {sma} close {c}");
+                if got.1 != Decimal::ZERO {
+                    changes += 1;
+                }
+            }
+            assert!(changes > 20, "series must exercise both states");
+        }
+    }
+
+    fn gate_after(p: &TrendVolParams, closes: &[Decimal]) -> Decimal {
+        let mut s = TrendVolSignal::new(p, Interval::D1).unwrap();
+        for c in closes {
+            s.update(*c);
+        }
+        s.trend_weight()
+    }
+
+    #[test]
+    fn hysteresis_on_off_hold() {
+        let p = TrendVolParams {
+            trend_margin: dec!(0.05),
+            ..params()
+        };
+        let mut closes = vec![dec!(100); 25];
+        assert_eq!(gate_after(&p, &closes), dec!(0));
+        // Above the SMA but inside the margin: stays off (a margin-0 gate would be on).
+        closes.push(dec!(103));
+        assert_eq!(gate_after(&p, &closes), dec!(0));
+        assert_eq!(gate_after(&params(), &closes), dec!(1));
+        // Clears SMA x 1.05: on.
+        closes.push(dec!(112));
+        assert_eq!(gate_after(&p, &closes), dec!(1));
+        // Back inside the band: holds on.
+        closes.push(dec!(101));
+        assert_eq!(gate_after(&p, &closes), dec!(1));
+        // Below SMA x 0.95: off.
+        closes.push(dec!(80));
+        assert_eq!(gate_after(&p, &closes), dec!(0));
+        // Inside the band again: holds off.
+        closes.push(dec!(101));
+        assert_eq!(gate_after(&p, &closes), dec!(0));
+    }
+
+    #[test]
+    fn hysteresis_starts_off_with_short_history() {
+        let p = TrendVolParams {
+            trend_margin: dec!(0.05),
+            ..params()
+        };
+        // Fewer closes than max(5, 20/5) = 5: no SMA, gate off.
+        assert_eq!(gate_after(&p, &[dec!(100), dec!(200), dec!(300)]), dec!(0));
+    }
+
+    #[test]
+    fn hysteresis_restart_replay_is_deterministic() {
+        for periods in [None, Some(vec![20u32, 30])] {
+            let p = TrendVolParams {
+                sma_period: if periods.is_some() { 0 } else { 20 },
+                sma_periods: periods,
+                trend_margin: dec!(0.03),
+                ..params()
+            };
+            let all = series(500, 11);
+            let mut live = TrendVolSignal::new(&p, Interval::D1).unwrap();
+            let warm = live.warmup();
+            assert_eq!(warm, 2 * p.periods().into_iter().max().unwrap() as usize);
+            let split = 300;
+            for c in &all[..split] {
+                live.update(*c);
+            }
+            // Restart: a new signal sees only the warm-up window (+1 like the runtime).
+            let mut fresh = TrendVolSignal::new(&p, Interval::D1).unwrap();
+            for c in &all[split - warm - 1..split] {
+                fresh.update(*c);
+            }
+            let mut flips = 0;
+            let mut last = live.trend_weight();
+            for c in &all[split..] {
+                live.update(*c);
+                fresh.update(*c);
+                assert_eq!(live.trend_weight(), fresh.trend_weight());
+                assert_eq!(live.raw_target(), fresh.raw_target());
+                if live.trend_weight() != last {
+                    flips += 1;
+                    last = live.trend_weight();
+                }
+            }
+            assert!(flips >= 2, "series must flip the gate ({flips})");
+        }
+    }
+
+    #[test]
+    fn ensemble_weights() {
+        let p = TrendVolParams {
+            sma_period: 0,
+            sma_periods: Some(vec![20, 40, 80]),
+            ..params()
+        };
+        let base = |last: Decimal| {
+            let mut v = vec![dec!(100); 80];
+            v.extend(vec![dec!(200); 20]);
+            v.push(last);
+            v
+        };
+        assert_eq!(gate_after(&p, &base(dec!(90))), dec!(0));
+        assert_eq!(
+            gate_after(&p, &base(dec!(130))),
+            Decimal::ONE / Decimal::from(3)
+        );
+        assert_eq!(
+            gate_after(&p, &base(dec!(155))),
+            Decimal::from(2) / Decimal::from(3)
+        );
+        assert_eq!(gate_after(&p, &base(dec!(250))), dec!(1));
+        let s = TrendVolSignal::new(&p, Interval::D1).unwrap();
+        assert_eq!(s.warmup(), 80);
+        // A one-element ensemble equals the plain single-SMA rule.
+        let one = TrendVolParams {
+            sma_period: 0,
+            sma_periods: Some(vec![20]),
+            ..params()
+        };
+        let mut a = TrendVolSignal::new(&one, Interval::D1).unwrap();
+        let mut b = TrendVolSignal::new(&params(), Interval::D1).unwrap();
+        for c in series(200, 3) {
+            assert_eq!(a.update(c), b.update(c));
+        }
+    }
+
+    #[test]
+    fn invalid_option_params_are_rejected() {
+        for bad in [
+            TrendVolParams {
+                trend_margin: dec!(0.25),
+                ..params()
+            },
+            TrendVolParams {
+                sma_periods: Some(vec![30, 60]),
+                ..params()
+            },
+            TrendVolParams {
+                sma_period: 0,
+                sma_periods: Some(vec![]),
+                ..params()
+            },
+        ] {
+            assert!(matches!(
+                TrendVolSignal::new(&bad, Interval::D1),
+                Err(StrategyError::InvalidParams(_))
+            ));
         }
     }
 }
